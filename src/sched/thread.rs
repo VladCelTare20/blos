@@ -19,6 +19,7 @@
 
 use crate::apic;
 use alloc::boxed::Box;
+use alloc::collections::BTreeSet;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
@@ -244,6 +245,28 @@ static SWITCHES: [core::sync::atomic::AtomicU64; MAX_APIC] =
 static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
 
+/// Pids of "orphan" userspace processes — launched to run on their own (`SYS_SPAWN_ASYNC` or
+/// [`crate::user::spawn_orphan`]) with no launcher that will free their address space. When the
+/// scheduler reclaims such a process's finished thread it queues the CR3 in [`DEAD_CR3S`].
+/// Processes from `run_program`/`sys_spawn` are freed explicitly by their launcher and are
+/// deliberately absent here, so they are never queued (and never double-freed).
+static ORPHAN_PIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// CR3s of exited orphan processes whose address spaces are ready to be freed. The scheduler
+/// pushes here when it reclaims a finished orphan thread (which has fully switched off the CPU);
+/// [`crate::user::reap_dead`] drains and frees them outside any scheduler lock.
+static DEAD_CR3S: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Register `pid` as an orphan process: the reaper reclaims its address space once it exits.
+pub fn mark_orphan(pid: u64) {
+    ORPHAN_PIDS.lock().insert(pid);
+}
+
+/// Take the accumulated exited orphan address spaces (by CR3) awaiting reclamation.
+pub fn take_dead_cr3s() -> Vec<u64> {
+    core::mem::take(&mut DEAD_CR3S.lock())
+}
+
 /// This core's `(context_switches, preemptions)` counters — backs the `sched` shell command.
 pub fn thread_stats(apic_id: u8) -> (u64, u64) {
     (
@@ -283,22 +306,45 @@ pub fn init_current() {
 
 /// Append a thread to a scheduler with the given weight and class, placing its vruntime at
 /// the runnable minimum so it starts fair.
+/// Install `slot`, recycling a finished slot's place if one is free so a core's slot vector stays
+/// bounded by its live-thread count rather than growing with every process ever spawned. Before
+/// overwriting a recycled slot we salvage any un-reaped orphan address space it held (the same
+/// hand-off the yield-time reclaim does), so a slot recycled before the scheduler got to reclaim
+/// it never leaks its CR3.
+fn install_slot(s: &mut Scheduler, slot: Slot) {
+    let cur = s.current;
+    for i in 0..s.slots.len() {
+        if i != cur && s.slots[i].finished {
+            let (pid, cr3) = (s.slots[i].pid, s.slots[i].cr3);
+            if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
+                DEAD_CR3S.lock().push(cr3);
+            }
+            s.slots[i] = slot;
+            return;
+        }
+    }
+    s.slots.push(slot);
+}
+
 fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     let (rsp, stack) = new_stack(entry);
     let vruntime = s.min_vruntime();
-    s.slots.push(Slot {
-        rsp,
-        _stack: Some(stack),
-        finished: false,
-        vruntime,
-        weight: weight.max(1),
-        class,
-        // Kernel threads run in the kernel address space and never trap from ring 3.
-        cr3: current_cr3(),
-        kstack_top: 0,
-        user: None,
-        pid: 0,
-    });
+    install_slot(
+        s,
+        Slot {
+            rsp,
+            _stack: Some(stack),
+            finished: false,
+            vruntime,
+            weight: weight.max(1),
+            class,
+            // Kernel threads run in the kernel address space and never trap from ring 3.
+            cr3: current_cr3(),
+            kstack_top: 0,
+            user: None,
+            pid: 0,
+        },
+    );
 }
 
 /// The generic entry point for a userspace thread. It runs once, at the thread's first
@@ -330,18 +376,21 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
     let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
     let vruntime = s.min_vruntime();
     let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    s.slots.push(Slot {
-        rsp,
-        _stack: Some(stack),
-        finished: false,
-        vruntime,
-        weight: DEFAULT_WEIGHT,
-        class: SchedClass::Fair,
-        cr3,
-        kstack_top,
-        user: Some((entry, user_stack)),
-        pid,
-    });
+    install_slot(
+        s,
+        Slot {
+            rsp,
+            _stack: Some(stack),
+            finished: false,
+            vruntime,
+            weight: DEFAULT_WEIGHT,
+            class: SchedClass::Fair,
+            cr3,
+            kstack_top,
+            user: Some((entry, user_stack)),
+            pid,
+        },
+    );
     pid
 }
 
@@ -623,14 +672,23 @@ pub fn yield_now() {
                         }
                     }
                 }
+                // Reclaim finished threads' stacks — never the current thread (it is running this
+                // code) nor the one we are about to switch to. A finished thread has already
+                // switched off the CPU, so a userspace thread's address space is now inactive; if
+                // it was an orphan (no launcher waiting to free it), hand its CR3 to the reaper.
+                // Runs on every yield, switch or not, so a finished orphan is reclaimed promptly
+                // even when the caller remains the only runnable thread.
+                for i in 0..n {
+                    if i != cur && Some(i) != nxt && s.slots[i].finished {
+                        s.slots[i]._stack = None;
+                        let pid = s.slots[i].pid;
+                        if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
+                            DEAD_CR3S.lock().push(s.slots[i].cr3);
+                        }
+                    }
+                }
                 match nxt {
                     Some(nxt) if nxt != cur => {
-                        // Reclaim finished threads' stacks (never the current or next one).
-                        for i in 0..n {
-                            if i != cur && i != nxt && s.slots[i].finished {
-                                s.slots[i]._stack = None;
-                            }
-                        }
                         s.current = nxt;
                         Some((
                             &mut s.slots[cur].rsp as *mut u64,

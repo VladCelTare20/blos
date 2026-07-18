@@ -102,6 +102,48 @@ pub fn process_exit_code(pid: u64) -> Option<u64> {
     let code = pid_slot(pid).load(Ordering::SeqCst);
     (code != RUNNING).then_some(code)
 }
+
+/// Reclaim the address spaces of exited **orphan** processes — those launched to run on their own
+/// ([`spawn_orphan`] / `SYS_SPAWN_ASYNC`) with no launcher that frees them. As the scheduler
+/// reclaims each orphan's finished thread it queues the CR3 (see
+/// [`crate::sched::thread::take_dead_cr3s`]); here we free the private mappings and return the
+/// frames to the allocator. Safe to call from any kernel wait/idle loop; a no-op when nothing is
+/// pending. Non-orphan children (from `run_program`/`sys_spawn`) are freed by their launcher and
+/// are never queued here, so this never double-frees them.
+pub fn reap_dead() {
+    let dead = crate::sched::thread::take_dead_cr3s();
+    if dead.is_empty() {
+        return;
+    }
+    crate::memory::with_global(|_m, fa, phys| {
+        for cr3 in dead {
+            // SAFETY: each CR3 belongs to a process that has exited and switched off every CPU, so
+            // its page table is not loaded anywhere; freeing its private mappings is sound.
+            unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
+        }
+    });
+}
+
+/// Load and launch the program at `path` with argument line `args` as a fire-and-forget
+/// concurrent process, returning its pid (`None` if it could not be loaded). Unlike
+/// [`run_program`], the caller neither waits for nor frees the child: it is registered as an
+/// orphan, so [`reap_dead`] reclaims its address space after it exits. For background/daemon
+/// launches from kernel context.
+pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
+    let elf = crate::fs::read(path).ok()?;
+    let proc =
+        crate::memory::with_global(|_m, fa, phys| crate::process::Process::load(&elf, fa, phys))??;
+    // Register the orphan + record its args atomically w.r.t. this core so the child cannot run
+    // (and exit, and be reclaimed) before its bookkeeping is in place.
+    let pid = x86_64::instructions::interrupts::without_interrupts(|| {
+        let pid = proc.spawn();
+        PID_ARGS.lock().insert(pid, args.as_bytes().to_vec());
+        pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+        crate::sched::thread::mark_orphan(pid);
+        pid
+    });
+    Some(pid)
+}
 /// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
 /// to this many levels of ring-3-within-a-syscall.
 const MAX_NEST: usize = 8;
@@ -377,8 +419,11 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     let pid = child.spawn();
     // Record args + mark the child live *before returning to the caller* — safe because this core
     // runs the syscall with interrupts masked, so the child (queued here) cannot run or exit yet.
+    // The parent collects the result with `wait`, but nothing frees the child's address space, so
+    // register it as an orphan for the reaper to reclaim once it exits.
     PID_ARGS.lock().insert(pid, args);
     pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+    crate::sched::thread::mark_orphan(pid);
     pid
 }
 
@@ -454,6 +499,8 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
         // SAFETY: the child process has exited and its CR3 is no longer loaded on any core.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
     });
+    // Reclaim any orphan grandchildren the program left running that have since exited.
+    reap_dead();
     Some(code)
 }
 
@@ -473,6 +520,8 @@ fn sys_wait(pid: u64) -> u64 {
     loop {
         let code = pid_slot(pid).load(Ordering::SeqCst);
         if code != RUNNING {
+            // Collecting a child is the natural moment to reclaim any exited orphan siblings.
+            reap_dead();
             return code;
         }
         crate::sched::thread::yield_now();
@@ -574,7 +623,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     let ret = match frame.rax {
         SYS_EXIT => terminate(frame.rdi),
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
-        SYS_GETPID => 1,
+        SYS_GETPID => crate::sched::thread::current_user_pid(),
         SYS_GETTIME => crate::time::now_unix(),
         SYS_READFILE => sys_readfile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),

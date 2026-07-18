@@ -37,7 +37,10 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 /// bootloader's memory map, one at a time.
 pub struct BootInfoFrameAllocator {
     memory_map: &'static MemoryMap,
-    next: usize,
+    /// Index of the usable region currently being handed out.
+    region_idx: usize,
+    /// Next frame's physical address within that region.
+    next_addr: u64,
 }
 
 impl BootInfoFrameAllocator {
@@ -48,28 +51,38 @@ impl BootInfoFrameAllocator {
     pub unsafe fn init(memory_map: &'static MemoryMap) -> Self {
         BootInfoFrameAllocator {
             memory_map,
-            next: 0,
+            region_idx: 0,
+            next_addr: 0,
         }
-    }
-
-    /// Iterator over the 4 KiB frames in all `Usable` regions of the memory map.
-    fn usable_frames(&self) -> impl Iterator<Item = PhysFrame> + '_ {
-        self.memory_map
-            .iter()
-            .filter(|r| r.region_type == MemoryRegionType::Usable)
-            .map(|r| r.range.start_addr()..r.range.end_addr())
-            .flat_map(|r| r.step_by(4096))
-            .map(|addr| PhysFrame::containing_address(PhysAddr::new(addr)))
     }
 }
 
-// SAFETY: `usable_frames` only yields frames from regions the bootloader marked
-// `Usable`, and `next` advances monotonically, so no frame is ever handed out twice.
+// SAFETY: frames come only from regions the bootloader marked `Usable`, and (region_idx,
+// next_addr) advance monotonically, so no frame is ever handed out twice. This is O(1)
+// amortized per allocation (the region scan is bounded by the small, fixed region count),
+// unlike a `usable_frames().nth(next)` walk which is O(allocations²) overall.
 unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        let frame = self.usable_frames().nth(self.next);
-        self.next += 1;
-        frame
+        loop {
+            let region = self
+                .memory_map
+                .iter()
+                .filter(|r| r.region_type == MemoryRegionType::Usable)
+                .nth(self.region_idx)?;
+            let start = region.range.start_addr();
+            let end = region.range.end_addr();
+            if self.next_addr < start {
+                self.next_addr = start;
+            }
+            if self.next_addr + 4096 <= end {
+                let frame = PhysFrame::containing_address(PhysAddr::new(self.next_addr));
+                self.next_addr += 4096;
+                return Some(frame);
+            }
+            // Region exhausted; advance to the next usable region.
+            self.region_idx += 1;
+            self.next_addr = 0;
+        }
     }
 }
 

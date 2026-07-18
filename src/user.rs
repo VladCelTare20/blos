@@ -1,11 +1,15 @@
-//! Userspace: load an ELF executable, run it in ring 3, and service its syscalls.
+//! Userspace: the ring-3 execution machinery, the `int 0x80` syscall interface, and the ELF
+//! loader. Per-process address-space isolation is layered on top in [`crate::process`].
 //!
-//! A program is loaded into user-accessible pages of the current address space (a single
-//! address space shared with the kernel — simple, but ring 3 still can't touch kernel-only
-//! pages), given a user stack, and entered via `iretq`. Syscalls come in through `int 0x80`:
-//! the CPU switches to the TSS privilege stack, a trap-frame stub saves the user registers and
-//! calls [`syscall_dispatch`], and the result goes back in `rax`. `exit` doesn't return through
-//! the stub — it long-jumps straight back to [`run`], unwinding to the kernel with the code.
+//! An ELF is loaded into user-accessible pages (via a caller-supplied mapper — the kernel's own
+//! table for [`run`], or a private process table for `process::Process`), given a user stack,
+//! and entered via `iretq`. Syscalls come in through `int 0x80`: the CPU switches to the TSS
+//! privilege stack, a trap-frame stub saves the user registers and calls [`syscall_dispatch`],
+//! and the result goes back in `rax`. The ABI is `rax` = number, args in `rdi/rsi/rdx/r10`;
+//! implemented calls are exit, write, getpid, gettime, and the filesystem calls readfile /
+//! writefile (whose pointer arguments are bounds-checked to the user region). `exit` doesn't
+//! return through the stub — it long-jumps straight back to [`run_at`], unwinding to the kernel
+//! with the code.
 
 use crate::gdt;
 use alloc::vec::Vec;
@@ -13,12 +17,23 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
-use x86_64::{PhysAddr, VirtAddr};
+use x86_64::VirtAddr;
 
-// Syscall numbers (BlOS ABI: rax = number, rdi/rsi/rdx = args, `int 0x80`).
+// Syscall numbers (BlOS ABI: rax = number, args in rdi/rsi/rdx/r10, `int 0x80`, result in rax).
 pub const SYS_EXIT: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_GETPID: u64 = 2;
+pub const SYS_GETTIME: u64 = 3;
+pub const SYS_READFILE: u64 = 4;
+pub const SYS_WRITEFILE: u64 = 5;
+
+/// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
+/// a program can never trick the kernel into reading or writing kernel memory on its behalf.
+const USER_REGION_START: u64 = 0x80_0000_0000;
+const USER_REGION_END: u64 = 0x100_0000_0000;
+/// Cap on a single syscall's user buffer, so a bogus length can't run the kernel off into
+/// unmapped memory or spin forever.
+const MAX_SYSCALL_BUF: u64 = 1 << 20;
 
 /// Userspace lives entirely under L4 slot 1 (`0x80_0000_0000`..`0xFF_FFFF_FFFF`), a 512 GiB
 /// region the kernel never maps — so a process can be given a *private* L4[1] subtree while
@@ -153,6 +168,69 @@ fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
     len as u64
 }
 
+/// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
+/// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
+fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
+    if len > MAX_SYSCALL_BUF {
+        return None;
+    }
+    let end = ptr.checked_add(len)?;
+    if ptr < USER_REGION_START || end > USER_REGION_END {
+        return None;
+    }
+    // SAFETY: the range is bounded and confined to mapped user pages of the current (process)
+    // address space; the borrow lives only for the duration of the syscall.
+    Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
+/// Mutable counterpart of [`user_bytes`], for syscalls that fill a user buffer.
+fn user_bytes_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
+    if len > MAX_SYSCALL_BUF {
+        return None;
+    }
+    let end = ptr.checked_add(len)?;
+    if ptr < USER_REGION_START || end > USER_REGION_END {
+        return None;
+    }
+    // SAFETY: as `user_bytes`, and the caller holds the only reference for the syscall's span.
+    Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+}
+
+/// Read a user pointer/length pair as a UTF-8 path.
+fn user_path(ptr: u64, len: u64) -> Option<&'static str> {
+    core::str::from_utf8(user_bytes(ptr, len)?).ok()
+}
+
+/// `readfile(path, path_len, buf, buf_cap)` → bytes read, or `u64::MAX` on error.
+fn sys_readfile(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let Ok(data) = crate::fs::read(path) else {
+        return u64::MAX;
+    };
+    let n = core::cmp::min(data.len() as u64, buf_cap);
+    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
+        return u64::MAX;
+    };
+    dst.copy_from_slice(&data[..n as usize]);
+    n
+}
+
+/// `writefile(path, path_len, data, data_len)` → bytes written, or `u64::MAX` on error.
+fn sys_writefile(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let Some(data) = user_bytes(data_ptr, data_len) else {
+        return u64::MAX;
+    };
+    match crate::fs::write(path, data) {
+        Ok(()) => data_len,
+        Err(_) => u64::MAX,
+    }
+}
+
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
@@ -164,6 +242,9 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         }
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETPID => 1,
+        SYS_GETTIME => crate::time::now_unix(),
+        SYS_READFILE => sys_readfile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;
@@ -346,42 +427,28 @@ pub fn demo_hello() -> Vec<u8> {
     )
 }
 
-/// A hand-assembled minimal user program: `write(1, msg, len)` then `exit(exit_code)`, laid out
-/// as a static ELF loaded at `vaddr`. Used to exercise the loader + ring-3 path without a
-/// separate userspace toolchain.
-pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
-    // Machine code (BlOS syscall ABI). `msg` is placed right after the code; its absolute
-    // address is patched into the `movabs rsi` below.
-    let mut code: Vec<u8> = Vec::new();
-    // mov rax, SYS_WRITE
-    code.extend_from_slice(&[0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]);
-    // mov rdi, 1 (fd)
-    code.extend_from_slice(&[0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00]);
-    // movabs rsi, <msg addr> (patched)
-    code.extend_from_slice(&[0x48, 0xBE]);
-    let rsi_patch = code.len();
-    code.extend_from_slice(&[0; 8]);
-    // mov rdx, len
-    code.extend_from_slice(&[0x48, 0xC7, 0xC2]);
-    code.extend_from_slice(&(msg.len() as u32).to_le_bytes());
-    // int 0x80
-    code.extend_from_slice(&[0xCD, 0x80]);
-    // mov rax, SYS_EXIT
-    code.extend_from_slice(&[0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00]);
-    // mov rdi, exit_code
-    code.extend_from_slice(&[0x48, 0xC7, 0xC7, exit_code, 0x00, 0x00, 0x00]);
-    // int 0x80
-    code.extend_from_slice(&[0xCD, 0x80]);
+// movabs opcodes (REX.W + `B8 + rd`) by destination register, plus a couple of fixed encodings.
+const MOV_RAX: [u8; 2] = [0x48, 0xB8];
+const MOV_RDI: [u8; 2] = [0x48, 0xBF];
+const MOV_RSI: [u8; 2] = [0x48, 0xBE];
+const MOV_RDX: [u8; 2] = [0x48, 0xBA];
+const MOV_R10: [u8; 2] = [0x49, 0xBA];
+const INT80: [u8; 2] = [0xCD, 0x80];
+const MOV_RDX_RAX: [u8; 3] = [0x48, 0x89, 0xC2]; // mov rdx, rax
 
-    let msg_off = code.len();
-    // The message sits right after the code, both mapped starting at `vaddr` (the file
-    // offset 0x1000 where the segment lives maps *to* vaddr, so it's not part of the address).
-    let msg_addr = vaddr + msg_off as u64;
-    code[rsi_patch..rsi_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
-    code.extend_from_slice(msg);
+/// Emit `movabs <reg>, imm64` (`opcode` is the register's 2-byte prefix) and return the offset
+/// of the 8-byte immediate, so an address can be patched in once the layout is known.
+fn emit_movabs(code: &mut Vec<u8>, opcode: [u8; 2], imm: u64) -> usize {
+    code.extend_from_slice(&opcode);
+    let at = code.len();
+    code.extend_from_slice(&imm.to_le_bytes());
+    at
+}
 
-    // Wrap it in a minimal ELF: 64-byte header + one 56-byte program header, program at file
-    // offset 0x1000 mapped at `vaddr`.
+/// Wrap raw machine `code` in a minimal static ELF64: a 64-byte header + one R+W+X `PT_LOAD`
+/// segment at file offset 0x1000, mapped and entered at `vaddr`. Writable so a program's buffers
+/// (e.g. a `readfile` destination laid out after the code) can be filled by the kernel.
+fn wrap_elf(vaddr: u64, code: &[u8]) -> Vec<u8> {
     let mut elf = Vec::new();
     elf.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]); // magic, 64-bit, LE, SysV
     elf.extend_from_slice(&[0; 8]); // padding
@@ -398,9 +465,9 @@ pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
-                                                // Program header (PT_LOAD).
+                                                // Program header (PT_LOAD, R+W+X).
     elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
-    elf.extend_from_slice(&5u32.to_le_bytes()); // p_flags = R+X
+    elf.extend_from_slice(&7u32.to_le_bytes()); // p_flags = R+W+X
     elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_offset
     elf.extend_from_slice(&vaddr.to_le_bytes()); // p_vaddr
     elf.extend_from_slice(&vaddr.to_le_bytes()); // p_paddr
@@ -408,7 +475,98 @@ pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
     elf.extend_from_slice(&(code.len() as u64).to_le_bytes()); // p_memsz
     elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
     elf.resize(0x1000, 0); // pad to the program's file offset
-    elf.extend_from_slice(&code);
-    let _ = PhysAddr::new; // keep the import used
+    elf.extend_from_slice(code);
     elf
+}
+
+/// A hand-assembled minimal user program: `write(1, msg, len)` then `exit(exit_code)`, laid out
+/// as a static ELF loaded at `vaddr`. Exercises the loader + ring-3 path without a userspace
+/// toolchain.
+pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    emit_movabs(&mut code, MOV_RAX, SYS_WRITE);
+    emit_movabs(&mut code, MOV_RDI, 1); // fd = stdout
+    let msg_patch = emit_movabs(&mut code, MOV_RSI, 0); // buf (patched below)
+    emit_movabs(&mut code, MOV_RDX, msg.len() as u64); // len
+    code.extend_from_slice(&INT80);
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    emit_movabs(&mut code, MOV_RDI, exit_code as u64);
+    code.extend_from_slice(&INT80);
+
+    let msg_addr = vaddr + code.len() as u64; // message sits right after the code
+    code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
+    code.extend_from_slice(msg);
+    wrap_elf(vaddr, &code)
+}
+
+/// A program that reads `path` from the filesystem into a buffer via `SYS_READFILE`, prints it
+/// with `SYS_WRITE`, and exits 0 — a userspace program using a kernel service.
+pub fn demo_readfile(vaddr: u64, path: &[u8]) -> Vec<u8> {
+    const BUF_CAP: u64 = 1024;
+    let mut code = Vec::new();
+    emit_movabs(&mut code, MOV_RAX, SYS_READFILE);
+    let path_p = emit_movabs(&mut code, MOV_RDI, 0); // path ptr
+    emit_movabs(&mut code, MOV_RSI, path.len() as u64); // path len
+    let buf_p1 = emit_movabs(&mut code, MOV_RDX, 0); // buf ptr
+    emit_movabs(&mut code, MOV_R10, BUF_CAP); // buf cap
+    code.extend_from_slice(&INT80); // rax = bytes read
+    code.extend_from_slice(&MOV_RDX_RAX); // rdx = length for write
+    let buf_p2 = emit_movabs(&mut code, MOV_RSI, 0); // buf ptr
+    emit_movabs(&mut code, MOV_RAX, SYS_WRITE);
+    emit_movabs(&mut code, MOV_RDI, 1);
+    code.extend_from_slice(&INT80);
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    emit_movabs(&mut code, MOV_RDI, 0);
+    code.extend_from_slice(&INT80);
+
+    let path_addr = vaddr + code.len() as u64;
+    let buf_addr = path_addr + path.len() as u64;
+    code[path_p..path_p + 8].copy_from_slice(&path_addr.to_le_bytes());
+    code[buf_p1..buf_p1 + 8].copy_from_slice(&buf_addr.to_le_bytes());
+    code[buf_p2..buf_p2 + 8].copy_from_slice(&buf_addr.to_le_bytes());
+    code.extend_from_slice(path);
+    code.resize(code.len() + BUF_CAP as usize, 0); // zeroed read buffer, part of the segment
+    wrap_elf(vaddr, &code)
+}
+
+/// A program that writes `data` to `path` (`SYS_WRITEFILE`), reads it back (`SYS_READFILE`),
+/// prints what it read, and exits 0 — a userspace filesystem round trip.
+pub fn demo_writeread(vaddr: u64, path: &[u8], data: &[u8]) -> Vec<u8> {
+    const BUF_CAP: u64 = 1024;
+    let mut code = Vec::new();
+    // writefile(path, path_len, data, data_len)
+    emit_movabs(&mut code, MOV_RAX, SYS_WRITEFILE);
+    let path_p1 = emit_movabs(&mut code, MOV_RDI, 0);
+    emit_movabs(&mut code, MOV_RSI, path.len() as u64);
+    let data_p = emit_movabs(&mut code, MOV_RDX, 0);
+    emit_movabs(&mut code, MOV_R10, data.len() as u64);
+    code.extend_from_slice(&INT80);
+    // readfile(path, path_len, buf, buf_cap)
+    emit_movabs(&mut code, MOV_RAX, SYS_READFILE);
+    let path_p2 = emit_movabs(&mut code, MOV_RDI, 0);
+    emit_movabs(&mut code, MOV_RSI, path.len() as u64);
+    let buf_p1 = emit_movabs(&mut code, MOV_RDX, 0);
+    emit_movabs(&mut code, MOV_R10, BUF_CAP);
+    code.extend_from_slice(&INT80);
+    code.extend_from_slice(&MOV_RDX_RAX); // rdx = bytes read
+    let buf_p2 = emit_movabs(&mut code, MOV_RSI, 0);
+    emit_movabs(&mut code, MOV_RAX, SYS_WRITE);
+    emit_movabs(&mut code, MOV_RDI, 1);
+    code.extend_from_slice(&INT80);
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    emit_movabs(&mut code, MOV_RDI, 0);
+    code.extend_from_slice(&INT80);
+
+    let path_addr = vaddr + code.len() as u64;
+    let data_addr = path_addr + path.len() as u64;
+    let buf_addr = data_addr + data.len() as u64;
+    code[path_p1..path_p1 + 8].copy_from_slice(&path_addr.to_le_bytes());
+    code[path_p2..path_p2 + 8].copy_from_slice(&path_addr.to_le_bytes());
+    code[data_p..data_p + 8].copy_from_slice(&data_addr.to_le_bytes());
+    code[buf_p1..buf_p1 + 8].copy_from_slice(&buf_addr.to_le_bytes());
+    code[buf_p2..buf_p2 + 8].copy_from_slice(&buf_addr.to_le_bytes());
+    code.extend_from_slice(path);
+    code.extend_from_slice(data);
+    code.resize(code.len() + BUF_CAP as usize, 0);
+    wrap_elf(vaddr, &code)
 }

@@ -122,6 +122,7 @@ impl Shell {
             "topology" => cmd_topology(),
             "watchdog" => cmd_watchdog(),
             "date" => cmd_date(),
+            "lspci" => cmd_lspci(),
             "bench" => cmd_bench(args),
             "pwd" => println!("{}", self.cwd),
             "cd" => self.cmd_cd(args),
@@ -295,6 +296,24 @@ fn normalize(path: &str) -> String {
     s
 }
 
+fn cmd_lspci() {
+    let devices = crate::pci::enumerate();
+    println!("{} PCI function(s):", devices.len());
+    for d in &devices {
+        println!(
+            "  {:02x}:{:02x}.{}  {:04x}:{:04x}  {} (class {:02x}:{:02x})",
+            d.bus,
+            d.device,
+            d.function,
+            d.vendor_id,
+            d.device_id,
+            crate::pci::class_name(d.class),
+            d.class,
+            d.subclass
+        );
+    }
+}
+
 fn cmd_date() {
     let dt = crate::time::unix_to_civil(crate::time::now_unix());
     println!("{} UTC", fmt_time(&dt));
@@ -329,7 +348,7 @@ fn fs_err(e: crate::fs::FsError) -> &'static str {
 fn cmd_help() {
     println!("BlOS shell commands:");
     println!("  help / clear / echo / panic");
-    println!("  system:  mem  uptime  date  cores  sched  topology  watchdog  bench [n]");
+    println!("  system:  mem  uptime  date  cores  sched  topology  watchdog  lspci  bench [n]");
     println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
     println!("           mkdir <d>   write <f> <text>   rm <path>");
 }

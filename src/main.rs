@@ -1,38 +1,40 @@
 //! BlOS kernel binary entry point.
 #![no_std]
 #![no_main]
-#![feature(custom_test_frameworks)]
-#![test_runner(blos::test_runner)]
-#![reexport_test_harness_main = "test_main"]
 
-use blos::{hlt_loop, println, serial_println};
+extern crate alloc;
+
+use blos::{allocator, hlt_loop, memory, println, serial_println};
+use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
+use x86_64::VirtAddr;
 
-/// Freestanding entry point. The bootloader jumps here with interrupts disabled.
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+entry_point!(kernel_main);
+
+/// Typed kernel entry: the bootloader hands us a `BootInfo` with the physical-memory
+/// offset and memory map. We bring up interrupts, paging, and the heap, then idle.
+fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial_println!("BlOS v{} — booting", env!("CARGO_PKG_VERSION"));
     println!("BlOS v{}", env!("CARGO_PKG_VERSION"));
     println!("a lightweight, secure, fast x86_64 kernel");
 
     blos::init();
-    serial_println!("BlOS: kernel initialized");
 
-    #[cfg(test)]
-    test_main();
+    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
+    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    let mut frame_allocator =
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+
+    serial_println!("BlOS: kernel initialized");
+    println!("ready.");
 
     hlt_loop();
 }
 
-#[cfg(not(test))]
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
     serial_println!("KERNEL PANIC: {}", info);
+    println!("KERNEL PANIC: {}", info);
     hlt_loop();
-}
-
-#[cfg(test)]
-#[panic_handler]
-fn panic(info: &PanicInfo) -> ! {
-    blos::test_panic_handler(info)
 }

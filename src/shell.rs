@@ -5,7 +5,7 @@
 //! keyboard scancode stream and runs as an async task on the executor.
 
 use crate::task::keyboard::ScancodeStream;
-use crate::{allocator, interrupts, print, println, vga_buffer};
+use crate::{allocator, print, println, vga_buffer};
 use alloc::string::String;
 use futures_util::stream::StreamExt;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
@@ -200,9 +200,13 @@ fn cmd_bench(args: &str) {
 }
 
 fn cmd_uptime() {
-    use core::sync::atomic::Ordering;
-    let ticks = interrupts::TICKS.load(Ordering::Relaxed);
-    println!("uptime: {ticks} LAPIC timer ticks");
+    let secs = crate::apic::uptime_seconds();
+    let hz = crate::apic::tsc_hz();
+    println!(
+        "uptime: {secs} s  (TSC {} MHz, {} Hz scheduler tick/core)",
+        hz / 1_000_000,
+        1000
+    );
 }
 
 #[cfg(test)]

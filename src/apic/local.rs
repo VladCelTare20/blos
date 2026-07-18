@@ -15,7 +15,13 @@ const REG_ICR_LOW: u64 = 0x300;
 const REG_ICR_HIGH: u64 = 0x310;
 const REG_LVT_TIMER: u64 = 0x320;
 const REG_TIMER_INIT: u64 = 0x380;
+const REG_TIMER_CUR: u64 = 0x390;
 const REG_TIMER_DIV: u64 = 0x3E0;
+
+/// LVT timer mode/mask bits.
+const TIMER_PERIODIC: u32 = 1 << 17;
+const TIMER_MASKED: u32 = 1 << 16;
+const DIVIDE_BY_16: u32 = 0x3;
 
 #[inline]
 fn base() -> u64 {
@@ -64,15 +70,30 @@ pub fn id() -> u32 {
 }
 
 /// Start the LAPIC timer in periodic mode on `vector` with the given initial count
-/// (divide-by-16). The exact frequency is uncalibrated but stable — fine for a tick.
+/// (divide-by-16). Pair `initial_count` with [`calibrate_ticks`] for a real frequency.
 pub fn start_timer(vector: u8, initial_count: u32) {
-    const PERIODIC: u32 = 1 << 17;
-    const DIVIDE_BY_16: u32 = 0x3;
     // SAFETY: programs this core's LVT timer, divide config, and initial count.
     unsafe {
         write(REG_TIMER_DIV, DIVIDE_BY_16);
-        write(REG_LVT_TIMER, PERIODIC | vector as u32);
+        write(REG_LVT_TIMER, TIMER_PERIODIC | vector as u32);
         write(REG_TIMER_INIT, initial_count);
+    }
+}
+
+/// Read the timer's current-count register (counts down from the initial count).
+pub fn timer_current() -> u32 {
+    // SAFETY: reads the read-only current-count register.
+    unsafe { read(REG_TIMER_CUR) }
+}
+
+/// Arm the timer masked (no interrupt) in one-shot mode at the maximum count, for
+/// calibration: `initial - timer_current()` after a known interval gives the tick rate.
+pub fn start_calibration_countdown() {
+    // SAFETY: masked one-shot at max count; produces no interrupt.
+    unsafe {
+        write(REG_TIMER_DIV, DIVIDE_BY_16);
+        write(REG_LVT_TIMER, TIMER_MASKED); // one-shot (bits 17..18 = 0), masked
+        write(REG_TIMER_INIT, u32::MAX);
     }
 }
 

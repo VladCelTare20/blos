@@ -68,16 +68,26 @@ harness = false
 name = "coexist"
 harness = false
 
+[[test]]
+name = "x2apic"
+harness = false
+
 [package.metadata.bootimage]
+# `+x2apic` exposes x2APIC so the LAPIC uses its MSR interface (with the xAPIC MMIO path as
+# the automatic fallback on CPUs that lack it).
 test-args = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
     "-serial", "stdio",
     "-display", "none",
+    "-cpu", "qemu64,+x2apic",
     "-smp", "4",
 ]
 test-success-exit-code = 33
-test-timeout = 120
-run-args = ["-serial", "stdio", "-smp", "4"]
+# Generous wall-clock budget: QEMU timer ticks are wall-time, so a guest can be starved when
+# the host is busy (e.g. building other test binaries). Each test's own logic bounds its work
+# in guest time; this only guards against a wedged VM.
+test-timeout = 300
+run-args = ["-serial", "stdio", "-cpu", "qemu64,+x2apic", "-smp", "4"]
 
 [profile.dev]
 panic = "abort"

@@ -94,6 +94,9 @@ pub fn init(
     memory::map_mmio(mapper, frame_allocator, acpi.io_apic_addr, IOAPIC_VIRT);
     local::set_base(LAPIC_VIRT);
     io_apic::set_base(IOAPIC_VIRT);
+    // Switch to x2APIC (MSR access) if the CPU supports it; otherwise stay on the mapped
+    // xAPIC page. Every later register access is routed by whichever mode this selects.
+    local::init_mode();
 
     // Remap the legacy PIC clear of the exception vectors, then fully mask it so only the
     // APIC delivers interrupts from here on.
@@ -113,6 +116,8 @@ pub fn init(
 /// Enable the LAPIC on an Application Processor and start its timer using the
 /// BSP-calibrated count.
 pub fn init_ap() {
+    // x2APIC mode is per-core hardware state, so each AP must enable it on itself.
+    local::init_mode();
     local::enable(SPURIOUS_VECTOR);
     local::start_timer(TIMER_VECTOR, CALIBRATED_COUNT.load(Ordering::SeqCst));
 }

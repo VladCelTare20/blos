@@ -6,7 +6,15 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use lazy_static::lazy_static;
 use pic8259::ChainedPics;
 use spin::Mutex;
+use x86_64::instructions::port::Port;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
+
+/// Master/slave 8259 command ports, and the OCW3/OCW2 opcodes for reading the
+/// In-Service Register and issuing a manual End-Of-Interrupt.
+const PIC1_COMMAND: u16 = 0x20;
+const PIC2_COMMAND: u16 = 0xA0;
+const OCW3_READ_ISR: u8 = 0x0B;
+const OCW2_EOI: u8 = 0x20;
 
 /// The chained master/slave 8259 PICs, remapped to the offsets from [`crate::config`].
 pub static PICS: Mutex<ChainedPics> =
@@ -43,6 +51,10 @@ lazy_static! {
         }
         idt[InterruptIndex::Timer.as_u8()].set_handler_fn(timer_interrupt_handler);
         idt[InterruptIndex::Keyboard.as_u8()].set_handler_fn(keyboard_interrupt_handler);
+        // Spurious IRQ7 (master) and IRQ15 (slave) can occur on real hardware; without
+        // handlers they would escalate to a double fault.
+        idt[PIC_1_OFFSET + 7].set_handler_fn(spurious_master_handler);
+        idt[PIC_2_OFFSET + 7].set_handler_fn(spurious_slave_handler);
         idt
     };
 }
@@ -73,8 +85,6 @@ extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFr
 }
 
 extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
-    use x86_64::instructions::port::Port;
-
     // SAFETY: 0x60 is the PS/2 data port; reading it retrieves and acknowledges the byte.
     let scancode: u8 = unsafe { Port::new(0x60).read() };
     // Hand off to the async layer — the handler itself stays allocation-free and quick.
@@ -84,6 +94,46 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
     unsafe {
         PICS.lock()
             .notify_end_of_interrupt(InterruptIndex::Keyboard.as_u8());
+    }
+}
+
+/// Read a PIC's In-Service Register (which IRQs it is actively servicing) via OCW3.
+fn read_pic_isr(command_port: u16) -> u8 {
+    let mut port: Port<u8> = Port::new(command_port);
+    // SAFETY: `command_port` is a PIC command port; writing OCW3 selects the ISR and the
+    // following read returns it. Called only from IRQ context (interrupts disabled), so
+    // the select/read pair is never interleaved with other PIC access.
+    unsafe {
+        port.write(OCW3_READ_ISR);
+        port.read()
+    }
+}
+
+/// Spurious IRQ7 on the master PIC. A genuine IRQ7 sets ISR bit 7; a spurious one does
+/// not and must NOT be acknowledged (sending an EOI would drop a later real interrupt).
+extern "x86-interrupt" fn spurious_master_handler(_stack_frame: InterruptStackFrame) {
+    if read_pic_isr(PIC1_COMMAND) & (1 << 7) != 0 {
+        // SAFETY: a real IRQ7 is in service on the master; EOI it.
+        unsafe {
+            PICS.lock().notify_end_of_interrupt(PIC_1_OFFSET + 7);
+        }
+    }
+}
+
+/// Spurious IRQ15 on the slave PIC. A genuine IRQ15 sets the slave ISR bit 7 and needs a
+/// full EOI; a spurious one still arrived via the master's cascade (IRQ2), so only the
+/// master is acknowledged.
+extern "x86-interrupt" fn spurious_slave_handler(_stack_frame: InterruptStackFrame) {
+    if read_pic_isr(PIC2_COMMAND) & (1 << 7) != 0 {
+        // SAFETY: a real IRQ15 is in service; EOI both slave and master.
+        unsafe {
+            PICS.lock().notify_end_of_interrupt(PIC_2_OFFSET + 7);
+        }
+    } else {
+        // SAFETY: spurious IRQ15 — acknowledge only the master's cascade line (IRQ2).
+        unsafe {
+            Port::<u8>::new(PIC1_COMMAND).write(OCW2_EOI);
+        }
     }
 }
 

@@ -12,6 +12,10 @@ use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 
 const PROMPT: &str = "blos> ";
 
+/// Maximum accepted input-line length; further characters are ignored so pathological
+/// input can never grow the line buffer without bound.
+const MAX_LINE_LEN: usize = 256;
+
 /// Line editing plus command dispatch. Feed it decoded keys via [`Shell::handle_key`].
 pub struct Shell {
     line: String,
@@ -49,7 +53,7 @@ impl Shell {
                     vga_buffer::backspace();
                 }
             }
-            DecodedKey::Unicode(c) if !c.is_control() => {
+            DecodedKey::Unicode(c) if !c.is_control() && self.line.len() < MAX_LINE_LEN => {
                 self.line.push(c);
                 print!("{}", c);
             }
@@ -183,5 +187,14 @@ mod tests {
         type_str(&mut shell, "definitely-not-a-command");
         shell.handle_key(DecodedKey::Unicode('\n'));
         assert_eq!(shell.line(), "");
+    }
+
+    #[test_case]
+    fn line_length_is_bounded() {
+        let mut shell = Shell::new();
+        for _ in 0..5000 {
+            shell.handle_key(DecodedKey::Unicode('x'));
+        }
+        assert!(shell.line().len() <= super::MAX_LINE_LEN);
     }
 }

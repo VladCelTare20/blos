@@ -209,4 +209,8 @@ pub fn boot_aps(
             serial_println!("WARNING: AP apic_id {} did not come online", apic_id);
         }
     }
+
+    // Every online core has now installed its per-CPU block, so the allocator's magazine fast
+    // path can safely dereference `this_cpu()`. Turn it on.
+    crate::allocator::enable_percpu_caching();
 }

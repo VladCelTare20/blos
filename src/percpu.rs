@@ -4,6 +4,7 @@
 //! its own address, so [`this_cpu`] is a single `gs:[0]` load. Blocks are allocated once
 //! on the BSP (heap, leaked to `'static`) and each core installs its own.
 
+use crate::allocator::CpuMagazines;
 use crate::sched::deque::Worker;
 use crate::sched::policy::SchedLocal;
 use alloc::boxed::Box;
@@ -26,6 +27,8 @@ pub struct PerCpu {
     pub run_queue: Worker,
     /// Learned-policy state + counters (mutex-guarded; owner-hot, cross-core only for stats).
     pub local: Mutex<SchedLocal>,
+    /// Per-CPU allocation magazines (owner-only, interrupts-off; no lock).
+    pub magazines: CpuMagazines,
 }
 
 static CPU_BLOCKS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
@@ -38,6 +41,7 @@ pub fn allocate(cpu_index: usize, apic_id: u32, run_queue: Worker, num_cpus: usi
         apic_id,
         run_queue,
         local: Mutex::new(SchedLocal::new(cpu_index, num_cpus)),
+        magazines: CpuMagazines::new(),
     }));
     block.self_ptr = block as *const PerCpu as u64;
     CPU_BLOCKS[cpu_index].store(block.self_ptr, Ordering::SeqCst);

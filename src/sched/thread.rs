@@ -252,18 +252,19 @@ static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
 /// deliberately absent here, so they are never queued (and never double-freed).
 static ORPHAN_PIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
-/// CR3s of exited orphan processes whose address spaces are ready to be freed. The scheduler
-/// pushes here when it reclaims a finished orphan thread (which has fully switched off the CPU);
-/// [`crate::user::reap_dead`] drains and frees them outside any scheduler lock.
-static DEAD_CR3S: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Exited orphan processes as `(cr3, pid)` awaiting reclamation. The scheduler pushes here when it
+/// reclaims a finished orphan thread (which has fully switched off the CPU); [`crate::user::reap_dead`]
+/// drains this outside any scheduler lock, freeing each address space and dropping the pid from the
+/// process table.
+static DEAD_CR3S: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
 /// Register `pid` as an orphan process: the reaper reclaims its address space once it exits.
 pub fn mark_orphan(pid: u64) {
     ORPHAN_PIDS.lock().insert(pid);
 }
 
-/// Take the accumulated exited orphan address spaces (by CR3) awaiting reclamation.
-pub fn take_dead_cr3s() -> Vec<u64> {
+/// Take the accumulated exited orphan processes as `(cr3, pid)` pairs awaiting reclamation.
+pub fn take_dead_cr3s() -> Vec<(u64, u64)> {
     core::mem::take(&mut DEAD_CR3S.lock())
 }
 
@@ -317,7 +318,7 @@ fn install_slot(s: &mut Scheduler, slot: Slot) {
         if i != cur && s.slots[i].finished {
             let (pid, cr3) = (s.slots[i].pid, s.slots[i].cr3);
             if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
-                DEAD_CR3S.lock().push(cr3);
+                DEAD_CR3S.lock().push((cr3, pid));
             }
             s.slots[i] = slot;
             return;
@@ -683,7 +684,7 @@ pub fn yield_now() {
                         s.slots[i]._stack = None;
                         let pid = s.slots[i].pid;
                         if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
-                            DEAD_CR3S.lock().push(s.slots[i].cr3);
+                            DEAD_CR3S.lock().push((s.slots[i].cr3, pid));
                         }
                     }
                 }

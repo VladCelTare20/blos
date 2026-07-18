@@ -85,22 +85,90 @@ pub fn last_user_exit_on(apic_id: u8) -> u64 {
     LAST_USER_EXIT_BY_CORE[apic_id as usize].load(Ordering::SeqCst)
 }
 
-/// A process-id keyed table of exit codes, so a parent can `wait` on a child it spawned. Sized
-/// generously; a pid indexes it modulo the length (a real kernel would use a proper pid map).
-/// `RUNNING` marks a live (or never-used) slot.
-const PID_SLOTS: usize = 4096;
-const RUNNING: u64 = u64::MAX;
-static PID_EXIT: [AtomicU64; PID_SLOTS] = [const { AtomicU64::new(RUNNING) }; PID_SLOTS];
-
-fn pid_slot(pid: u64) -> &'static AtomicU64 {
-    &PID_EXIT[(pid as usize) % PID_SLOTS]
+/// A process-table entry. `exit` is `None` while the process runs, `Some(code)` once it exits.
+/// `detached` marks a fire-and-forget process ([`spawn_orphan`]) that no one will `wait` on, so
+/// the reaper drops its entry when it reclaims the address space; a process someone waits on
+/// (`run_program` / `SYS_SPAWN_ASYNC`) is instead removed by the collector, so its result survives
+/// until then.
+#[derive(Clone, Copy)]
+struct ProcEntry {
+    exit: Option<u64>,
+    detached: bool,
 }
 
-/// The exit code of process `pid`, or `None` if it has not exited yet. Lets a supervisor (or a
-/// test) observe a spawned process's result.
+lazy_static! {
+    /// The process table: pid → [`ProcEntry`]. An entry is created at spawn and removed when the
+    /// process is reaped, so the table stays bounded under churn. This replaces an earlier fixed
+    /// `pid % 4096` array, which aliased any two pids 4096 apart — a real hazard once a long-lived
+    /// server churns that many processes.
+    ///
+    /// **Locking:** taken both from syscalls (interrupts off) and from preemptible pollers that
+    /// busy-wait on [`process_exit_code`]. So — like the per-core scheduler lock — every
+    /// acquisition must hold interrupts off for its whole (short) critical section: otherwise a
+    /// timer tick could preempt a poller mid-lock and hand the CPU to a syscall that spins on the
+    /// same lock, deadlocking the core. [`with_table`] enforces that.
+    static ref PROC_TABLE: Mutex<BTreeMap<u64, ProcEntry>> = Mutex::new(BTreeMap::new());
+}
+
+/// Run `f` with the process table locked and interrupts off (see the locking note on `PROC_TABLE`).
+fn with_table<R>(f: impl FnOnce(&mut BTreeMap<u64, ProcEntry>) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| f(&mut PROC_TABLE.lock()))
+}
+
+/// Register `pid` as a live process. `detached` = fire-and-forget (no waiter will collect it).
+/// Called at spawn, before the child can run.
+fn proc_register(pid: u64, detached: bool) {
+    with_table(|t| {
+        t.insert(
+            pid,
+            ProcEntry {
+                exit: None,
+                detached,
+            },
+        )
+    });
+}
+
+/// Record process `pid`'s exit `code`. Upserts, so a process that was spawned directly (via the
+/// scheduler, without going through the launchers that pre-register it) still has its result
+/// recorded for a `wait`/poll — matching the old always-record array.
+fn proc_set_exit(pid: u64, code: u64) {
+    with_table(|t| {
+        t.entry(pid)
+            .and_modify(|e| e.exit = Some(code))
+            .or_insert(ProcEntry {
+                exit: Some(code),
+                detached: false,
+            });
+    });
+}
+
+/// Remove `pid` from the process table once its result has been collected, keeping the table
+/// bounded. Idempotent.
+fn proc_reap(pid: u64) {
+    with_table(|t| t.remove(&pid));
+}
+
+/// Remove `pid` only if it is a detached (fire-and-forget) process — the reaper's cleanup path.
+/// A process someone waits on is left for its collector, so its exit code isn't lost.
+fn proc_reap_if_detached(pid: u64) {
+    with_table(|t| {
+        if t.get(&pid).is_some_and(|e| e.detached) {
+            t.remove(&pid);
+        }
+    });
+}
+
+/// The exit code of process `pid`, or `None` if it has not exited yet (or was already reaped).
+/// Non-destructive — lets a supervisor (or a test) poll a spawned process's result.
 pub fn process_exit_code(pid: u64) -> Option<u64> {
-    let code = pid_slot(pid).load(Ordering::SeqCst);
-    (code != RUNNING).then_some(code)
+    with_table(|t| t.get(&pid).and_then(|e| e.exit))
+}
+
+/// Number of processes currently tracked (live or exited-but-not-yet-reaped). For tests/inspection
+/// — a bounded value under churn is what distinguishes the reaped map from an ever-growing one.
+pub fn proc_table_len() -> usize {
+    with_table(|t| t.len())
 }
 
 /// Reclaim the address spaces of exited **orphan** processes — those launched to run on their own
@@ -116,12 +184,17 @@ pub fn reap_dead() {
         return;
     }
     crate::memory::with_global(|_m, fa, phys| {
-        for cr3 in dead {
+        for (cr3, _pid) in &dead {
             // SAFETY: each CR3 belongs to a process that has exited and switched off every CPU, so
             // its page table is not loaded anywhere; freeing its private mappings is sound.
-            unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
+            unsafe { crate::process::AddressSpace::from_cr3(*cr3, phys).free(fa) };
         }
     });
+    // Drop reaped *fire-and-forget* orphans from the process table too (they have no `wait` to
+    // collect them). Orphans a parent still waits on keep their entry until that `wait` collects it.
+    for (_cr3, pid) in &dead {
+        proc_reap_if_detached(*pid);
+    }
 }
 
 /// Load and launch the program at `path` with argument line `args` as a fire-and-forget
@@ -138,7 +211,7 @@ pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         PID_ARGS.lock().insert(pid, args.as_bytes().to_vec());
-        pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+        proc_register(pid, true); // fire-and-forget: the reaper drops the entry, no waiter collects
         crate::sched::thread::mark_orphan(pid);
         pid
     });
@@ -543,7 +616,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     // The parent collects the result with `wait`, but nothing frees the child's address space, so
     // register it as an orphan for the reaper to reclaim once it exits.
     PID_ARGS.lock().insert(pid, args);
-    pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+    proc_register(pid, false); // the parent collects the result with `wait`
     crate::sched::thread::mark_orphan(pid);
     pid
 }
@@ -604,7 +677,7 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         PID_ARGS.lock().insert(pid, args.as_bytes().to_vec());
-        pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+        proc_register(pid, false); // we wait for and collect this child below
         pid
     });
     let code = loop {
@@ -613,9 +686,10 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
         }
         crate::sched::thread::yield_now();
     };
-    // The child is on this core, and `terminate` runs with interrupts off, so by the time we
-    // observe its exit it has fully switched off the CPU — its address space is inactive and safe
-    // to reclaim.
+    proc_reap(pid); // result collected — drop the table entry
+                    // The child is on this core, and `terminate` runs with interrupts off, so by the time we
+                    // observe its exit it has fully switched off the CPU — its address space is inactive and safe
+                    // to reclaim.
     crate::memory::with_global(|_m, fa, phys| {
         // SAFETY: the child process has exited and its CR3 is no longer loaded on any core.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
@@ -639,9 +713,9 @@ fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {
 /// re-checking each time it is rescheduled.
 fn sys_wait(pid: u64) -> u64 {
     loop {
-        let code = pid_slot(pid).load(Ordering::SeqCst);
-        if code != RUNNING {
-            // Collecting a child is the natural moment to reclaim any exited orphan siblings.
+        if let Some(code) = process_exit_code(pid) {
+            proc_reap(pid); // collected — drop the table entry
+                            // Collecting a child is the natural moment to reclaim exited orphan siblings.
             reap_dead();
             return code;
         }
@@ -725,7 +799,7 @@ fn terminate(code: u64) -> ! {
     if pid != 0 {
         // Reclaim the process's kernel-side resources: its open sockets and its argument record.
         crate::net::socket::close_owned_by(pid);
-        pid_slot(pid).store(code, Ordering::SeqCst);
+        proc_set_exit(pid, code);
         PID_ARGS.lock().remove(&pid);
     }
     crate::sched::thread::exit();

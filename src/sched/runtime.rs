@@ -113,9 +113,14 @@ pub fn schedule(task: Arc<Task>) {
 
 /// Push a task handle onto a run queue (the current core's deque, else the injector) and
 /// wake a parked core to pick it up.
+/// If a core's local deque already holds this many tasks, place new work on the injector
+/// instead so idle cores pick it up — proactive load spreading rather than piling on.
+const SPREAD_THRESHOLD: usize = 128;
+
 fn enqueue(task: Arc<Task>) {
     let handle = task::into_handle(task);
-    let pushed = percpu::current().is_some_and(|cpu| cpu.run_queue.push(handle));
+    let pushed = percpu::current()
+        .is_some_and(|cpu| cpu.run_queue.len() < SPREAD_THRESHOLD && cpu.run_queue.push(handle));
     if !pushed {
         injector().push(handle);
     }
@@ -162,8 +167,10 @@ fn steal(_cpu_index: usize) -> Option<usize> {
         return None;
     }
     let cpu = percpu::this_cpu();
-    // Try up to `n` bandit-chosen victims, learning from each outcome.
-    for _ in 0..n {
+    // The self-tuning budget: try few victims when the machine is balanced, more when
+    // steals are paying off. Each attempt targets a bandit-chosen victim.
+    let budget = cpu.local.lock().tuner.victim_budget(n).max(1);
+    for _ in 0..budget {
         let victim = cpu.local.lock().bandit.choose_victim()?;
         let stolen = loop {
             match stealers[victim].steal() {
@@ -174,6 +181,7 @@ fn steal(_cpu_index: usize) -> Option<usize> {
         };
         let mut local = cpu.local.lock();
         local.bandit.record(victim, stolen.is_some());
+        local.tuner.record(stolen.is_some());
         if stolen.is_some() {
             local.stats.steals += 1;
             return stolen;

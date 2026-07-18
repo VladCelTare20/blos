@@ -94,6 +94,35 @@ impl Bandit {
     }
 }
 
+/// Adapts how hard a core tries to steal. When steals pay off (the system is imbalanced)
+/// it scans more victims; when they keep coming up empty (balanced) it backs off toward
+/// parking — so a balanced machine wastes no cycles chasing empty deques, and an
+/// imbalanced one rebalances fast. A learned, self-tuning knob on the steal path.
+#[derive(Default)]
+pub struct StealTuner {
+    /// Fixed-point EWMA of steal success.
+    success: u64,
+}
+
+impl StealTuner {
+    /// How many victims to try this round: 1 when balanced, up to `num_cpus - 1` when steals
+    /// are paying off.
+    pub fn victim_budget(&self, num_cpus: usize) -> usize {
+        if num_cpus < 2 {
+            return 0;
+        }
+        let max = num_cpus - 1;
+        let frac = (self.success as usize).min(SCALE as usize);
+        1 + frac * (max - 1) / SCALE as usize
+    }
+
+    /// Fold a steal outcome into the success estimate.
+    pub fn record(&mut self, success: bool) {
+        let sample = if success { SCALE } else { 0 };
+        self.success = ewma_update(self.success, sample, 4);
+    }
+}
+
 /// Observable per-core scheduler counters.
 #[derive(Default, Clone, Copy)]
 pub struct SchedStats {
@@ -112,21 +141,41 @@ pub struct SchedStats {
 /// cores only when dumping stats.
 pub struct SchedLocal {
     pub bandit: Bandit,
+    pub tuner: StealTuner,
     pub stats: SchedStats,
+    pub num_cpus: usize,
 }
 
 impl SchedLocal {
     pub fn new(self_idx: usize, num_cpus: usize) -> Self {
         SchedLocal {
             bandit: Bandit::new(self_idx, num_cpus),
+            tuner: StealTuner::default(),
             stats: SchedStats::default(),
+            num_cpus,
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{ewma_update, Bandit, SCALE};
+    use super::{ewma_update, Bandit, StealTuner, SCALE};
+
+    #[test_case]
+    fn steal_tuner_backs_off_when_balanced_and_ramps_when_not() {
+        let mut t = StealTuner::default();
+        for _ in 0..50 {
+            t.record(false);
+        }
+        assert_eq!(t.victim_budget(8), 1, "balanced → minimal budget");
+        for _ in 0..50 {
+            t.record(true);
+        }
+        assert!(
+            t.victim_budget(8) >= 6,
+            "steals paying off → near-max budget"
+        );
+    }
 
     #[test_case]
     fn ewma_converges_to_a_constant_sample() {

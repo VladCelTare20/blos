@@ -31,6 +31,7 @@ pub mod serial;
 pub mod shell;
 pub mod smp;
 pub mod task;
+pub mod time;
 pub mod topology;
 pub mod vga_buffer;
 pub mod watchdog;

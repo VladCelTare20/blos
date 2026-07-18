@@ -121,6 +121,7 @@ impl Shell {
             "sched" => cmd_sched(),
             "topology" => cmd_topology(),
             "watchdog" => cmd_watchdog(),
+            "date" => cmd_date(),
             "bench" => cmd_bench(args),
             "pwd" => println!("{}", self.cwd),
             "cd" => self.cmd_cd(args),
@@ -232,16 +233,15 @@ impl Shell {
                     crate::fs::FileKind::Dir => "directory",
                     crate::fs::FileKind::File => "file",
                 };
+                let unit = if m.kind == crate::fs::FileKind::Dir {
+                    "entries"
+                } else {
+                    "bytes"
+                };
+                let modified = fmt_time(&crate::time::unix_to_civil(m.mtime));
                 println!(
-                    "{}: {} ({} {})",
-                    path,
-                    kind,
-                    m.size,
-                    if m.kind == crate::fs::FileKind::Dir {
-                        "entries"
-                    } else {
-                        "bytes"
-                    }
+                    "{path}: {kind} ({} {unit}), modified {modified} UTC",
+                    m.size
                 );
             }
             Err(e) => println!("stat: {}: {}", path, fs_err(e)),
@@ -295,6 +295,24 @@ fn normalize(path: &str) -> String {
     s
 }
 
+fn cmd_date() {
+    let dt = crate::time::unix_to_civil(crate::time::now_unix());
+    println!("{} UTC", fmt_time(&dt));
+}
+
+/// Format a `DateTime` as `YYYY-MM-DD HH:MM:SS`.
+fn fmt_time(dt: &crate::time::DateTime) -> String {
+    alloc::format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        dt.year,
+        dt.month,
+        dt.day,
+        dt.hour,
+        dt.minute,
+        dt.second
+    )
+}
+
 /// A short message for a filesystem error.
 fn fs_err(e: crate::fs::FsError) -> &'static str {
     use crate::fs::FsError::*;
@@ -311,7 +329,7 @@ fn fs_err(e: crate::fs::FsError) -> &'static str {
 fn cmd_help() {
     println!("BlOS shell commands:");
     println!("  help / clear / echo / panic");
-    println!("  system:  mem  uptime  cores  sched  topology  watchdog  bench [n]");
+    println!("  system:  mem  uptime  date  cores  sched  topology  watchdog  bench [n]");
     println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
     println!("           mkdir <d>   write <f> <text>   rm <path>");
 }

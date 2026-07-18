@@ -154,6 +154,7 @@ pub fn init(
     local::enable(SPURIOUS_VECTOR);
     io_apic::set_irq(1, KEYBOARD_VECTOR, local::id() as u8);
     calibrate();
+    crate::time::init();
     crate::power::init();
     start_scheduler_timer();
 }

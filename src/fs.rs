@@ -40,11 +40,13 @@ pub enum FileKind {
     Dir,
 }
 
-/// A node's metadata: what it is and (for files) how many bytes it holds.
+/// A node's metadata: what it is, its size (bytes for files, entries for dirs), and the Unix
+/// timestamp of its last modification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Metadata {
     pub kind: FileKind,
     pub size: usize,
+    pub mtime: u64,
 }
 
 /// One entry in a directory listing.
@@ -53,14 +55,25 @@ pub struct DirEntry {
     pub name: String,
     pub kind: FileKind,
     pub size: usize,
+    pub mtime: u64,
 }
 
 type NodeId = usize;
 const ROOT: NodeId = 0;
 
-enum Node {
+enum NodeKind {
     File(Vec<u8>),
     Dir(BTreeMap<String, NodeId>),
+}
+
+struct Node {
+    kind: NodeKind,
+    mtime: u64,
+}
+
+/// Current wall-clock time in Unix seconds, for stamping modifications.
+fn now() -> u64 {
+    crate::time::now_unix()
 }
 
 /// The in-memory filesystem tree.
@@ -85,14 +98,20 @@ impl Ramfs {
     /// A fresh filesystem with an empty root directory.
     pub fn new() -> Self {
         let mut nodes = BTreeMap::new();
-        nodes.insert(ROOT, Node::Dir(BTreeMap::new()));
+        nodes.insert(
+            ROOT,
+            Node {
+                kind: NodeKind::Dir(BTreeMap::new()),
+                mtime: now(),
+            },
+        );
         Ramfs { nodes, next: 1 }
     }
 
-    fn alloc(&mut self, node: Node) -> NodeId {
+    fn alloc(&mut self, kind: NodeKind) -> NodeId {
         let id = self.next;
         self.next += 1;
-        self.nodes.insert(id, node);
+        self.nodes.insert(id, Node { kind, mtime: now() });
         id
     }
 
@@ -109,12 +128,12 @@ impl Ramfs {
                 }
                 name => {
                     let cur = *stack.last().unwrap();
-                    match self.nodes.get(&cur) {
-                        Some(Node::Dir(children)) => {
+                    match self.nodes.get(&cur).map(|n| &n.kind) {
+                        Some(NodeKind::Dir(children)) => {
                             let child = *children.get(name).ok_or(FsError::NotFound)?;
                             stack.push(child);
                         }
-                        Some(Node::File(_)) => return Err(FsError::NotADirectory),
+                        Some(NodeKind::File(_)) => return Err(FsError::NotADirectory),
                         None => return Err(FsError::NotFound),
                     }
                 }
@@ -128,23 +147,26 @@ impl Ramfs {
     fn parent_dir(&self, path: &str) -> Result<(NodeId, String), FsError> {
         let (parent, name) = split_parent(path).ok_or(FsError::InvalidPath)?;
         let pid = self.resolve(parent)?;
-        match self.nodes.get(&pid) {
-            Some(Node::Dir(_)) => Ok((pid, name.to_string())),
-            Some(Node::File(_)) => Err(FsError::NotADirectory),
+        match self.nodes.get(&pid).map(|n| &n.kind) {
+            Some(NodeKind::Dir(_)) => Ok((pid, name.to_string())),
+            Some(NodeKind::File(_)) => Err(FsError::NotADirectory),
             None => Err(FsError::NotFound),
         }
     }
 
     fn child(&self, dir: NodeId, name: &str) -> Option<NodeId> {
-        match self.nodes.get(&dir) {
-            Some(Node::Dir(children)) => children.get(name).copied(),
+        match self.nodes.get(&dir).map(|n| &n.kind) {
+            Some(NodeKind::Dir(children)) => children.get(name).copied(),
             _ => None,
         }
     }
 
     fn link(&mut self, dir: NodeId, name: String, id: NodeId) {
-        if let Some(Node::Dir(children)) = self.nodes.get_mut(&dir) {
-            children.insert(name, id);
+        if let Some(node) = self.nodes.get_mut(&dir) {
+            if let NodeKind::Dir(children) = &mut node.kind {
+                children.insert(name, id);
+                node.mtime = now();
+            }
         }
     }
 
@@ -154,7 +176,7 @@ impl Ramfs {
         if self.child(pid, &name).is_some() {
             return Err(FsError::AlreadyExists);
         }
-        let id = self.alloc(Node::Dir(BTreeMap::new()));
+        let id = self.alloc(NodeKind::Dir(BTreeMap::new()));
         self.link(pid, name, id);
         Ok(())
     }
@@ -179,16 +201,17 @@ impl Ramfs {
     pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
         let (pid, name) = self.parent_dir(path)?;
         match self.child(pid, &name) {
-            Some(id) => match self.nodes.get_mut(&id) {
-                Some(Node::File(content)) => {
+            Some(id) => match self.nodes.get_mut(&id).map(|n| (&mut n.kind, &mut n.mtime)) {
+                Some((NodeKind::File(content), mtime)) => {
                     content.clear();
                     content.extend_from_slice(data);
+                    *mtime = now();
                     Ok(())
                 }
                 _ => Err(FsError::IsADirectory),
             },
             None => {
-                let id = self.alloc(Node::File(data.to_vec()));
+                let id = self.alloc(NodeKind::File(data.to_vec()));
                 self.link(pid, name, id);
                 Ok(())
             }
@@ -199,15 +222,16 @@ impl Ramfs {
     pub fn append(&mut self, path: &str, data: &[u8]) -> Result<usize, FsError> {
         let (pid, name) = self.parent_dir(path)?;
         match self.child(pid, &name) {
-            Some(id) => match self.nodes.get_mut(&id) {
-                Some(Node::File(content)) => {
+            Some(id) => match self.nodes.get_mut(&id).map(|n| (&mut n.kind, &mut n.mtime)) {
+                Some((NodeKind::File(content), mtime)) => {
                     content.extend_from_slice(data);
+                    *mtime = now();
                     Ok(content.len())
                 }
                 _ => Err(FsError::IsADirectory),
             },
             None => {
-                let id = self.alloc(Node::File(data.to_vec()));
+                let id = self.alloc(NodeKind::File(data.to_vec()));
                 self.link(pid, name, id);
                 Ok(data.len())
             }
@@ -216,25 +240,26 @@ impl Ramfs {
 
     /// Read the whole file at `path`.
     pub fn read(&self, path: &str) -> Result<Vec<u8>, FsError> {
-        match self.nodes.get(&self.resolve(path)?) {
-            Some(Node::File(content)) => Ok(content.clone()),
-            Some(Node::Dir(_)) => Err(FsError::IsADirectory),
+        match self.nodes.get(&self.resolve(path)?).map(|n| &n.kind) {
+            Some(NodeKind::File(content)) => Ok(content.clone()),
+            Some(NodeKind::Dir(_)) => Err(FsError::IsADirectory),
             None => Err(FsError::NotFound),
         }
     }
 
     /// List the directory at `path`, sorted by name.
     pub fn list(&self, path: &str) -> Result<Vec<DirEntry>, FsError> {
-        match self.nodes.get(&self.resolve(path)?) {
-            Some(Node::Dir(children)) => Ok(children
+        match self.nodes.get(&self.resolve(path)?).map(|n| &n.kind) {
+            Some(NodeKind::Dir(children)) => Ok(children
                 .iter()
                 .map(|(name, &id)| DirEntry {
                     name: name.clone(),
                     kind: self.kind_of(id),
                     size: self.size_of(id),
+                    mtime: self.mtime_of(id),
                 })
                 .collect()),
-            Some(Node::File(_)) => Err(FsError::NotADirectory),
+            Some(NodeKind::File(_)) => Err(FsError::NotADirectory),
             None => Err(FsError::NotFound),
         }
     }
@@ -245,6 +270,7 @@ impl Ramfs {
         Ok(Metadata {
             kind: self.kind_of(id),
             size: self.size_of(id),
+            mtime: self.mtime_of(id),
         })
     }
 
@@ -257,31 +283,38 @@ impl Ramfs {
     pub fn remove(&mut self, path: &str) -> Result<(), FsError> {
         let (pid, name) = self.parent_dir(path)?;
         let id = self.child(pid, &name).ok_or(FsError::NotFound)?;
-        if let Some(Node::Dir(children)) = self.nodes.get(&id) {
+        if let Some(NodeKind::Dir(children)) = self.nodes.get(&id).map(|n| &n.kind) {
             if !children.is_empty() {
                 return Err(FsError::NotEmpty);
             }
         }
-        if let Some(Node::Dir(children)) = self.nodes.get_mut(&pid) {
-            children.remove(&name);
+        if let Some(node) = self.nodes.get_mut(&pid) {
+            if let NodeKind::Dir(children) = &mut node.kind {
+                children.remove(&name);
+                node.mtime = now();
+            }
         }
         self.nodes.remove(&id);
         Ok(())
     }
 
     fn kind_of(&self, id: NodeId) -> FileKind {
-        match self.nodes.get(&id) {
-            Some(Node::Dir(_)) => FileKind::Dir,
+        match self.nodes.get(&id).map(|n| &n.kind) {
+            Some(NodeKind::Dir(_)) => FileKind::Dir,
             _ => FileKind::File,
         }
     }
 
     fn size_of(&self, id: NodeId) -> usize {
-        match self.nodes.get(&id) {
-            Some(Node::File(c)) => c.len(),
-            Some(Node::Dir(c)) => c.len(),
+        match self.nodes.get(&id).map(|n| &n.kind) {
+            Some(NodeKind::File(c)) => c.len(),
+            Some(NodeKind::Dir(c)) => c.len(),
             None => 0,
         }
+    }
+
+    fn mtime_of(&self, id: NodeId) -> u64 {
+        self.nodes.get(&id).map_or(0, |n| n.mtime)
     }
 }
 

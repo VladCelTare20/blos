@@ -334,49 +334,46 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     crate::sched::runtime::wake_one_idle();
 }
 
-/// Live-migrate one runnable compute thread from the core with APIC id `peer_apic` to this
-/// core, for active load balancing. Returns whether a thread was moved.
-///
-/// It never takes the peer's current thread, its executor (slot 0, no owned stack), or a
-/// thread whose context is mid-save (marked in [`RELEASING`]) — so a migrated thread is always
-/// fully **off-cpu**: its saved `rsp` and stack are settled and can be resumed on another core.
-/// Both schedulers are locked in APIC-id order (a global order, so no ABBA deadlock).
-pub fn migrate_from(peer_apic: u8) -> bool {
-    let me = apic::local::id() as usize;
-    let peer = peer_apic as usize;
-    if me == peer {
+/// Move one runnable compute thread from core `from` to core `to` (both APIC ids). The moved
+/// slot is never the source's current thread, its executor (slot 0, no owned stack), or a
+/// thread mid-save (marked in [`RELEASING`]) — so it is always fully **off-cpu**: its saved
+/// `rsp` and stack are settled and can be resumed on another core. Both schedulers are locked
+/// in APIC-id order (a global order, so no ABBA deadlock). Returns whether a thread was moved.
+fn move_thread(from: usize, to: usize) -> bool {
+    if from == to {
         return false;
     }
-    let (lo, hi) = if me < peer { (me, peer) } else { (peer, me) };
+    let (lo, hi) = if from < to { (from, to) } else { (to, from) };
     interrupts::without_interrupts(|| {
         let mut g_lo = SCHED[lo].lock();
         let mut g_hi = SCHED[hi].lock();
-        // Bind me/peer to the two guards (distinct, so both borrows are sound).
-        let (me_opt, peer_opt) = if me == lo {
+        // Bind from/to to the two guards (distinct, so both borrows are sound).
+        let (from_opt, to_opt) = if from == lo {
             (g_lo.as_mut(), g_hi.as_mut())
         } else {
             (g_hi.as_mut(), g_lo.as_mut())
         };
-        let (Some(me_s), Some(peer_s)) = (me_opt, peer_opt) else {
+        let (Some(from_s), Some(to_s)) = (from_opt, to_opt) else {
             return false;
         };
-        let cur = peer_s.current;
-        let releasing = RELEASING[peer].load(Ordering::Acquire);
+        let cur = from_s.current;
+        let releasing = RELEASING[from].load(Ordering::Acquire);
         let Some(j) =
-            peer_s.slots.iter().enumerate().position(|(i, sl)| {
+            from_s.slots.iter().enumerate().position(|(i, sl)| {
                 i != cur && i != releasing && !sl.finished && sl._stack.is_some()
             })
         else {
             return false;
         };
-        // Detach from the peer (tombstone the slot) and attach to us at a fair-share vruntime.
-        let stack = peer_s.slots[j]._stack.take();
-        let rsp = peer_s.slots[j].rsp;
-        let weight = peer_s.slots[j].weight;
-        let class = peer_s.slots[j].class;
-        peer_s.slots[j].finished = true;
-        let vruntime = me_s.min_vruntime();
-        me_s.slots.push(Slot {
+        // Detach from the source (tombstone the slot) and attach to the target at a fair-share
+        // vruntime.
+        let stack = from_s.slots[j]._stack.take();
+        let rsp = from_s.slots[j].rsp;
+        let weight = from_s.slots[j].weight;
+        let class = from_s.slots[j].class;
+        from_s.slots[j].finished = true;
+        let vruntime = to_s.min_vruntime();
+        to_s.slots.push(Slot {
             rsp,
             _stack: stack,
             finished: false,
@@ -386,6 +383,28 @@ pub fn migrate_from(peer_apic: u8) -> bool {
         });
         true
     })
+}
+
+/// Live-migrate (pull) one runnable compute thread from the core with APIC id `peer_apic` to
+/// this core, for idle-core load balancing. Returns whether a thread was moved.
+pub fn migrate_from(peer_apic: u8) -> bool {
+    move_thread(peer_apic as usize, apic::local::id() as usize)
+}
+
+/// Push every compute thread off this core onto the given online peers (round-robin), waking
+/// each so it runs the pushed work. Used to drain a core that is going offline. The caller
+/// must be the executor (thread 0), so all compute threads are non-current and movable.
+pub fn migrate_all_to(online_peers: &[u8]) {
+    if online_peers.is_empty() {
+        return;
+    }
+    let me = apic::local::id() as usize;
+    let mut i = 0usize;
+    while move_thread(me, online_peers[i % online_peers.len()] as usize) {
+        let peer = online_peers[i % online_peers.len()];
+        apic::local::send_fixed_ipi(peer, crate::interrupts::WAKE_VECTOR);
+        i += 1;
+    }
 }
 
 /// Number of runnable (non-finished) threads on the core with APIC id `apic_id`, or

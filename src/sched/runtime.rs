@@ -42,6 +42,103 @@ pub fn heartbeat(cpu_index: usize) -> u64 {
         .map_or(0, |h| h.load(Ordering::Relaxed))
 }
 
+/// CPU hotplug state. `ONLINE` (default true) is whether a core participates in scheduling;
+/// `OFFLINE_REQ` is a pending request for a core to drain its work and park itself.
+static ONLINE: [core::sync::atomic::AtomicBool; percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(true) }; percpu::MAX_CPUS];
+static OFFLINE_REQ: [core::sync::atomic::AtomicBool; percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; percpu::MAX_CPUS];
+
+/// Whether core `cpu_index` is online (participating in scheduling).
+pub fn is_online(cpu_index: usize) -> bool {
+    ONLINE
+        .get(cpu_index)
+        .is_none_or(|f| f.load(Ordering::Acquire))
+}
+
+/// Offline core `cpu_index`: it drains its threads to online peers and its async queue to the
+/// injector, then parks until [`online`]d. Requires at least one other online core to take the
+/// work; returns whether the core went offline. Blocks until it has.
+pub fn offline(cpu_index: usize) -> bool {
+    let Ok(apic_ids) = APIC_IDS.try_get() else {
+        return false;
+    };
+    if cpu_index >= apic_ids.len() || !is_online(cpu_index) {
+        return false;
+    }
+    // Need somewhere to put the work.
+    if (0..apic_ids.len()).all(|i| i == cpu_index || !is_online(i)) {
+        return false;
+    }
+    OFFLINE_REQ[cpu_index].store(true, Ordering::SeqCst);
+    // Nudge the target so it reaches the offline check promptly (it may be parked).
+    apic::local::send_fixed_ipi(apic_ids[cpu_index], interrupts::WAKE_VECTOR);
+    while is_online(cpu_index) {
+        core::hint::spin_loop();
+    }
+    true
+}
+
+/// Bring core `cpu_index` back online after [`offline`]; blocks until it resumes.
+pub fn online(cpu_index: usize) {
+    let Ok(apic_ids) = APIC_IDS.try_get() else {
+        return;
+    };
+    if cpu_index >= apic_ids.len() {
+        return;
+    }
+    OFFLINE_REQ[cpu_index].store(false, Ordering::SeqCst);
+    // wake_one_idle skips offline cores, so wake this one directly.
+    apic::local::send_fixed_ipi(apic_ids[cpu_index], interrupts::WAKE_VECTOR);
+    while !is_online(cpu_index) {
+        core::hint::spin_loop();
+    }
+}
+
+/// Drain this core and park it (an extended RCU-quiescent state) until it is brought back
+/// online. Runs in the executor (thread 0) context, so every compute thread is non-current and
+/// can be pushed to a peer.
+fn go_offline(cpu_index: usize) {
+    let apic_ids = APIC_IDS.try_get().map(Vec::as_slice).unwrap_or(&[]);
+    let me = apic::local::id() as u8;
+    let peers: Vec<u8> = apic_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, a)| a != me && is_online(i))
+        .map(|(_, a)| a)
+        .collect();
+
+    // Hand off compute threads and queued async work.
+    super::thread::migrate_all_to(&peers);
+    let cpu = percpu::this_cpu();
+    while let Some(handle) = cpu.run_queue.pop() {
+        injector().push(handle);
+    }
+    wake_one_idle();
+
+    // Park (RCU-idle so grace periods don't wait on us) until onlined.
+    rcu::enter_idle(cpu_index);
+    if let Ok(parked) = PARKED.try_get() {
+        parked[cpu_index].store(true, Ordering::SeqCst);
+    }
+    ONLINE[cpu_index].store(false, Ordering::SeqCst);
+    while OFFLINE_REQ[cpu_index].load(Ordering::SeqCst) {
+        use x86_64::instructions::interrupts as irq;
+        irq::disable();
+        if OFFLINE_REQ[cpu_index].load(Ordering::SeqCst) {
+            irq::enable_and_hlt();
+        } else {
+            irq::enable();
+        }
+    }
+    ONLINE[cpu_index].store(true, Ordering::SeqCst);
+    if let Ok(parked) = PARKED.try_get() {
+        parked[cpu_index].store(false, Ordering::SeqCst);
+    }
+    rcu::exit_idle(cpu_index);
+}
+
 /// Whether core `cpu_index` is currently parked (idle). A frozen heartbeat on a parked core
 /// is expected; on a non-parked core it means the core is wedged.
 pub fn is_parked(cpu_index: usize) -> bool {
@@ -87,7 +184,10 @@ pub fn spawn_thread_balanced(entry: extern "C" fn() -> !) {
     let target = apic_ids
         .iter()
         .copied()
-        .min_by_key(|&a| super::thread::runnable_count(a))
+        .enumerate()
+        .filter(|&(i, _)| is_online(i))
+        .min_by_key(|&(_, a)| super::thread::runnable_count(a))
+        .map(|(_, a)| a)
         .unwrap_or_else(|| apic::local::id() as u8);
     super::thread::spawn_on(target, entry);
 }
@@ -338,7 +438,8 @@ pub(crate) fn wake_one_idle() {
         return;
     };
     for (i, flag) in parked.iter().enumerate() {
-        if flag.swap(false, Ordering::SeqCst) {
+        // Skip offline cores — they must stay parked until explicitly brought online.
+        if is_online(i) && flag.swap(false, Ordering::SeqCst) {
             apic::local::send_fixed_ipi(apic_ids[i], interrupts::WAKE_VECTOR);
             return;
         }
@@ -354,6 +455,10 @@ pub fn run(cpu_index: usize) -> ! {
     super::thread::init_current();
     super::thread::enable_preemption();
     loop {
+        // Honor a hotplug offline request: drain and park until brought back online.
+        if OFFLINE_REQ[cpu_index].load(Ordering::Relaxed) {
+            go_offline(cpu_index);
+        }
         // Liveness heartbeat for the watchdog + a quiescent state for RCU (the executor holds
         // no RCU references between iterations — read sections run preemption-disabled, so
         // they always complete before we get here).

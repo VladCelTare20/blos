@@ -93,6 +93,12 @@ impl Process {
         crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top);
     }
 
+    /// Like [`Process::spawn`], but place the userspace thread on the core with APIC id
+    /// `apic_id`, so processes run in parallel across cores.
+    pub fn spawn_on(self, apic_id: u8) {
+        crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top);
+    }
+
     /// Load an ELF into a fresh, isolated address space.
     pub fn load(
         elf: &[u8],

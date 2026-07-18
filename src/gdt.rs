@@ -73,24 +73,55 @@ pub fn selectors() -> &'static Selectors {
     &GDT.1
 }
 
-/// The stack (RSP0) the CPU switches to on a ring-3 → ring-0 transition.
-pub fn privilege_stack() -> VirtAddr {
-    TSS.privilege_stack_table[0]
+/// Base address of the TSS currently loaded on *this* core, decoded from the task register and
+/// the GDT — so RSP0 helpers touch the right per-core TSS without any registration step (the BSP
+/// and each AP load their own TSS at boot, before per-CPU state is even installed).
+fn current_tss_base() -> u64 {
+    let tr: u16;
+    let mut gdtr = [0u8; 10]; // 2-byte limit + 8-byte base
+                              // SAFETY: `str` reads the task register; `sgdt` stores the GDT pointer into our buffer.
+    unsafe {
+        core::arch::asm!("str {0:x}", out(reg) tr, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("sgdt [{}]", in(reg) gdtr.as_mut_ptr(), options(nostack, preserves_flags));
+    }
+    let gdt_base = u64::from_le_bytes(gdtr[2..10].try_into().unwrap());
+    let desc = (gdt_base + (tr & !0x7) as u64) as *const u8;
+    // Decode the 64-bit system-segment (TSS) descriptor's split base field.
+    // SAFETY: the task register indexes a valid 16-byte TSS descriptor in the loaded GDT.
+    unsafe {
+        let d = |i: usize| *desc.add(i) as u64;
+        d(2) | (d(3) << 8)
+            | (d(4) << 16)
+            | (d(7) << 24)
+            | (d(8) << 32)
+            | (d(9) << 40)
+            | (d(10) << 48)
+            | (d(11) << 56)
+    }
 }
 
-/// Set the RSP0 the CPU switches to on the *next* ring-3 → ring-0 transition. Used to give each
-/// level of nested userspace (a program that `spawn`s another) its own kernel syscall stack, so
-/// an inner program's syscalls don't clobber an outer one's in-flight stack frame.
+/// Byte offset of `privilege_stack_table[0]` (RSP0) within the packed TSS: it follows the
+/// 4-byte `reserved_1` field.
+const RSP0_OFFSET: u64 = 4;
+
+/// The stack (RSP0) the CPU switches to on a ring-3 → ring-0 transition, on this core.
+pub fn privilege_stack() -> VirtAddr {
+    // SAFETY: reading RSP0 from this core's live TSS (packed, so an unaligned u64 read).
+    let rsp0 = unsafe { ((current_tss_base() + RSP0_OFFSET) as *const u64).read_unaligned() };
+    VirtAddr::new(rsp0)
+}
+
+/// Set the RSP0 the CPU switches to on the *next* ring-3 → ring-0 transition on this core. Used
+/// both to give nested userspace its own syscall stack and, per context switch, to point RSP0 at
+/// the incoming userspace thread's kernel stack — so a ring-3 trap always lands on the running
+/// thread's own stack, on whichever core it runs.
 ///
-/// Safe in practice on this single-core, non-preemptible userspace path: RSP0 is consulted only
-/// on a ring-3 → ring-0 switch (a syscall — interrupts are masked in ring 3), never while the
-/// kernel runs in ring 0, so there is no concurrent reader.
+/// RSP0 is consulted only on a privilege-raising transition (never while the kernel runs in ring
+/// 0), and each core writes only its own TSS, so there is no concurrent reader.
 pub fn set_privilege_stack(top: VirtAddr) {
-    // SAFETY: the TSS lives in a static; the CPU only reads privilege_stack_table[0] on the next
-    // privilege-raising transition, and userspace here is entered from one core at a time.
+    // SAFETY: writing RSP0 into this core's live TSS (packed, so an unaligned u64 write).
     unsafe {
-        let tss = &*TSS as *const TaskStateSegment as *mut TaskStateSegment;
-        (*tss).privilege_stack_table[0] = top;
+        ((current_tss_base() + RSP0_OFFSET) as *mut u64).write_unaligned(top.as_u64());
     }
 }
 
@@ -124,8 +155,14 @@ pub fn init_ap() {
     let tss: &'static mut TaskStateSegment = Box::leak(Box::new(TaskStateSegment::new()));
     tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack_end;
 
+    // Same segment layout and order as the BSP's GDT, so the shared user/kernel selectors
+    // (`selectors()`) index valid descriptors on every core — otherwise a userspace thread
+    // scheduled onto an AP would #GP loading the user data/code segments.
     let gdt: &'static mut GlobalDescriptorTable = Box::leak(Box::new(GlobalDescriptorTable::new()));
     let code_selector = gdt.append(Descriptor::kernel_code_segment());
+    let _ = gdt.append(Descriptor::kernel_data_segment());
+    let _ = gdt.append(Descriptor::user_data_segment());
+    let _ = gdt.append(Descriptor::user_code_segment());
     let tss_selector = gdt.append(Descriptor::tss_segment(tss));
 
     gdt.load();

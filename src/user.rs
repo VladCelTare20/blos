@@ -27,6 +27,7 @@ pub const SYS_GETTIME: u64 = 3;
 pub const SYS_READFILE: u64 = 4;
 pub const SYS_WRITEFILE: u64 = 5;
 pub const SYS_SPAWN: u64 = 6;
+pub const SYS_GETCPU: u64 = 7;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -55,6 +56,18 @@ static LAST_USER_EXIT: AtomicU64 = AtomicU64::new(u64::MAX);
 /// The exit code recorded by the most recently exited preemptible userspace thread.
 pub fn last_user_exit() -> u64 {
     LAST_USER_EXIT.load(Ordering::SeqCst)
+}
+
+/// Per-core record of the exit code of the last preemptible userspace thread to exit *on that
+/// core*. Lets a test on one core observe several user threads finishing in parallel on others.
+const MAX_APIC: usize = 256;
+static LAST_USER_EXIT_BY_CORE: [AtomicU64; MAX_APIC] =
+    [const { AtomicU64::new(u64::MAX) }; MAX_APIC];
+
+/// The exit code of the last preemptible userspace thread that exited on the core with APIC id
+/// `apic_id` (`u64::MAX` if none has).
+pub fn last_user_exit_on(apic_id: u8) -> u64 {
+    LAST_USER_EXIT_BY_CORE[apic_id as usize].load(Ordering::SeqCst)
 }
 /// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
 /// to this many levels of ring-3-within-a-syscall.
@@ -302,6 +315,8 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 // Preemptible userspace thread: record the code and terminate the thread. The
                 // scheduler switches to another thread and never returns to this one.
                 LAST_USER_EXIT.store(frame.rdi, Ordering::SeqCst);
+                LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize]
+                    .store(frame.rdi, Ordering::SeqCst);
                 crate::sched::thread::exit();
             }
         }
@@ -311,6 +326,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_READFILE => sys_readfile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_SPAWN => sys_spawn(frame.rdi, frame.rsi),
+        SYS_GETCPU => crate::apic::local::id() as u64,
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;
@@ -640,6 +656,22 @@ pub fn demo_spin(vaddr: u64, iterations: u64, exit_code: u8, msg: &[u8]) -> Vec<
     let msg_addr = vaddr + code.len() as u64;
     code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
     code.extend_from_slice(msg);
+    wrap_elf(vaddr, &code)
+}
+
+/// A program that spins `iterations` in ring 3, then reads which CPU it is running on
+/// (`SYS_GETCPU`) and exits with that CPU's APIC id. Used to prove parallel userspace: several
+/// of these on different cores each exit reporting their own (distinct) core.
+pub fn demo_spin_getcpu(vaddr: u64, iterations: u64) -> Vec<u8> {
+    let mut code = Vec::new();
+    emit_movabs(&mut code, MOV_RCX, iterations);
+    code.extend_from_slice(&DEC_RCX); // loop: dec rcx
+    code.extend_from_slice(&JNZ_BACK5); //       jnz loop
+    emit_movabs(&mut code, MOV_RAX, SYS_GETCPU);
+    code.extend_from_slice(&INT80); // rax = this CPU's APIC id
+    code.extend_from_slice(&MOV_RDI_RAX); // exit code = cpu id
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    code.extend_from_slice(&INT80);
     wrap_elf(vaddr, &code)
 }
 

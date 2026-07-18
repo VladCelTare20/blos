@@ -392,6 +392,23 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     crate::apic::timer_rearm();
 }
 
+/// Spawn a preemptible **userspace** thread on the core with APIC id `apic_id`, so user
+/// processes run in parallel across cores. The thread runs the program at `entry`/`user_stack`
+/// in ring 3 under the page table `cr3`, and stays on that core. The target picks it up on its
+/// next tick / idle check.
+pub fn spawn_user_on(apic_id: u8, cr3: u64, entry: u64, user_stack: u64) {
+    interrupts::without_interrupts(|| {
+        if let Some(s) = SCHED[apic_id as usize].lock().as_mut() {
+            add_user_thread(s, cr3, entry, user_stack);
+        }
+    });
+    // Wake the target so it runs the new thread and re-arms its own (possibly tickless) timer.
+    if apic_id as u32 != apic::local::id() {
+        apic::local::send_fixed_ipi(apic_id, crate::interrupts::WAKE_VECTOR);
+    }
+    crate::sched::runtime::wake_one_idle();
+}
+
 /// Spawn a preemptible thread on the core with APIC ID `apic_id` (to spread compute work
 /// across cores). The target core picks it up on its next timer tick / idle check.
 pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {

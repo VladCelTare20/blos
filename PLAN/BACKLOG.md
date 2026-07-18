@@ -1,0 +1,22 @@
+# Backlog
+
+- [x] Scaffold: workspace Cargo.toml, rust-toolchain.toml (nightly), x86_64-blos.json custom target, .cargo/config.toml with build-std + qemu runner, and a src/main.rs freestanding no_std/no_main _start with a panic handler that compiles via `cargo build`.
+- [ ] VGA text buffer: src/vga_buffer.rs with a Writer over 0xb8000 using volatile writes, a spin-locked lazy_static WRITER, and print!/println! macros; _start prints a banner. Add a host-safe unit test for the Buffer write logic.
+- [ ] Serial output + QEMU exit + test harness: src/serial.rs (uart_16550, serial_println!), src/lib.rs exposing exit_qemu(QemuExitCode) via port 0xf4, a custom test_runner + Testable trait, and #[test_case] wiring in main.rs/lib.rs.
+- [ ] Integration test tests/basic_boot.rs: boots the kernel image in QEMU and asserts println! works, exiting with success code; establishes the isa-debug-exit + serial-stdio bootimage test runner config.
+- [ ] GDT + TSS: src/gdt.rs defining a TSS with an IST double-fault stack, a GDT with code+TSS selectors, and gdt::init() that loads them and reloads CS/TSS. Called from a central init() in lib.rs.
+- [ ] IDT + breakpoint handler: src/interrupts.rs with a lazy_static IDT, a breakpoint (#BP) handler that logs and returns, and interrupts::init_idt(). Add tests/basic_boot assertion + a unit #[test_case] that executes int3 and continues.
+- [ ] Double fault handler + stack-overflow test: register the double-fault handler on the IST stack; add tests/stack_overflow.rs that triggers a kernel stack overflow and asserts the double-fault handler runs (exits success) instead of a triple fault reboot.
+- [ ] Hardware interrupts — PIC + timer: remap the 8259 PIC (pic8259) to offsets 32/40, enable interrupts (sti), add a timer interrupt handler that sends EOI; assert the system does not deadlock and keeps running.
+- [ ] Keyboard interrupt: keyboard IRQ handler reading scancodes from port 0x60, decoded via pc-keyboard into characters, printed to VGA; sends EOI correctly. Manual-run demonstrable; covered by async keyboard test later.
+- [ ] Paging + frame allocator: src/memory.rs with init(phys_mem_offset) building an OffsetPageTable, a BootInfoFrameAllocator over the bootloader memory map, and a create_example_mapping helper; obtain boot_info via bootloader entry_point! macro in main.rs.
+- [ ] Heap allocation: src/allocator.rs defining HEAP_START/HEAP_SIZE, init_heap() mapping the heap region via memory module, and linked_list_allocator as #[global_allocator]; extern crate alloc. tests/heap_allocation.rs verifies Box, large Vec, and many reallocations.
+- [ ] Async executor: src/task/mod.rs (Task, TaskId), src/task/executor.rs (Executor with a wake queue + Waker, run() loop) and a simple example async task; assert a spawned future runs to completion (unit #[test_case]).
+- [ ] Async keyboard stream: src/task/keyboard.rs with a conquer-once SCANCODE_QUEUE filled by the keyboard IRQ and a ScancodeStream + async print_keypresses task driven by the executor; wire executor.run() into _start.
+- [ ] Interactive shell: src/shell.rs consuming decoded keystrokes into a line buffer and dispatching commands (help, echo, clear, mem, uptime, panic); integrated as an async task on the executor.
+- [ ] Customization + config module: src/config.rs centralizing VGA color scheme, PIC offsets, heap size, and cargo feature flags (e.g. `serial-log`, `shell`); wire modules to read from config. Document customization in README.
+- [ ] Polish: README.md (build/run/test instructions), rustfmt clean, clippy clean with -D warnings, // SAFETY: comments on every unsafe block, and a Makefile/justfile with build/run/test targets.
+- [ ] Fix scaffold so it GENUINELY builds in the canonical (non-login) verifier shell: (a) x86_64-blos.json rustc-abi -> "x86-softfloat"; (b) commit .cargo/config.toml [build] target-dir on /home; (c) install /usr/local/bin wrapper shims exporting RUSTUP_HOME/CARGO_HOME/CARGO_TARGET_DIR and exec-ing the /home nightly rustup shims. Acceptance: `bash -c 'cd <repo> && cargo build && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test'` exits 0 with NO ~/.bashrc sourcing.
+- [ ] Make the scaffold pass all four checks in a fresh non-interactive shell (see assignment).
+- [ ] Set rustc-abi to "x86-softfloat" in x86_64-blos.json.
+- [ ] Install /usr/local/bin wrappers so a fresh non-interactive shell picks up the nightly toolchain.

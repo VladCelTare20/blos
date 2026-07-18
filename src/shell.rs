@@ -1,0 +1,181 @@
+//! Interactive in-kernel shell.
+//!
+//! [`Shell`] owns the line buffer and command dispatch and is deliberately independent
+//! of the input source, so it can be driven directly in tests. [`run`] wires it to the
+//! keyboard scancode stream and runs as an async task on the executor.
+
+use crate::task::keyboard::ScancodeStream;
+use crate::{allocator, interrupts, print, println, vga_buffer};
+use alloc::string::String;
+use futures_util::stream::StreamExt;
+use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
+
+const PROMPT: &str = "blos> ";
+
+/// Line editing plus command dispatch. Feed it decoded keys via [`Shell::handle_key`].
+pub struct Shell {
+    line: String,
+}
+
+impl Shell {
+    pub fn new() -> Self {
+        Shell {
+            line: String::new(),
+        }
+    }
+
+    /// The current, not-yet-submitted input line.
+    pub fn line(&self) -> &str {
+        &self.line
+    }
+
+    /// Print the command prompt.
+    pub fn prompt(&self) {
+        print!("{}", PROMPT);
+    }
+
+    /// Process one decoded key: Enter runs the line, Backspace edits it, and any other
+    /// printable character is appended and echoed.
+    pub fn handle_key(&mut self, key: DecodedKey) {
+        match key {
+            DecodedKey::Unicode('\n') => {
+                println!();
+                execute(self.line.trim());
+                self.line.clear();
+                self.prompt();
+            }
+            DecodedKey::Unicode('\u{8}') => {
+                if self.line.pop().is_some() {
+                    vga_buffer::backspace();
+                }
+            }
+            DecodedKey::Unicode(c) if !c.is_control() => {
+                self.line.push(c);
+                print!("{}", c);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Default for Shell {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Async task: drive the shell from the keyboard scancode stream.
+pub async fn run() {
+    let mut scancodes = ScancodeStream::new();
+    let mut keyboard =
+        Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore);
+    let mut shell = Shell::new();
+
+    println!();
+    println!("Type 'help' for a list of commands.");
+    shell.prompt();
+
+    while let Some(scancode) = scancodes.next().await {
+        if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
+            if let Some(key) = keyboard.process_keyevent(key_event) {
+                shell.handle_key(key);
+            }
+        }
+    }
+}
+
+/// Parse and run one command line.
+fn execute(line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+    let (command, args) = match line.split_once(|c: char| c.is_whitespace()) {
+        Some((c, a)) => (c, a.trim()),
+        None => (line, ""),
+    };
+
+    match command {
+        "help" => cmd_help(),
+        "echo" => println!("{}", args),
+        "clear" => vga_buffer::clear_screen(),
+        "mem" => cmd_mem(),
+        "uptime" => cmd_uptime(),
+        "panic" => panic!("panic requested from shell"),
+        other => println!("unknown command: '{}' (try 'help')", other),
+    }
+}
+
+fn cmd_help() {
+    println!("BlOS shell commands:");
+    println!("  help    show this list");
+    println!("  echo    print the given text");
+    println!("  clear   clear the screen");
+    println!("  mem     show heap usage");
+    println!("  uptime  show time since boot");
+    println!("  panic   trigger a kernel panic (demonstrates the panic handler)");
+}
+
+fn cmd_mem() {
+    let (used, free, total) = allocator::heap_stats();
+    println!("heap: {} used / {} free / {} total bytes", used, free, total);
+}
+
+fn cmd_uptime() {
+    use core::sync::atomic::Ordering;
+    // The PIT drives IRQ0 at ~18.2065 Hz at its default divisor.
+    let ticks = interrupts::TICKS.load(Ordering::Relaxed);
+    let seconds = ticks * 10 / 182;
+    println!("uptime: {} ticks (~{} s)", ticks, seconds);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Shell;
+    use pc_keyboard::DecodedKey;
+
+    fn type_str(shell: &mut Shell, s: &str) {
+        for c in s.chars() {
+            shell.handle_key(DecodedKey::Unicode(c));
+        }
+    }
+
+    #[test_case]
+    fn typing_builds_the_line() {
+        let mut shell = Shell::new();
+        type_str(&mut shell, "hello world");
+        assert_eq!(shell.line(), "hello world");
+    }
+
+    #[test_case]
+    fn backspace_removes_last_char() {
+        let mut shell = Shell::new();
+        type_str(&mut shell, "ab");
+        shell.handle_key(DecodedKey::Unicode('\u{8}'));
+        assert_eq!(shell.line(), "a");
+    }
+
+    #[test_case]
+    fn backspace_on_empty_line_is_noop() {
+        let mut shell = Shell::new();
+        shell.handle_key(DecodedKey::Unicode('\u{8}'));
+        assert_eq!(shell.line(), "");
+    }
+
+    #[test_case]
+    fn enter_executes_and_clears_line() {
+        let mut shell = Shell::new();
+        type_str(&mut shell, "help");
+        assert_eq!(shell.line(), "help");
+        shell.handle_key(DecodedKey::Unicode('\n'));
+        assert_eq!(shell.line(), "");
+    }
+
+    #[test_case]
+    fn unknown_command_is_handled_gracefully() {
+        let mut shell = Shell::new();
+        type_str(&mut shell, "definitely-not-a-command");
+        shell.handle_key(DecodedKey::Unicode('\n'));
+        assert_eq!(shell.line(), "");
+    }
+}

@@ -49,3 +49,9 @@ pub fn init_heap(
 
     Ok(())
 }
+
+/// Current heap usage as `(used, free, total)` bytes — backs the shell's `mem` command.
+pub fn heap_stats() -> (usize, usize, usize) {
+    let heap = ALLOCATOR.lock();
+    (heap.used(), heap.free(), heap.size())
+}

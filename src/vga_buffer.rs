@@ -109,6 +109,17 @@ impl Writer {
         self.column_position = 0;
     }
 
+    /// Erase the character before the cursor on the current (bottom) line, if any.
+    pub fn backspace(&mut self) {
+        if self.column_position > 0 {
+            self.column_position -= 1;
+            self.buffer.chars[BUFFER_HEIGHT - 1][self.column_position].write(ScreenChar {
+                ascii_character: b' ',
+                color_code: self.color_code,
+            });
+        }
+    }
+
     fn new_line(&mut self) {
         for row in 1..BUFFER_HEIGHT {
             for col in 0..BUFFER_WIDTH {
@@ -169,6 +180,16 @@ pub fn _print(args: fmt::Arguments) {
     interrupts::without_interrupts(|| {
         WRITER.lock().write_fmt(args).unwrap();
     });
+}
+
+/// Clear the screen (interrupt-safe convenience wrapper over [`Writer::clear_screen`]).
+pub fn clear_screen() {
+    interrupts::without_interrupts(|| WRITER.lock().clear_screen());
+}
+
+/// Erase the previous character (interrupt-safe wrapper over [`Writer::backspace`]).
+pub fn backspace() {
+    interrupts::without_interrupts(|| WRITER.lock().backspace());
 }
 
 #[cfg(test)]

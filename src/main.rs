@@ -4,8 +4,8 @@
 
 extern crate alloc;
 
-use blos::task::{executor::Executor, keyboard, Task};
-use blos::{allocator, hlt_loop, memory, println, serial_println};
+use blos::task::{executor::Executor, Task};
+use blos::{allocator, hlt_loop, memory, println, serial_println, shell};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
@@ -31,7 +31,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     println!("ready.");
 
     let mut executor = Executor::new();
-    executor.spawn(Task::new(keyboard::print_keypresses()));
+    executor.spawn(Task::new(shell::run()));
     executor.run();
 }
 

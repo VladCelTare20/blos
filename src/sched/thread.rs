@@ -105,15 +105,58 @@ fn new_stack(entry: extern "C" fn() -> !) -> (u64, Box<[u8]>) {
     (top - 16 - 6 * 8, stack)
 }
 
+/// Scheduling class, in strict descending precedence: a runnable thread of a higher class
+/// always runs before any thread of a lower one.
+#[derive(Clone, Copy)]
+pub enum SchedClass {
+    /// Earliest-deadline-first: run the runnable thread with the nearest absolute TSC deadline.
+    Deadline(u64),
+    /// Fixed-priority real-time: run the highest priority; equal priorities round-robin.
+    RealTime(u32),
+    /// Weighted fair share (vruntime) — the default for ordinary threads.
+    Fair,
+}
+
+impl SchedClass {
+    /// Class precedence rank (0 = highest). Deadline > RealTime > Fair.
+    fn rank(&self) -> u8 {
+        match self {
+            SchedClass::Deadline(_) => 0,
+            SchedClass::RealTime(_) => 1,
+            SchedClass::Fair => 2,
+        }
+    }
+
+    /// Within-class ordering metric (smaller runs first): nearest deadline, then highest
+    /// priority (inverted), then 0 for fair (which orders purely by vruntime).
+    fn metric(&self) -> u64 {
+        match *self {
+            SchedClass::Deadline(d) => d,
+            SchedClass::RealTime(p) => (u32::MAX - p) as u64,
+            SchedClass::Fair => 0,
+        }
+    }
+}
+
 /// One schedulable context. Slot 0 is the boot context (no owned stack).
 struct Slot {
     rsp: u64,
     _stack: Option<Box<[u8]>>,
     finished: bool,
-    /// Weighted accumulated runtime; the scheduler always runs the lowest (fair share).
+    /// Weighted accumulated runtime; among fair threads the scheduler runs the lowest, and it
+    /// breaks ties within the real-time/deadline classes so equal-rank threads share fairly.
     vruntime: u64,
     /// Scheduling weight (priority): higher → smaller vruntime charge → more CPU.
     weight: u32,
+    /// Scheduling class (precedence over vruntime).
+    class: SchedClass,
+}
+
+impl Slot {
+    /// Lexicographic scheduling key; the runnable slot with the smallest key runs next.
+    fn key(&self) -> (u8, u64, u64) {
+        (self.class.rank(), self.class.metric(), self.vruntime)
+    }
 }
 
 struct Scheduler {
@@ -157,6 +200,7 @@ pub fn init_current() {
                 finished: false,
                 vruntime: 0,
                 weight: DEFAULT_WEIGHT,
+                class: SchedClass::Fair,
             }],
             current: 0,
             last_tsc: rdtsc(),
@@ -164,9 +208,9 @@ pub fn init_current() {
     });
 }
 
-/// Append a thread to a scheduler with the given weight, placing its vruntime at the
-/// runnable minimum so it starts fair.
-fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32) {
+/// Append a thread to a scheduler with the given weight and class, placing its vruntime at
+/// the runnable minimum so it starts fair.
+fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     let (rsp, stack) = new_stack(entry);
     let vruntime = s.min_vruntime();
     s.slots.push(Slot {
@@ -175,6 +219,7 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32) {
         finished: false,
         vruntime,
         weight: weight.max(1),
+        class,
     });
 }
 
@@ -189,14 +234,32 @@ pub fn spawn(entry: extern "C" fn() -> !) {
 }
 
 /// Spawn a preemptible thread on the calling core with an explicit weight (priority):
-/// higher weight ⇒ larger CPU share.
+/// higher weight ⇒ larger CPU share within the fair class.
 pub fn spawn_prio(entry: extern "C" fn() -> !, weight: u32) {
+    spawn_classed(entry, weight, SchedClass::Fair);
+}
+
+/// Spawn a real-time thread on the calling core: it runs ahead of every fair thread, and
+/// ahead of lower-priority real-time threads (equal priorities round-robin fairly).
+pub fn spawn_rt(entry: extern "C" fn() -> !, priority: u32) {
+    spawn_classed(entry, DEFAULT_WEIGHT, SchedClass::RealTime(priority));
+}
+
+/// Spawn a deadline thread on the calling core: among runnable deadline threads the one with
+/// the nearest absolute TSC `deadline` runs first (earliest-deadline-first), ahead of all
+/// real-time and fair threads.
+pub fn spawn_deadline(entry: extern "C" fn() -> !, deadline: u64) {
+    spawn_classed(entry, DEFAULT_WEIGHT, SchedClass::Deadline(deadline));
+}
+
+/// Spawn a thread on the calling core with an explicit weight and scheduling class.
+fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     // Interrupts off: the timer IRQ locks this same SCHED, so a tick landing mid-critical-
     // section would re-enter `yield_now` and self-deadlock the non-reentrant mutex.
     interrupts::without_interrupts(|| {
         let mut guard = this_sched().lock();
         if let Some(s) = guard.as_mut() {
-            add_thread(s, entry, weight);
+            add_thread(s, entry, weight, class);
         }
     });
     // This core may have gone tickless while idle; re-arm so the new thread is preempted.
@@ -211,7 +274,7 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     interrupts::without_interrupts(|| {
         let mut guard = SCHED[apic_id as usize].lock();
         if let Some(s) = guard.as_mut() {
-            add_thread(s, entry, DEFAULT_WEIGHT);
+            add_thread(s, entry, DEFAULT_WEIGHT, SchedClass::Fair);
         }
     });
     // The target may be parked with its timer disarmed (tickless). Poke it so it wakes, runs
@@ -282,13 +345,18 @@ pub fn yield_now() {
                 let charge =
                     delta.saturating_mul(DEFAULT_WEIGHT as u64) / s.slots[cur].weight as u64;
                 s.slots[cur].vruntime = s.slots[cur].vruntime.wrapping_add(charge);
-                // Run the runnable thread with the lowest vruntime (weighted fair share).
+                // Pick the runnable thread with the smallest scheduling key: highest class
+                // first (deadline → real-time → fair), then within a class by deadline /
+                // priority / vruntime. So a runnable real-time thread always beats a fair one.
                 let mut nxt = None;
-                let mut best = u64::MAX;
+                let mut best = (u8::MAX, u64::MAX, u64::MAX);
                 for i in 0..n {
-                    if !s.slots[i].finished && (nxt.is_none() || s.slots[i].vruntime < best) {
-                        best = s.slots[i].vruntime;
-                        nxt = Some(i);
+                    if !s.slots[i].finished {
+                        let key = s.slots[i].key();
+                        if nxt.is_none() || key < best {
+                            best = key;
+                            nxt = Some(i);
+                        }
                     }
                 }
                 match nxt {
@@ -414,5 +482,80 @@ mod tests {
             "higher-weight thread ({hi}) should run more than lower ({lo})"
         );
         assert!(lo > 50, "lower-weight thread should still get CPU ({lo})");
+    }
+
+    static RT_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static FAIR_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn rt_thread() -> ! {
+        for _ in 0..200 {
+            // A real-time thread outranks every fair thread, so no fair thread may run for as
+            // long as this one is runnable.
+            assert_eq!(
+                FAIR_RUNS.load(Ordering::SeqCst),
+                0,
+                "a fair thread ran while a real-time thread was runnable"
+            );
+            RT_RUNS.fetch_add(1, Ordering::SeqCst);
+            super::yield_now();
+        }
+        super::exit();
+    }
+    extern "C" fn fair_spinner() -> ! {
+        loop {
+            FAIR_RUNS.fetch_add(1, Ordering::SeqCst);
+            super::yield_now();
+        }
+    }
+
+    #[test_case]
+    fn realtime_thread_preempts_fair() {
+        init_current();
+        spawn(fair_spinner); // fair class
+        super::spawn_rt(rt_thread, 50); // real-time class
+                                        // Hand off; the RT thread monopolizes until it exits, then we regain control. The
+                                        // in-thread assertion above is the real proof (no fair thread ran while RT was
+                                        // runnable); reaching here without a panic means it held every iteration. Fair
+                                        // threads may — and do — run only after the RT thread exits.
+        while RT_RUNS.load(Ordering::SeqCst) < 200 {
+            yield_now();
+        }
+        assert_eq!(
+            RT_RUNS.load(Ordering::SeqCst),
+            200,
+            "RT thread did not complete"
+        );
+    }
+
+    static EDF_ORDER: AtomicUsize = AtomicUsize::new(0);
+    static EARLY_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
+    static LATE_POS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+    extern "C" fn deadline_early() -> ! {
+        EARLY_POS.store(EDF_ORDER.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+        super::exit();
+    }
+    extern "C" fn deadline_late() -> ! {
+        LATE_POS.store(EDF_ORDER.fetch_add(1, Ordering::SeqCst), Ordering::SeqCst);
+        super::exit();
+    }
+
+    #[test_case]
+    fn deadline_earliest_first() {
+        init_current();
+        // Spawn the later deadline FIRST — spawn order must not matter, only the deadline.
+        super::spawn_deadline(deadline_late, 5000);
+        super::spawn_deadline(deadline_early, 1000);
+        while EARLY_POS.load(Ordering::SeqCst) == usize::MAX
+            || LATE_POS.load(Ordering::SeqCst) == usize::MAX
+        {
+            yield_now();
+        }
+        assert!(
+            EARLY_POS.load(Ordering::SeqCst) < LATE_POS.load(Ordering::SeqCst),
+            "nearer deadline should run first (early={}, late={})",
+            EARLY_POS.load(Ordering::SeqCst),
+            LATE_POS.load(Ordering::SeqCst)
+        );
     }
 }

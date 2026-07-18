@@ -33,14 +33,18 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
     &mut *page_table_ptr
 }
 
-/// A frame allocator that hands out usable physical frames drawn from the
-/// bootloader's memory map, one at a time.
+/// A frame allocator that hands out usable physical frames drawn from the bootloader's memory
+/// map. Freed frames (e.g. from an exited process's page tables and pages) are returned to a free
+/// list and reused before the bump pointer advances, so process churn no longer leaks memory.
 pub struct BootInfoFrameAllocator {
     memory_map: &'static MemoryMap,
     /// Index of the usable region currently being handed out.
     region_idx: usize,
     /// Next frame's physical address within that region.
     next_addr: u64,
+    /// Frames returned via [`FrameDeallocator`], reused before bumping. Empty until the heap is up
+    /// (`Vec::new` doesn't allocate), so it's safe to construct before heap init.
+    free_list: alloc::vec::Vec<PhysFrame>,
 }
 
 impl BootInfoFrameAllocator {
@@ -53,16 +57,41 @@ impl BootInfoFrameAllocator {
             memory_map,
             region_idx: 0,
             next_addr: 0,
+            free_list: alloc::vec::Vec::new(),
         }
+    }
+
+    /// How many frames have been handed out from the bump region (excluding reuse). A test uses
+    /// this to confirm that freeing lets later allocations reuse frames instead of growing.
+    pub fn bump_frames_used(&self) -> u64 {
+        let mut total = 0u64;
+        for (i, region) in self
+            .memory_map
+            .iter()
+            .filter(|r| r.region_type == MemoryRegionType::Usable)
+            .enumerate()
+        {
+            if i < self.region_idx {
+                total += (region.range.end_addr() - region.range.start_addr()) / 4096;
+            } else if i == self.region_idx {
+                total += (self.next_addr.max(region.range.start_addr())
+                    - region.range.start_addr())
+                    / 4096;
+                break;
+            }
+        }
+        total
     }
 }
 
-// SAFETY: frames come only from regions the bootloader marked `Usable`, and (region_idx,
-// next_addr) advance monotonically, so no frame is ever handed out twice. This is O(1)
-// amortized per allocation (the region scan is bounded by the small, fixed region count),
-// unlike a `usable_frames().nth(next)` walk which is O(allocations²) overall.
+// SAFETY: frames come only from regions the bootloader marked `Usable` or from the free list
+// (frames previously handed out and since returned), so no live frame is ever handed out twice.
 unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
+        // Reuse a freed frame first.
+        if let Some(frame) = self.free_list.pop() {
+            return Some(frame);
+        }
         loop {
             let region = self
                 .memory_map
@@ -83,6 +112,15 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
             self.region_idx += 1;
             self.next_addr = 0;
         }
+    }
+}
+
+impl x86_64::structures::paging::FrameDeallocator<Size4KiB> for BootInfoFrameAllocator {
+    /// # Safety
+    /// `frame` must be a frame previously handed out by this allocator that is no longer mapped
+    /// or otherwise in use — otherwise it could be handed out again while still live.
+    unsafe fn deallocate_frame(&mut self, frame: PhysFrame) {
+        self.free_list.push(frame);
     }
 }
 

@@ -327,10 +327,17 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let loaded = crate::memory::with_global(|_mapper, fa, phys| {
         crate::process::Process::load(&elf, fa, phys)
     });
-    match loaded {
-        Some(Some(child)) => child.run(),
-        _ => u64::MAX,
-    }
+    let Some(Some(child)) = loaded else {
+        return u64::MAX;
+    };
+    let cr3 = child.cr3();
+    let code = child.run(); // synchronous: returns with the parent's CR3 restored
+                            // The child ran to completion and its CR3 is no longer active — reclaim its address space.
+    crate::memory::with_global(|_m, fa, phys| {
+        // SAFETY: the nested child has exited and its table is no longer loaded.
+        unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
+    });
+    code
 }
 
 lazy_static! {
@@ -425,6 +432,7 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     let elf = crate::fs::read(path).ok()?;
     let proc =
         crate::memory::with_global(|_m, fa, phys| crate::process::Process::load(&elf, fa, phys))??;
+    let cr3 = proc.cr3();
     // Spawn + record args atomically w.r.t. this core, so the child can't run (and read its
     // args, or exit) before its bookkeeping is in place.
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
@@ -433,12 +441,20 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
         pid_slot(pid).store(RUNNING, Ordering::SeqCst);
         pid
     });
-    loop {
+    let code = loop {
         if let Some(code) = process_exit_code(pid) {
-            return Some(code);
+            break code;
         }
         crate::sched::thread::yield_now();
-    }
+    };
+    // The child is on this core, and `terminate` runs with interrupts off, so by the time we
+    // observe its exit it has fully switched off the CPU — its address space is inactive and safe
+    // to reclaim.
+    crate::memory::with_global(|_m, fa, phys| {
+        // SAFETY: the child process has exited and its CR3 is no longer loaded on any core.
+        unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
+    });
+    Some(code)
 }
 
 /// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing

@@ -6,19 +6,46 @@
 //! private 512 GiB user region ([`user::DEMO_LOAD_ADDR`]..). Because that slot is untouched by
 //! the kernel, two processes can map the *same* user virtual addresses to different frames
 //! without colliding: real memory isolation. Running a process switches CR3 to its table,
-//! drops to ring 3, and — when the program calls `exit` — switches CR3 back.
-//!
-//! Limitation: the boot frame allocator is a bump allocator with no free list, so an exited
-//! process's frames are not reclaimed. Fine for short-lived programs; a real system needs a
-//! freeing allocator before processes churn.
+//! drops to ring 3, and — when the program calls `exit` — switches CR3 back. [`AddressSpace::free`]
+//! reclaims a dead process's private frames to the allocator's free list.
 
 use crate::user::{self, UserImage};
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::{
-    FrameAllocator, OffsetPageTable, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, FrameDeallocator, OffsetPageTable, PageTable, PageTableFlags, PhysFrame,
+    Size4KiB,
 };
-use x86_64::VirtAddr;
+use x86_64::{PhysAddr, VirtAddr};
+
+/// Recursively free a page table at `level` (3 = L3 … 1 = L1) and everything it *privately* points
+/// to — child tables, and at level 1 the mapped page frames — then the table frame itself.
+///
+/// # Safety
+/// `frame` must be a live page table private to a now-dead address space (nothing else maps these
+/// frames), reachable through the physical-memory map at `phys_offset`.
+unsafe fn free_table(
+    frame: PhysFrame,
+    level: u8,
+    phys_offset: u64,
+    fa: &mut impl FrameDeallocator<Size4KiB>,
+) {
+    let table = &*((phys_offset + frame.start_address().as_u64()) as *const PageTable);
+    for entry in table.iter() {
+        if entry.flags().contains(PageTableFlags::PRESENT)
+            && !entry.flags().contains(PageTableFlags::HUGE_PAGE)
+        {
+            if let Ok(child) = entry.frame() {
+                if level > 1 {
+                    free_table(child, level - 1, phys_offset, fa);
+                } else {
+                    fa.deallocate_frame(child); // a mapped user page
+                }
+            }
+        }
+    }
+    fa.deallocate_frame(frame); // the table itself
+}
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
@@ -55,6 +82,34 @@ impl AddressSpace {
         })
     }
 
+    /// Reconstruct an address space from a raw CR3 value (its L4 frame's physical address), to
+    /// free it once its owning process has exited.
+    pub fn from_cr3(cr3: u64, phys_offset: u64) -> AddressSpace {
+        AddressSpace {
+            l4_frame: PhysFrame::containing_address(PhysAddr::new(cr3)),
+            phys_offset,
+        }
+    }
+
+    /// Free every frame this address space privately owns — the user region's page-table subtree
+    /// (`L4[USER_L4_INDEX]` → L3 → L2 → L1) and the pages under it, plus the L4 table itself —
+    /// returning them to the allocator. The shared kernel entries are left untouched.
+    ///
+    /// # Safety
+    /// The address space must no longer be active (its CR3 loaded on no core) and no thread may
+    /// still use it.
+    pub unsafe fn free(self, fa: &mut impl FrameDeallocator<Size4KiB>) {
+        let l4 =
+            &*((self.phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable);
+        let entry = &l4[user::USER_L4_INDEX];
+        if entry.flags().contains(PageTableFlags::PRESENT) {
+            if let Ok(l3) = entry.frame() {
+                free_table(l3, 3, self.phys_offset, fa);
+            }
+        }
+        fa.deallocate_frame(self.l4_frame);
+    }
+
     /// Run `f` with an `OffsetPageTable` mapping into *this* address space.
     fn with_mapper<R>(&mut self, f: impl FnOnce(&mut OffsetPageTable) -> R) -> R {
         // SAFETY: the L4 frame is a live page table reachable via the physical-memory map, and
@@ -86,10 +141,20 @@ impl Process {
         self.stack_top
     }
 
+    /// Free this process's address space (its private page tables and pages) back to the
+    /// allocator.
+    ///
+    /// # Safety
+    /// The process must not be running (its CR3 not loaded on any core).
+    pub unsafe fn free(self, fa: &mut impl FrameDeallocator<Size4KiB>) {
+        self.address_space.free(fa);
+    }
+
     /// Hand this process to the scheduler as a preemptible userspace thread on the calling core,
-    /// returning its process id. The process's page table + entry are captured; because the boot
-    /// frame allocator never frees, the address space stays valid even after this `Process` value
-    /// is dropped.
+    /// returning its process id. The process's page table + entry are captured; the address space
+    /// stays valid after this `Process` value is dropped (its frames are reclaimed only via an
+    /// explicit [`AddressSpace::free`] once the process has exited — e.g. by
+    /// [`crate::user::run_program`]).
     pub fn spawn(self) -> u64 {
         crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top)
     }

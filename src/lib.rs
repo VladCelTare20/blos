@@ -22,8 +22,10 @@ pub mod config;
 pub mod gdt;
 pub mod interrupts;
 pub mod memory;
+pub mod percpu;
 pub mod serial;
 pub mod shell;
+pub mod smp;
 pub mod task;
 pub mod vga_buffer;
 

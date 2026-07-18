@@ -46,6 +46,29 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     apic::init(&acpi, &mut mapper, &mut frame_allocator);
     x86_64::instructions::interrupts::enable();
 
+    // Per-CPU blocks for every core, then boot the Application Processors.
+    let bsp_apic = apic::local::id();
+    for (i, &apic_id) in acpi.cpu_apic_ids.iter().enumerate() {
+        blos::percpu::allocate(i, apic_id as u32);
+    }
+    let bsp_index = acpi
+        .cpu_apic_ids
+        .iter()
+        .position(|&a| a as u32 == bsp_apic)
+        .unwrap_or(0);
+    blos::percpu::install(bsp_index);
+    blos::smp::boot_aps(
+        &acpi,
+        &mut mapper,
+        &mut frame_allocator,
+        boot_info.physical_memory_offset,
+    );
+    boot_log!(
+        "SMP: {} / {} cores online",
+        blos::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::SeqCst),
+        acpi.cpu_apic_ids.len()
+    );
+
     boot_log!("BlOS: kernel initialized");
     println!("ready.");
 

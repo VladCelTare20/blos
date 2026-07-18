@@ -73,6 +73,28 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     }
 }
 
+/// Identity-map a physical frame (`phys` → `phys`) as writable and executable — used to
+/// keep the AP trampoline reachable at its low physical address once paging turns on.
+pub fn identity_map(
+    mapper: &mut OffsetPageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    phys: u64,
+) {
+    use x86_64::structures::paging::mapper::MapToError;
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(phys));
+    let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE;
+    // SAFETY: identity mapping a low frame to itself; the frame is only used by the
+    // trampoline. An already-present identical mapping is fine to ignore.
+    unsafe {
+        match mapper.map_to(page, frame, flags, frame_allocator) {
+            Ok(flush) => flush.flush(),
+            Err(MapToError::PageAlreadyMapped(_)) => {}
+            Err(e) => panic!("identity_map({:#x}) failed: {:?}", phys, e),
+        }
+    }
+}
+
 /// Map a device MMIO frame (`phys`) to a chosen virtual address as writable and
 /// uncacheable — used for the Local APIC / IO-APIC register pages.
 pub fn map_mmio(

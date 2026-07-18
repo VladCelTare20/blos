@@ -28,9 +28,11 @@ const REG_TIMER_CUR: u64 = 0x390;
 const REG_TIMER_DIV: u64 = 0x3E0;
 
 /// LVT timer mode/mask bits.
-const TIMER_PERIODIC: u32 = 1 << 17;
+const TIMER_TSC_DEADLINE: u32 = 0b10 << 17; // LVT timer mode field = TSC-deadline
 const TIMER_MASKED: u32 = 1 << 16;
 const DIVIDE_BY_16: u32 = 0x3;
+/// IA32_TSC_DEADLINE: write an absolute TSC value; the timer fires once when TSC reaches it.
+const MSR_TSC_DEADLINE: u32 = 0x6E0;
 
 /// IA32_APIC_BASE and its mode bits.
 const IA32_APIC_BASE: u32 = 0x1B;
@@ -140,21 +142,55 @@ pub fn id() -> u32 {
     }
 }
 
-/// Start the LAPIC timer in periodic mode on `vector` with the given initial count
-/// (divide-by-16). Pair `initial_count` with a calibrated value for a real frequency.
-pub fn start_timer(vector: u8, initial_count: u32) {
-    // SAFETY: programs this core's LVT timer, divide config, and initial count.
-    unsafe {
-        write(REG_TIMER_DIV, DIVIDE_BY_16);
-        write(REG_LVT_TIMER, TIMER_PERIODIC | vector as u32);
-        write(REG_TIMER_INIT, initial_count);
-    }
-}
-
 /// Read the timer's current-count register (counts down from the initial count).
 pub fn timer_current() -> u32 {
     // SAFETY: reads the read-only current-count register.
     unsafe { read(REG_TIMER_CUR) }
+}
+
+/// Start the LAPIC timer in **one-shot** mode on `vector` with `count` (divide-by-16): it
+/// counts down once, fires, and stops. The handler re-arms it with [`rearm_oneshot`] — or
+/// leaves it stopped to go tickless. Unlike TSC-deadline this needs no CPU feature, so it is
+/// the portable tickless backend (and the only one under a pure-emulation TCG guest).
+pub fn start_timer_oneshot(vector: u8, count: u32) {
+    // SAFETY: one-shot mode is LVT timer-mode field 00; program divide, LVT, then the count.
+    unsafe {
+        write(REG_TIMER_DIV, DIVIDE_BY_16);
+        write(REG_LVT_TIMER, vector as u32); // mode 00 = one-shot, unmasked
+        write(REG_TIMER_INIT, count);
+    }
+}
+
+/// Re-arm the one-shot timer for another `count` (writing the initial-count register restarts
+/// the countdown). Not calling this after a fire leaves the timer stopped — tickless idle.
+pub fn rearm_oneshot(count: u32) {
+    // SAFETY: writing the initial-count register restarts this core's one-shot countdown.
+    unsafe { write(REG_TIMER_INIT, count) };
+}
+
+/// Whether this CPU supports the LAPIC TSC-deadline timer (CPUID.01H:ECX[24]).
+pub fn cpu_supports_tsc_deadline() -> bool {
+    core::arch::x86_64::__cpuid(1).ecx & (1 << 24) != 0
+}
+
+/// Put the LVT timer in TSC-deadline mode on `vector` and arm the first `deadline`. The timer
+/// then fires once when the TSC reaches the value in IA32_TSC_DEADLINE; the handler re-arms it
+/// ([`arm_tsc_deadline`]) — or leaves it disarmed to stop ticking, the basis for tickless idle.
+pub fn start_timer_tsc_deadline(vector: u8, deadline: u64) {
+    // SAFETY: selects TSC-deadline mode in this core's LVT timer register.
+    unsafe { write(REG_LVT_TIMER, TIMER_TSC_DEADLINE | vector as u32) };
+    // The SDM requires an MFENCE between the LVT-mode write and the first arming WRMSR.
+    // SAFETY: MFENCE has no operands and only orders memory.
+    unsafe { core::arch::asm!("mfence", options(nostack, preserves_flags, nomem)) };
+    arm_tsc_deadline(deadline);
+}
+
+/// Arm (or re-arm) the TSC-deadline timer to fire when the TSC reaches `deadline`. Writing 0
+/// disarms it — no further interrupt until re-armed — which is how an idle core goes tickless.
+pub fn arm_tsc_deadline(deadline: u64) {
+    // SAFETY: IA32_TSC_DEADLINE is the architected deadline register once the LVT is in
+    // TSC-deadline mode (guarded by `cpu_supports_tsc_deadline`).
+    unsafe { Msr::new(MSR_TSC_DEADLINE).write(deadline) };
 }
 
 /// Arm the timer masked (no interrupt) in one-shot mode at the maximum count, for

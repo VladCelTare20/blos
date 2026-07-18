@@ -303,7 +303,12 @@ pub fn run(cpu_index: usize) -> ! {
     loop {
         match next_task(cpu_index) {
             Some(task) => run_task(task, cpu_index),
-            None if super::thread::has_other_ready() => super::thread::yield_now(),
+            None if super::thread::has_other_ready() => {
+                // About to hand the core to a compute thread: make sure the tick is armed
+                // (it may have stopped while this core was idle) so the thread is preempted.
+                apic::timer_rearm();
+                super::thread::yield_now();
+            }
             None => park(cpu_index),
         }
     }

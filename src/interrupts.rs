@@ -80,7 +80,9 @@ extern "x86-interrupt" fn page_fault_handler(
 extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFrame) {
     TICKS.fetch_add(1, Ordering::Relaxed);
     crate::apic::eoi();
-    // Drive preemptive threads, if any (no-op unless preemption is enabled on this core).
+    // EOI first (this handler may context-switch away and not return for a while); then
+    // preempt. `on_timer_tick` also owns re-arming the one-shot TSC-deadline timer — it
+    // stops arming when the core has nothing to preempt, which is what makes idle tickless.
     crate::sched::thread::on_timer_tick();
 }
 

@@ -8,7 +8,7 @@ pub mod local;
 use crate::acpi::AcpiInfo;
 use crate::interrupts::{KEYBOARD_VECTOR, SPURIOUS_VECTOR, TIMER_VECTOR};
 use crate::memory;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use x86_64::structures::paging::{FrameAllocator, OffsetPageTable, Size4KiB};
 
 /// Virtual addresses the LAPIC / IO-APIC MMIO pages are mapped to (device MMIO window).
@@ -25,6 +25,12 @@ static CALIBRATED_COUNT: AtomicU32 = AtomicU32::new(1_000_000);
 static TSC_HZ: AtomicU64 = AtomicU64::new(0);
 /// TSC value captured at calibration, used as the uptime origin.
 static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
+/// Which one-shot backend arms the (always tickless) scheduler tick: the TSC-deadline MSR
+/// when the CPU has it (precise, no LAPIC counter), else the portable LAPIC one-shot counter.
+/// Set by the BSP; read by every core (the feature is uniform across a homogeneous machine).
+static USE_TSC_DEADLINE: AtomicBool = AtomicBool::new(false);
+/// TSC cycles per scheduler tick, for re-arming the TSC-deadline timer (0 until calibrated).
+static PERIOD_TSC: AtomicU64 = AtomicU64::new(0);
 
 pub use local::eoi;
 
@@ -36,6 +42,12 @@ fn rdtsc() -> u64 {
 /// TSC ticks per second (0 until calibrated) — the wall-clock reference for uptime.
 pub fn tsc_hz() -> u64 {
     TSC_HZ.load(Ordering::Relaxed)
+}
+
+/// Whether the (always tickless) scheduler tick arms via the TSC-deadline MSR rather than the
+/// portable LAPIC one-shot counter.
+pub fn in_tsc_deadline_mode() -> bool {
+    USE_TSC_DEADLINE.load(Ordering::Relaxed)
 }
 
 /// Seconds since calibration, from the calibrated TSC (0 if not yet calibrated).
@@ -78,8 +90,40 @@ fn calibrate() {
 
     let count = (lapic_ticks / MS) * (1000 / SCHED_HZ);
     CALIBRATED_COUNT.store(count.max(1), Ordering::SeqCst);
-    TSC_HZ.store(tsc_ticks * (1000 / MS) as u64, Ordering::SeqCst);
+    let tsc_hz = tsc_ticks * (1000 / MS) as u64;
+    TSC_HZ.store(tsc_hz, Ordering::SeqCst);
+    PERIOD_TSC.store((tsc_hz / SCHED_HZ as u64).max(1), Ordering::SeqCst);
     BOOT_TSC.store(rdtsc(), Ordering::SeqCst);
+    // The scheduler tick is always a re-armed one-shot (so an idle core can simply stop
+    // arming — tickless — instead of taking interrupts it has no use for). Prefer the precise
+    // TSC-deadline MSR when the CPU exposes it; otherwise the portable LAPIC one-shot counter,
+    // which every LAPIC (and every TCG guest) supports.
+    USE_TSC_DEADLINE.store(
+        local::cpu_supports_tsc_deadline() && tsc_hz > 0,
+        Ordering::SeqCst,
+    );
+}
+
+/// Start this core's tickless one-shot scheduler tick, one period out, using the backend the
+/// BSP selected. Every core calls this once, after `calibrate` has published the choice.
+fn start_scheduler_timer() {
+    if USE_TSC_DEADLINE.load(Ordering::SeqCst) {
+        let deadline = rdtsc() + PERIOD_TSC.load(Ordering::Relaxed);
+        local::start_timer_tsc_deadline(TIMER_VECTOR, deadline);
+    } else {
+        local::start_timer_oneshot(TIMER_VECTOR, CALIBRATED_COUNT.load(Ordering::Relaxed));
+    }
+}
+
+/// Re-arm the scheduler tick for one more period. Called from the timer IRQ *before* it may
+/// context-switch, so the thread switched to is still preempted on schedule. Not calling it
+/// leaves the one-shot timer stopped — that is how an idle core goes tickless.
+pub fn timer_rearm() {
+    if USE_TSC_DEADLINE.load(Ordering::Relaxed) {
+        local::arm_tsc_deadline(rdtsc() + PERIOD_TSC.load(Ordering::Relaxed));
+    } else {
+        local::rearm_oneshot(CALIBRATED_COUNT.load(Ordering::Relaxed));
+    }
 }
 
 /// Bring up the APIC on the bootstrap processor: map the MMIO pages, retire the 8259 PIC,
@@ -110,7 +154,7 @@ pub fn init(
     local::enable(SPURIOUS_VECTOR);
     io_apic::set_irq(1, KEYBOARD_VECTOR, local::id() as u8);
     calibrate();
-    local::start_timer(TIMER_VECTOR, CALIBRATED_COUNT.load(Ordering::SeqCst));
+    start_scheduler_timer();
 }
 
 /// Enable the LAPIC on an Application Processor and start its timer using the
@@ -119,5 +163,5 @@ pub fn init_ap() {
     // x2APIC mode is per-core hardware state, so each AP must enable it on itself.
     local::init_mode();
     local::enable(SPURIOUS_VECTOR);
-    local::start_timer(TIMER_VECTOR, CALIBRATED_COUNT.load(Ordering::SeqCst));
+    start_scheduler_timer();
 }

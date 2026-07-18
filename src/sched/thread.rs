@@ -179,6 +179,8 @@ pub fn spawn_prio(entry: extern "C" fn() -> !, weight: u32) {
             add_thread(s, entry, weight);
         }
     });
+    // This core may have gone tickless while idle; re-arm so the new thread is preempted.
+    crate::apic::timer_rearm();
 }
 
 /// Spawn a preemptible thread on the core with APIC ID `apic_id` (to spread compute work
@@ -192,6 +194,11 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
             add_thread(s, entry, DEFAULT_WEIGHT);
         }
     });
+    // The target may be parked with its timer disarmed (tickless). Poke it so it wakes, runs
+    // the new thread, and re-arms its own tick (only that core can arm its own deadline).
+    if apic_id as u32 != apic::local::id() {
+        apic::local::send_fixed_ipi(apic_id, crate::interrupts::WAKE_VECTOR);
+    }
 }
 
 /// Whether this core has a runnable thread other than the current one — the async idle
@@ -210,9 +217,20 @@ pub fn has_other_ready() -> bool {
     })
 }
 
-/// Called from the LAPIC timer handler: if preemption is on, reschedule.
+/// Called from the LAPIC timer handler. Decides the fate of the one-shot TSC-deadline timer
+/// and preempts:
+/// * Preemption not yet enabled (early boot / single core): keep a steady tick for liveness.
+/// * A compute thread is runnable: re-arm the next deadline **before** switching, then yield
+///   — so the thread switched to is still preempted on schedule.
+/// * Only the executor is runnable: don't re-arm. The timer stops and the core goes tickless
+///   until a spawn (which re-arms, see [`spawn_prio`]/[`spawn_on`]) or a wake gives it work.
 pub fn on_timer_tick() {
-    if PREEMPT_ENABLED.load(Ordering::Relaxed) {
+    if !PREEMPT_ENABLED.load(Ordering::Relaxed) {
+        crate::apic::timer_rearm();
+        return;
+    }
+    if has_other_ready() {
+        crate::apic::timer_rearm();
         yield_now();
     }
 }

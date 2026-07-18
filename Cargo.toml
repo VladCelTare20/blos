@@ -87,10 +87,10 @@ test-args = [
     "-smp", "4",
 ]
 test-success-exit-code = 33
-# Generous wall-clock budget: QEMU timer ticks are wall-time, so a guest can be starved when
-# the host is busy (e.g. building other test binaries). Each test's own logic bounds its work
-# in guest time; this only guards against a wedged VM.
-test-timeout = 300
+# Backstop against a wedged VM only. Every test bounds its own work with guest-relative
+# deadlines (spin counts, not wall-clock ticks), so a healthy run finishes in a few seconds
+# regardless of host load; this timeout only fires if the guest makes no progress at all.
+test-timeout = 120
 run-args = ["-serial", "stdio", "-cpu", "qemu64,+x2apic", "-smp", "4"]
 
 [profile.dev]

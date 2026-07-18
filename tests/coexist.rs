@@ -5,7 +5,7 @@
 #![no_std]
 #![no_main]
 
-use blos::{acpi, allocator, apic, exit_qemu, interrupts, memory, percpu, sched};
+use blos::{acpi, allocator, apic, exit_qemu, memory, percpu, sched};
 use blos::{serial_print, serial_println, smp, QemuExitCode};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
@@ -70,7 +70,14 @@ fn main(boot_info: &'static BootInfo) -> ! {
         });
     }
 
-    let tick_start = interrupts::TICKS.load(Ordering::Relaxed);
+    // The deadline is a spin count, i.e. GUEST-instruction-relative — deliberately not the
+    // LAPIC tick count. A QEMU timer tracks host wall-clock (under KVM, and under TCG without
+    // -icount), so a tick-based deadline races the throttled guest and fails spuriously when
+    // the host is busy. A spin count instead throttles in lockstep with the APs' progress
+    // (every vCPU slows together), so the pass/fail decision depends only on guest behavior.
+    // Budget is huge: a healthy run exits in a fraction of it; it only elapses on a real hang.
+    const DEADLINE_SPINS: u64 = 5_000_000_000;
+    let mut spun: u64 = 0;
     loop {
         let done = ASYNC_DONE.load(Ordering::Relaxed);
         let thread_progress = THREAD_TICKS.load(Ordering::Relaxed);
@@ -80,13 +87,8 @@ fn main(boot_info: &'static BootInfo) -> ! {
             serial_println!("[ok] (async {done}, thread_ticks {thread_progress})");
             exit_qemu(QemuExitCode::Success);
         }
-        // Generous hang-detector budget (ticks are wall-time under KVM, so the guest can
-        // get less CPU per tick when the host is busy building other test binaries).
-        if interrupts::TICKS
-            .load(Ordering::Relaxed)
-            .wrapping_sub(tick_start)
-            > 40_000
-        {
+        spun += 1;
+        if spun >= DEADLINE_SPINS {
             panic!(
                 "coexistence failed: async={done}/{ASYNC_TASKS}, thread_ticks={thread_progress}"
             );

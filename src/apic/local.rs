@@ -207,6 +207,7 @@ pub fn start_calibration_countdown() {
 /// Delivery modes for the low half of the Interrupt Command Register.
 const ICR_INIT: u32 = 0x500;
 const ICR_STARTUP: u32 = 0x600;
+const ICR_NMI: u32 = 0x400; // delivery mode 100 = NMI
 const ICR_ASSERT: u32 = 0x4000;
 const ICR_LEVEL: u32 = 0x8000;
 
@@ -249,4 +250,10 @@ pub fn send_sipi(dest_apic_id: u8, vector: u8) {
 /// Send a fixed-delivery inter-processor interrupt (used to wake a parked core).
 pub fn send_fixed_ipi(dest_apic_id: u8, vector: u8) {
     send_ipi(dest_apic_id, ICR_ASSERT | vector as u32);
+}
+
+/// Send a non-maskable inter-processor interrupt — reaches a core even when it is running
+/// with interrupts masked, so the watchdog can break into a wedged one.
+pub fn send_nmi(dest_apic_id: u8) {
+    send_ipi(dest_apic_id, ICR_NMI | ICR_ASSERT);
 }

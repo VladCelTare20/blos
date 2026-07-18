@@ -32,6 +32,7 @@ pub mod smp;
 pub mod task;
 pub mod topology;
 pub mod vga_buffer;
+pub mod watchdog;
 
 /// Exit codes handed to QEMU's `isa-debug-exit` device. QEMU reports the process
 /// exit status as `(code << 1) | 1`, so `Success` surfaces as host exit code 33.

@@ -17,10 +17,19 @@ pub const SPURIOUS_VECTOR: u8 = 0xFF;
 /// Monotonic LAPIC-timer tick counter. Read by the shell's `uptime` command.
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
 
+/// Per-core count of non-maskable interrupts received, by APIC id. The watchdog pokes a
+/// wedged core with an NMI (which fires even with interrupts masked); a jump here proves the
+/// poke landed.
+pub static NMI_COUNT: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+/// Instruction pointer each core's last NMI interrupted, by APIC id — captures where a hung
+/// core was stuck.
+pub static NMI_LAST_RIP: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
+
 lazy_static! {
     static ref IDT: InterruptDescriptorTable = {
         let mut idt = InterruptDescriptorTable::new();
         idt.breakpoint.set_handler_fn(breakpoint_handler);
+        idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
         idt.general_protection_fault
             .set_handler_fn(general_protection_fault_handler);
         idt.page_fault.set_handler_fn(page_fault_handler);
@@ -45,6 +54,16 @@ pub fn init_idt() {
 
 extern "x86-interrupt" fn breakpoint_handler(stack_frame: InterruptStackFrame) {
     println!("EXCEPTION: BREAKPOINT\n{:#?}", stack_frame);
+}
+
+/// Non-maskable interrupt: fires even on a core running with interrupts masked, so the
+/// watchdog uses it to reach a wedged core. Record the interrupted RIP + a receipt and return
+/// (touches only atomics, so it can safely interrupt a lock holder). NMIs stay blocked until
+/// the `iret` that ends this handler.
+extern "x86-interrupt" fn nmi_handler(stack_frame: InterruptStackFrame) {
+    let id = crate::apic::local::id() as usize;
+    NMI_LAST_RIP[id].store(stack_frame.instruction_pointer.as_u64(), Ordering::Relaxed);
+    NMI_COUNT[id].fetch_add(1, Ordering::Relaxed);
 }
 
 extern "x86-interrupt" fn double_fault_handler(

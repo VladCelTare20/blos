@@ -64,3 +64,38 @@ pub fn init() {
         load_tss(GDT.1.tss_selector);
     }
 }
+
+/// Build and load a fresh, heap-allocated GDT + TSS (with its own double-fault IST stack)
+/// for an Application Processor. Each core must have its own TSS so their fault stacks
+/// never alias. Requires the heap to be up (true by the time APs boot).
+pub fn init_ap() {
+    use alloc::boxed::Box;
+    use x86_64::instructions::segmentation::{Segment, CS, DS, ES, SS};
+    use x86_64::instructions::tables::load_tss;
+
+    // `vec!` allocates the stack directly on the heap; `Box::new([0; N])` would first
+    // build the whole array as a stack temporary (huge in debug builds) and overflow.
+    let ist_stack: &'static mut [u8] = alloc::vec![0u8; IST_STACK_SIZE].leak();
+    let stack_end = VirtAddr::from_ptr(ist_stack.as_ptr()) + IST_STACK_SIZE as u64;
+
+    let tss: &'static mut TaskStateSegment = Box::leak(Box::new(TaskStateSegment::new()));
+    tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack_end;
+
+    let gdt: &'static mut GlobalDescriptorTable = Box::leak(Box::new(GlobalDescriptorTable::new()));
+    let code_selector = gdt.append(Descriptor::kernel_code_segment());
+    let tss_selector = gdt.append(Descriptor::tss_segment(tss));
+
+    gdt.load();
+    // SAFETY: the selectors index valid entries in the GDT just loaded (leaked to
+    // 'static so it outlives this core); reloading CS + the task register is the sequence.
+    // The data/stack segments still hold the trampoline GDT's 0x10 selector, which is the
+    // TSS in *this* GDT — reset them to null (valid in 64-bit ring 0) so the first iretq
+    // doesn't #GP loading SS.
+    unsafe {
+        CS::set_reg(code_selector);
+        SS::set_reg(SegmentSelector(0));
+        DS::set_reg(SegmentSelector(0));
+        ES::set_reg(SegmentSelector(0));
+        load_tss(tss_selector);
+    }
+}

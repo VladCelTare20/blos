@@ -4,8 +4,7 @@
 
 extern crate alloc;
 
-use blos::task::{executor::Executor, Task};
-use blos::{allocator, hlt_loop, memory, println, serial_println};
+use blos::{acpi, allocator, apic, hlt_loop, memory, println, serial_println};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
@@ -36,15 +35,48 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
 
-    boot_log!("BlOS: kernel initialized");
-    println!("ready.");
+    let acpi = acpi::discover(boot_info.physical_memory_offset).expect("ACPI discovery failed");
+    boot_log!(
+        "ACPI: {} CPU(s), LAPIC {:#x}, IOAPIC {:#x}",
+        acpi.cpu_apic_ids.len(),
+        acpi.local_apic_addr,
+        acpi.io_apic_addr
+    );
+    apic::init(&acpi, &mut mapper, &mut frame_allocator);
+    x86_64::instructions::interrupts::enable();
 
-    let mut executor = Executor::new();
+    // Build the multi-core runtime: one work-stealing deque per core, placed into each
+    // core's per-CPU block. Then boot the Application Processors — they join the runtime.
+    let bsp_apic = apic::local::id();
+    let num_cpus = acpi.cpu_apic_ids.len();
+    let workers = blos::sched::runtime::init(&acpi.cpu_apic_ids);
+    for ((i, &apic_id), worker) in acpi.cpu_apic_ids.iter().enumerate().zip(workers) {
+        blos::percpu::allocate(i, apic_id as u32, worker, num_cpus);
+    }
+    let bsp_index = acpi
+        .cpu_apic_ids
+        .iter()
+        .position(|&a| a as u32 == bsp_apic)
+        .unwrap_or(0);
+    blos::percpu::install(bsp_index);
+    blos::smp::boot_aps(
+        &acpi,
+        &mut mapper,
+        &mut frame_allocator,
+        boot_info.physical_memory_offset,
+    );
+    let cores = blos::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::SeqCst);
+    boot_log!("SMP: {} / {} cores online", cores, acpi.cpu_apic_ids.len());
+
+    boot_log!("BlOS: kernel initialized");
+    println!("ready — {cores} cores.");
+
+    // Spawn the foreground task, then join this core to the work-stealing runtime.
     #[cfg(feature = "shell")]
-    executor.spawn(Task::new(blos::shell::run()));
+    blos::sched::runtime::spawn(blos::shell::run());
     #[cfg(not(feature = "shell"))]
-    executor.spawn(Task::new(blos::task::keyboard::print_keypresses()));
-    executor.run();
+    blos::sched::runtime::spawn(blos::task::keyboard::print_keypresses());
+    blos::sched::runtime::run(bsp_index);
 }
 
 #[panic_handler]

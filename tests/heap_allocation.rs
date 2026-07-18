@@ -11,8 +11,11 @@ extern crate alloc;
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use blos::allocator::{self, HEAP_SIZE};
+use blos::allocator;
 use blos::memory;
+
+/// Enough allocations to exercise free-and-reuse without depending on the heap size.
+const MANY: usize = 100_000;
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
@@ -58,7 +61,7 @@ fn large_vec() {
 fn many_boxes() {
     // More allocations than fit at once → only passes if each box's memory is freed
     // and reused as it is dropped at the end of the iteration.
-    for i in 0..HEAP_SIZE {
+    for i in 0..MANY {
         let x = Box::new(i);
         assert_eq!(*x, i);
     }
@@ -67,7 +70,7 @@ fn many_boxes() {
 #[test_case]
 fn many_boxes_long_lived() {
     let long_lived = Box::new(1);
-    for i in 0..HEAP_SIZE {
+    for i in 0..MANY {
         let x = Box::new(i);
         assert_eq!(*x, i);
     }

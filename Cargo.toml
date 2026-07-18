@@ -1,0 +1,19 @@
+[package]
+name = "blos"
+version = "0.1.0"
+edition = "2021"
+description = "BlOS — a lightweight, secure, fast, customizable x86_64 Rust kernel"
+license = "MIT"
+
+[[bin]]
+name = "blos"
+path = "src/main.rs"
+test = false
+bench = false
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true

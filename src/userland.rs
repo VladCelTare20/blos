@@ -24,6 +24,8 @@ pub static NSLOOKUP: &[u8] = include_bytes!(env!("USERLAND_NSLOOKUP"));
 pub static FETCH: &[u8] = include_bytes!(env!("USERLAND_FETCH"));
 /// The `httpd` program: a userspace HTTP server.
 pub static HTTPD: &[u8] = include_bytes!(env!("USERLAND_HTTPD"));
+/// The `nettest` program: opens two connections and leaks them (socket-lifecycle test).
+pub static NETTEST: &[u8] = include_bytes!(env!("USERLAND_NETTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -38,6 +40,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/nslookup", NSLOOKUP),
     ("/bin/fetch", FETCH),
     ("/bin/httpd", HTTPD),
+    ("/bin/nettest", NETTEST),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

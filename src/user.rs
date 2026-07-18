@@ -553,6 +553,8 @@ fn terminate(code: u64) -> ! {
     LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
     let pid = crate::sched::thread::current_user_pid();
     if pid != 0 {
+        // Reclaim the process's kernel-side resources: its open sockets and its argument record.
+        crate::net::socket::close_owned_by(pid);
         pid_slot(pid).store(code, Ordering::SeqCst);
         PID_ARGS.lock().remove(&pid);
     }

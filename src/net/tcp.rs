@@ -9,6 +9,7 @@ use super::{
     ETHERTYPE_IPV4, GATEWAY_IP, OUR_IP, PROTO_TCP,
 };
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU16, Ordering};
 
 pub const FIN: u8 = 0x01;
 pub const SYN: u8 = 0x02;
@@ -16,7 +17,13 @@ pub const RST: u8 = 0x04;
 pub const PSH: u8 = 0x08;
 pub const ACK: u8 = 0x10;
 
-const LOCAL_PORT: u16 = 49500;
+/// Next ephemeral (client) source port to hand out, cycling through the dynamic/private range
+/// 49152..=65535 so a program can hold several client connections at once, each on its own port.
+static NEXT_PORT: AtomicU16 = AtomicU16::new(0);
+
+fn ephemeral_port() -> u16 {
+    49152u16.wrapping_add(NEXT_PORT.fetch_add(1, Ordering::Relaxed) % 16384)
+}
 
 /// A parsed TCP segment.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -154,7 +161,7 @@ impl TcpConnection {
             remote_mac,
             remote_port,
             local_mac,
-            local_port: LOCAL_PORT,
+            local_port: ephemeral_port(),
             snd_nxt: iss,
             rcv_nxt: 0,
         };
@@ -234,6 +241,12 @@ impl TcpConnection {
         None
     }
 
+    /// Abort the connection immediately (send RST, no wait) — used to tear down a dead process's
+    /// sockets without blocking its exit on a graceful handshake.
+    pub fn abort(&mut self) {
+        self.xmit(self.snd_nxt, self.rcv_nxt, RST | ACK, &[]);
+    }
+
     /// Close the connection (send FIN, acknowledge the peer's FIN).
     pub fn close(&mut self) {
         self.xmit(self.snd_nxt, self.rcv_nxt, FIN | ACK, &[]);
@@ -252,6 +265,9 @@ impl TcpConnection {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An example local port for the framing round-trip test.
+    const LOCAL_PORT: u16 = 49500;
 
     #[test_case]
     fn segment_build_parse_roundtrip() {

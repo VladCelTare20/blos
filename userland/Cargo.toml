@@ -53,6 +53,10 @@ path = "src/bin/fetch.rs"
 name = "httpd"
 path = "src/bin/httpd.rs"
 
+[[bin]]
+name = "nettest"
+path = "src/bin/nettest.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

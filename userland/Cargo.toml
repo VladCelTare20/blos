@@ -37,6 +37,18 @@ path = "src/bin/ls.rs"
 name = "write"
 path = "src/bin/write.rs"
 
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+
+[[bin]]
+name = "nslookup"
+path = "src/bin/nslookup.rs"
+
+[[bin]]
+name = "fetch"
+path = "src/bin/fetch.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

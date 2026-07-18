@@ -25,6 +25,7 @@ pub const PROTO_UDP: u8 = 17;
 
 pub mod dhcp;
 pub mod dns;
+pub mod socket;
 pub mod tcp;
 
 /// This guest's address on QEMU's user network, and its gateway.

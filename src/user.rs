@@ -36,6 +36,12 @@ pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
 pub const SYS_ARGS: u64 = 11;
 pub const SYS_LISTDIR: u64 = 12;
+pub const SYS_PING: u64 = 13;
+pub const SYS_DNS: u64 = 14;
+pub const SYS_TCP_CONNECT: u64 = 15;
+pub const SYS_TCP_SEND: u64 = 16;
+pub const SYS_TCP_RECV: u64 = 17;
+pub const SYS_TCP_CLOSE: u64 = 18;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -456,6 +462,56 @@ fn sys_wait(pid: u64) -> u64 {
     }
 }
 
+/// Pack an IPv4 address into a u64 (octet 0 in the low byte) for passing in a register.
+fn ip_to_u32(ip: crate::net::Ipv4Addr) -> u64 {
+    ip[0] as u64 | (ip[1] as u64) << 8 | (ip[2] as u64) << 16 | (ip[3] as u64) << 24
+}
+
+/// Unpack an IPv4 address from the low 32 bits of a register value.
+fn u32_to_ip(v: u64) -> crate::net::Ipv4Addr {
+    [v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8]
+}
+
+/// `ping(ip)` → 1 if the host answers an ICMP echo, else 0.
+fn sys_ping(ip: u64) -> u64 {
+    crate::net::ping(u32_to_ip(ip)) as u64
+}
+
+/// `dns(host, host_len)` → the resolved IPv4 packed into a u32, or 0 on failure.
+fn sys_dns(host_ptr: u64, host_len: u64) -> u64 {
+    let Some(host) = user_path(host_ptr, host_len) else {
+        return 0;
+    };
+    crate::net::dns::resolve(host).map_or(0, ip_to_u32)
+}
+
+/// `tcp_connect(ip, port)` → a socket handle, or `u64::MAX` on failure.
+fn sys_tcp_connect(ip: u64, port: u64) -> u64 {
+    crate::net::socket::connect(u32_to_ip(ip), port as u16).map_or(u64::MAX, |h| h as u64)
+}
+
+/// `tcp_send(handle, buf, len)` → bytes sent, or `u64::MAX` for a bad handle.
+fn sys_tcp_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
+    let Some(data) = user_bytes(buf_ptr, buf_len) else {
+        return u64::MAX;
+    };
+    crate::net::socket::send(handle as usize, data).map_or(u64::MAX, |n| n as u64)
+}
+
+/// `tcp_recv(handle, buf, buf_cap, timeout_ms)` → bytes received (0 = none / timeout), or
+/// `u64::MAX` for a bad handle.
+fn sys_tcp_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64 {
+    let Some(data) = crate::net::socket::recv(handle as usize, timeout_ms) else {
+        return u64::MAX;
+    };
+    let n = core::cmp::min(data.len() as u64, buf_cap);
+    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
+        return u64::MAX;
+    };
+    dst.copy_from_slice(&data[..n as usize]);
+    n
+}
+
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
@@ -494,6 +550,15 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_READLINE => sys_readline(frame.rdi, frame.rsi),
         SYS_ARGS => sys_args(frame.rdi, frame.rsi),
         SYS_LISTDIR => sys_listdir(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_PING => sys_ping(frame.rdi),
+        SYS_DNS => sys_dns(frame.rdi, frame.rsi),
+        SYS_TCP_CONNECT => sys_tcp_connect(frame.rdi, frame.rsi),
+        SYS_TCP_SEND => sys_tcp_send(frame.rdi, frame.rsi, frame.rdx),
+        SYS_TCP_RECV => sys_tcp_recv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_TCP_CLOSE => {
+            crate::net::socket::close(frame.rdi as usize);
+            0
+        }
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

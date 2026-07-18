@@ -23,6 +23,12 @@ pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
 pub const SYS_ARGS: u64 = 11;
 pub const SYS_LISTDIR: u64 = 12;
+pub const SYS_PING: u64 = 13;
+pub const SYS_DNS: u64 = 14;
+pub const SYS_TCP_CONNECT: u64 = 15;
+pub const SYS_TCP_SEND: u64 = 16;
+pub const SYS_TCP_RECV: u64 = 17;
+pub const SYS_TCP_CLOSE: u64 = 18;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
@@ -162,6 +168,78 @@ pub fn read_line(buf: &mut [u8]) -> u64 {
         0,
         0,
     )
+}
+
+/// Pack an IPv4 address into the low 32 bits of a u64 (octet 0 in the low byte).
+fn ip_to_u32(ip: [u8; 4]) -> u64 {
+    ip[0] as u64 | (ip[1] as u64) << 8 | (ip[2] as u64) << 16 | (ip[3] as u64) << 24
+}
+
+/// Parse a dotted-quad IPv4 address (e.g. "10.0.2.2"), or `None` if malformed.
+pub fn parse_ip(s: &str) -> Option<[u8; 4]> {
+    let mut octets = [0u8; 4];
+    let mut parts = s.split('.');
+    for octet in octets.iter_mut() {
+        *octet = parts.next()?.parse().ok()?;
+    }
+    parts.next().is_none().then_some(octets)
+}
+
+/// Resolve `target` to an IPv4 address: parse it as a dotted quad, else resolve it via DNS.
+pub fn lookup(target: &str) -> Option<[u8; 4]> {
+    parse_ip(target).or_else(|| resolve(target))
+}
+
+/// Ping an IPv4 address; returns whether it answered an ICMP echo.
+pub fn ping(ip: [u8; 4]) -> bool {
+    syscall(SYS_PING, ip_to_u32(ip), 0, 0, 0) != 0
+}
+
+/// Resolve `host` to an IPv4 address via DNS, or `None` on failure.
+pub fn resolve(host: &str) -> Option<[u8; 4]> {
+    let v = syscall(SYS_DNS, host.as_ptr() as u64, host.len() as u64, 0, 0);
+    (v != 0).then_some([v as u8, (v >> 8) as u8, (v >> 16) as u8, (v >> 24) as u8])
+}
+
+/// A TCP connection to a remote host, opened with [`TcpStream::connect`].
+pub struct TcpStream {
+    handle: u64,
+}
+
+impl TcpStream {
+    /// Open a TCP connection to `ip:port`, or `None` if the handshake fails.
+    pub fn connect(ip: [u8; 4], port: u16) -> Option<TcpStream> {
+        let h = syscall(SYS_TCP_CONNECT, ip_to_u32(ip), port as u64, 0, 0);
+        (h != u64::MAX).then_some(TcpStream { handle: h })
+    }
+
+    /// Send `data`; returns bytes accepted.
+    pub fn send(&self, data: &[u8]) -> u64 {
+        syscall(
+            SYS_TCP_SEND,
+            self.handle,
+            data.as_ptr() as u64,
+            data.len() as u64,
+            0,
+        )
+    }
+
+    /// Receive into `buf`, waiting up to `timeout_ms`; returns bytes read (0 = none / timeout).
+    pub fn recv(&self, buf: &mut [u8], timeout_ms: u64) -> u64 {
+        syscall(
+            SYS_TCP_RECV,
+            self.handle,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            timeout_ms,
+        )
+    }
+}
+
+impl Drop for TcpStream {
+    fn drop(&mut self) {
+        syscall(SYS_TCP_CLOSE, self.handle, 0, 0, 0);
+    }
 }
 
 /// A `write!`-able handle to the console, for `print!`/`println!`.

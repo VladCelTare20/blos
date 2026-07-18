@@ -16,6 +16,12 @@ pub static CAT: &[u8] = include_bytes!(env!("USERLAND_CAT"));
 pub static LS: &[u8] = include_bytes!(env!("USERLAND_LS"));
 /// The `write` program: writes a word of text to a file.
 pub static WRITE: &[u8] = include_bytes!(env!("USERLAND_WRITE"));
+/// The `ping` program: ICMP-echoes a host.
+pub static PING: &[u8] = include_bytes!(env!("USERLAND_PING"));
+/// The `nslookup` program: resolves a hostname via DNS.
+pub static NSLOOKUP: &[u8] = include_bytes!(env!("USERLAND_NSLOOKUP"));
+/// The `fetch` program: a TCP/HTTP client.
+pub static FETCH: &[u8] = include_bytes!(env!("USERLAND_FETCH"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -26,6 +32,9 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/cat", CAT),
     ("/bin/ls", LS),
     ("/bin/write", WRITE),
+    ("/bin/ping", PING),
+    ("/bin/nslookup", NSLOOKUP),
+    ("/bin/fetch", FETCH),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

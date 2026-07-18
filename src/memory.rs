@@ -73,6 +73,27 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     }
 }
 
+/// Map a device MMIO frame (`phys`) to a chosen virtual address as writable and
+/// uncacheable — used for the Local APIC / IO-APIC register pages.
+pub fn map_mmio(
+    mapper: &mut OffsetPageTable,
+    frame_allocator: &mut impl FrameAllocator<Size4KiB>,
+    phys: u64,
+    virt: u64,
+) {
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(virt));
+    let frame = PhysFrame::containing_address(PhysAddr::new(phys));
+    let flags = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::NO_CACHE;
+    // SAFETY: `phys` is a device MMIO frame (from ACPI) mapped to a fresh, otherwise
+    // unused virtual page; MMIO memory is not RAM so no aliasing of kernel data occurs.
+    unsafe {
+        mapper
+            .map_to(page, frame, flags, frame_allocator)
+            .expect("MMIO map_to failed")
+            .flush();
+    }
+}
+
 /// Map `page` to the VGA text-buffer frame (0xb8000) as writable — a small,
 /// self-contained demonstration/verification of the mapper and frame allocator.
 pub fn create_example_mapping(

@@ -17,6 +17,7 @@ use core::panic::PanicInfo;
 
 pub mod acpi;
 pub mod allocator;
+pub mod apic;
 pub mod config;
 pub mod gdt;
 pub mod interrupts;
@@ -48,14 +49,11 @@ pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
     hlt_loop()
 }
 
-/// One-time kernel subsystem initialization: GDT/TSS, IDT, PIC, and interrupts on.
+/// Load the CPU tables (GDT/TSS + IDT). Interrupts are enabled later, after the APIC is
+/// brought up (see [`apic::init`]).
 pub fn init() {
     gdt::init();
     interrupts::init_idt();
-    // SAFETY: the PICs are remapped to the offsets the IDT handlers are registered at
-    // (see interrupts.rs); initializing before enabling interrupts is the correct order.
-    unsafe { interrupts::PICS.lock().initialize() };
-    x86_64::instructions::interrupts::enable();
 }
 
 /// Park the CPU efficiently, waking only for interrupts. Never returns.
@@ -111,6 +109,9 @@ fn test_kernel_main(boot_info: &'static BootInfo) -> ! {
     let mut frame_allocator =
         unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap init failed");
+    let acpi = acpi::discover(boot_info.physical_memory_offset).expect("ACPI discovery failed");
+    apic::init(&acpi, &mut mapper, &mut frame_allocator);
+    x86_64::instructions::interrupts::enable();
     test_main();
     hlt_loop();
 }

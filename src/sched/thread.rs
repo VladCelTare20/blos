@@ -21,6 +21,14 @@ const THREAD_STACK_SIZE: usize = 64 * 1024;
 const MAX_APIC: usize = 256;
 const RFLAGS_IF: u64 = 0x202; // reserved bit 1 + IF (bit 9)
 
+/// Default scheduling weight (priority). Higher weight → larger CPU share.
+pub const DEFAULT_WEIGHT: u32 = 100;
+
+fn rdtsc() -> u64 {
+    // SAFETY: RDTSC only reads the cycle counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
 core::arch::global_asm!(
     ".global blos_context_switch",
     "blos_context_switch:", // rdi = *mut u64 (save prev rsp), rsi = next rsp
@@ -74,12 +82,31 @@ struct Slot {
     rsp: u64,
     _stack: Option<Box<[u8]>>,
     finished: bool,
+    /// Weighted accumulated runtime; the scheduler always runs the lowest (fair share).
+    vruntime: u64,
+    /// Scheduling weight (priority): higher → smaller vruntime charge → more CPU.
+    weight: u32,
 }
 
 struct Scheduler {
     /// Push-only (finished slots become tombstones) so indices — and `current` — stay stable.
     slots: Vec<Slot>,
     current: usize,
+    /// TSC at the moment the current thread was scheduled — for real-runtime accounting.
+    last_tsc: u64,
+}
+
+impl Scheduler {
+    /// Lowest vruntime among runnable (non-finished) threads — the fair-share baseline for
+    /// a newly spawned thread so it neither starves others nor is starved.
+    fn min_vruntime(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|s| !s.finished)
+            .map(|s| s.vruntime)
+            .min()
+            .unwrap_or(0)
+    }
 }
 
 static SCHED: [Mutex<Option<Scheduler>>; MAX_APIC] = [const { Mutex::new(None) }; MAX_APIC];
@@ -97,8 +124,25 @@ pub fn init_current() {
             rsp: 0,
             _stack: None,
             finished: false,
+            vruntime: 0,
+            weight: DEFAULT_WEIGHT,
         }],
         current: 0,
+        last_tsc: rdtsc(),
+    });
+}
+
+/// Append a thread to a scheduler with the given weight, placing its vruntime at the
+/// runnable minimum so it starts fair.
+fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32) {
+    let (rsp, stack) = new_stack(entry);
+    let vruntime = s.min_vruntime();
+    s.slots.push(Slot {
+        rsp,
+        _stack: Some(stack),
+        finished: false,
+        vruntime,
+        weight: weight.max(1),
     });
 }
 
@@ -107,30 +151,26 @@ pub fn enable_preemption() {
     PREEMPT_ENABLED.store(true, Ordering::SeqCst);
 }
 
-/// Spawn a preemptible thread on the calling core.
+/// Spawn a preemptible thread on the calling core with default priority.
 pub fn spawn(entry: extern "C" fn() -> !) {
-    let (rsp, stack) = new_stack(entry);
+    spawn_prio(entry, DEFAULT_WEIGHT);
+}
+
+/// Spawn a preemptible thread on the calling core with an explicit weight (priority):
+/// higher weight ⇒ larger CPU share.
+pub fn spawn_prio(entry: extern "C" fn() -> !, weight: u32) {
     let mut guard = this_sched().lock();
     if let Some(s) = guard.as_mut() {
-        s.slots.push(Slot {
-            rsp,
-            _stack: Some(stack),
-            finished: false,
-        });
+        add_thread(s, entry, weight);
     }
 }
 
 /// Spawn a preemptible thread on the core with APIC ID `apic_id` (to spread compute work
 /// across cores). The target core picks it up on its next timer tick / idle check.
 pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
-    let (rsp, stack) = new_stack(entry);
     let mut guard = SCHED[apic_id as usize].lock();
     if let Some(s) = guard.as_mut() {
-        s.slots.push(Slot {
-            rsp,
-            _stack: Some(stack),
-            finished: false,
-        });
+        add_thread(s, entry, DEFAULT_WEIGHT);
     }
 }
 
@@ -167,21 +207,37 @@ pub fn yield_now() {
             Some(s) => {
                 let n = s.slots.len();
                 let cur = s.current;
-                let mut nxt = (cur + 1) % n;
-                while nxt != cur && s.slots[nxt].finished {
-                    nxt = (nxt + 1) % n;
-                }
-                // Reclaim finished threads' stacks (never the current or next one).
+                // Charge the outgoing thread by the REAL time (TSC cycles) it just ran,
+                // scaled by 1/weight so higher priority accrues vruntime slower. Charging
+                // real time (not per-call) means a tight idle-yield loop costs ~nothing.
+                let now = rdtsc();
+                let delta = now.wrapping_sub(s.last_tsc);
+                s.last_tsc = now;
+                let charge =
+                    delta.saturating_mul(DEFAULT_WEIGHT as u64) / s.slots[cur].weight as u64;
+                s.slots[cur].vruntime = s.slots[cur].vruntime.wrapping_add(charge);
+                // Run the runnable thread with the lowest vruntime (weighted fair share).
+                let mut nxt = None;
+                let mut best = u64::MAX;
                 for i in 0..n {
-                    if i != cur && i != nxt && s.slots[i].finished {
-                        s.slots[i]._stack = None;
+                    if !s.slots[i].finished && (nxt.is_none() || s.slots[i].vruntime < best) {
+                        best = s.slots[i].vruntime;
+                        nxt = Some(i);
                     }
                 }
-                if nxt == cur {
-                    None
-                } else {
-                    s.current = nxt;
-                    Some((&mut s.slots[cur].rsp as *mut u64, s.slots[nxt].rsp))
+                match nxt {
+                    Some(nxt) if nxt != cur => {
+                        // Reclaim finished threads' stacks (never the current or next one).
+                        for i in 0..n {
+                            if i != cur && i != nxt && s.slots[i].finished {
+                                s.slots[i]._stack = None;
+                            }
+                        }
+                        s.current = nxt;
+                        Some((&mut s.slots[cur].rsp as *mut u64, s.slots[nxt].rsp))
+                    }
+                    // `cur` is still the lowest-vruntime runnable thread — keep running it.
+                    _ => None,
                 }
             }
             None => None,
@@ -239,11 +295,57 @@ mod tests {
         spawn(thread_a);
         spawn(thread_b);
         assert!(has_other_ready());
-        // Each yield rotates boot -> A -> B -> boot, so both threads must advance.
+        // Fair scheduling gives both threads roughly equal turns, so both must advance.
         for _ in 0..1000 {
             yield_now();
         }
         assert!(A_RUNS.load(Ordering::SeqCst) > 100);
         assert!(B_RUNS.load(Ordering::SeqCst) > 100);
+    }
+
+    static HI_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static LO_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn hi_thread() -> ! {
+        loop {
+            for _ in 0..2000 {
+                core::hint::spin_loop();
+            }
+            HI_RUNS.fetch_add(1, Ordering::SeqCst);
+            super::yield_now();
+        }
+    }
+    extern "C" fn lo_thread() -> ! {
+        loop {
+            for _ in 0..2000 {
+                core::hint::spin_loop();
+            }
+            LO_RUNS.fetch_add(1, Ordering::SeqCst);
+            super::yield_now();
+        }
+    }
+
+    #[test_case]
+    fn higher_weight_thread_gets_more_cpu() {
+        init_current();
+        super::spawn_prio(hi_thread, 300);
+        super::spawn_prio(lo_thread, 100);
+        // Drive the scheduler doing the SAME per-turn work as the workers. A driver that
+        // yields for free would accrue ~no vruntime and monopolize the CPU (correct fair
+        // share for a no-CPU thread, but it would starve the workers under test), so it
+        // must be an equal participant for the weight ratio to be observable.
+        for _ in 0..6000 {
+            for _ in 0..2000 {
+                core::hint::spin_loop();
+            }
+            yield_now();
+        }
+        let hi = HI_RUNS.load(Ordering::SeqCst);
+        let lo = LO_RUNS.load(Ordering::SeqCst);
+        assert!(
+            hi > lo,
+            "higher-weight thread ({hi}) should run more than lower ({lo})"
+        );
+        assert!(lo > 50, "lower-weight thread should still get CPU ({lo})");
     }
 }

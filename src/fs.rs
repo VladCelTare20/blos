@@ -316,6 +316,50 @@ impl Ramfs {
     fn mtime_of(&self, id: NodeId) -> u64 {
         self.nodes.get(&id).map_or(0, |n| n.mtime)
     }
+
+    /// A flat, tree-ordered snapshot of every node (parents before children): `(path, content)`
+    /// where a directory has `None` and a file its bytes. Used to persist the filesystem.
+    pub fn snapshot(&self) -> Vec<(String, Option<Vec<u8>>)> {
+        let mut out = Vec::new();
+        let mut queue = alloc::collections::VecDeque::new();
+        queue.push_back((ROOT, String::new()));
+        while let Some((id, path)) = queue.pop_front() {
+            if let Some(Node {
+                kind: NodeKind::Dir(children),
+                ..
+            }) = self.nodes.get(&id)
+            {
+                for (name, &cid) in children {
+                    let child_path = alloc::format!("{path}/{name}");
+                    match self.nodes.get(&cid).map(|n| &n.kind) {
+                        Some(NodeKind::File(content)) => {
+                            out.push((child_path, Some(content.clone())))
+                        }
+                        _ => {
+                            out.push((child_path.clone(), None));
+                            queue.push_back((cid, child_path));
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Rebuild the filesystem from a [`snapshot`](Self::snapshot) (parents must precede children).
+    pub fn restore(&mut self, entries: &[(String, Option<Vec<u8>>)]) {
+        *self = Ramfs::new();
+        for (path, content) in entries {
+            match content {
+                None => {
+                    let _ = self.mkdir_all(path);
+                }
+                Some(data) => {
+                    let _ = self.write(path, data);
+                }
+            }
+        }
+    }
 }
 
 impl Default for Ramfs {
@@ -364,6 +408,14 @@ pub fn exists(path: &str) -> bool {
 /// Remove the file or empty directory at `path`.
 pub fn remove(path: &str) -> Result<(), FsError> {
     FS.write().remove(path)
+}
+/// A tree-ordered snapshot of the whole filesystem (for persistence).
+pub fn snapshot() -> Vec<(String, Option<Vec<u8>>)> {
+    FS.read().snapshot()
+}
+/// Replace the filesystem contents from a snapshot.
+pub fn restore(entries: &[(String, Option<Vec<u8>>)]) {
+    FS.write().restore(entries)
 }
 
 #[cfg(test)]

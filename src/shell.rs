@@ -137,6 +137,8 @@ impl Shell {
             "rm" => self.cmd_rm(args),
             "stat" => self.cmd_stat(args),
             "tree" => self.cmd_tree(args),
+            "sync" => cmd_sync(),
+            "fsload" => cmd_fsload(),
             "panic" => panic!("panic requested from shell"),
             other => println!("unknown command: '{}' (try 'help')", other),
         }
@@ -354,7 +356,7 @@ fn cmd_help() {
     println!("  help / clear / echo / panic");
     println!("  system:  mem  uptime  date  cores  sched  topology  watchdog  lspci  bench [n]");
     println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
-    println!("           mkdir <d>   write <f> <text>   rm <path>");
+    println!("           mkdir <d>   write <f> <text>   rm <path>   sync   fsload");
     println!("  net:     ifconfig   ping [ip]   dhcp   nslookup <host>");
 }
 
@@ -429,6 +431,20 @@ fn cmd_ping(args: &str) {
         println!("reply from {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
     } else {
         println!("no reply from {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    }
+}
+
+fn cmd_sync() {
+    match crate::blockfs::save() {
+        Ok(n) => println!("filesystem persisted to disk ({n} bytes)"),
+        Err(e) => println!("sync failed: {:?}", e),
+    }
+}
+
+fn cmd_fsload() {
+    match crate::blockfs::load() {
+        Ok(n) => println!("filesystem loaded from disk ({n} bytes)"),
+        Err(e) => println!("fsload failed: {:?}", e),
     }
 }
 

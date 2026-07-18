@@ -18,6 +18,8 @@ use core::panic::PanicInfo;
 pub mod acpi;
 pub mod allocator;
 pub mod apic;
+pub mod ata;
+pub mod blockfs;
 pub mod config;
 pub mod fs;
 pub mod gdt;

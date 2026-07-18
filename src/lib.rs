@@ -28,6 +28,7 @@ pub mod serial;
 pub mod shell;
 pub mod smp;
 pub mod task;
+pub mod topology;
 pub mod vga_buffer;
 
 /// Exit codes handed to QEMU's `isa-debug-exit` device. QEMU reports the process

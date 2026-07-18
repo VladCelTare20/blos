@@ -110,6 +110,7 @@ fn execute(line: &str) {
         "uptime" => cmd_uptime(),
         "cores" => cmd_cores(),
         "sched" => cmd_sched(),
+        "topology" => cmd_topology(),
         "bench" => cmd_bench(args),
         "panic" => panic!("panic requested from shell"),
         other => println!("unknown command: '{}' (try 'help')", other),
@@ -125,6 +126,7 @@ fn cmd_help() {
     println!("  uptime  show timer ticks since boot");
     println!("  cores   show the number of online CPU cores");
     println!("  sched   show per-core scheduler stats (tasks/steals/parks/load)");
+    println!("  topology  show detected CPU topology (SMT/LLC/NUMA + steal order)");
     println!("  bench   [n]  run n compute tasks across all cores and time them");
     println!("  panic   trigger a kernel panic (demonstrates the panic handler)");
 }
@@ -151,6 +153,32 @@ fn cmd_sched() {
             "  core {i} (apic {apic_id}): {} run, {} steals, {} parks, load~{load}",
             s.tasks_run, s.steals, s.parks
         );
+    }
+}
+
+fn cmd_topology() {
+    let Some(topo) = crate::topology::get() else {
+        println!("topology not detected");
+        return;
+    };
+    println!(
+        "CPU topology: {} logical, {} physical core(s), {} NUMA node(s)",
+        topo.len(),
+        topo.physical_cores(),
+        topo.numa_nodes()
+    );
+    for i in 0..topo.len() {
+        if let Some(loc) = topo.location(i) {
+            println!(
+                "  cpu{i} (apic {}): core {}, llc {}, pkg {}, node {} | steal order {:?}",
+                loc.apic_id,
+                loc.physical_core,
+                loc.llc_id,
+                loc.package_id,
+                loc.numa_node,
+                topo.victim_order(i)
+            );
+        }
     }
 }
 

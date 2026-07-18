@@ -49,7 +49,7 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // core's per-CPU block. Then boot the Application Processors — they join the runtime.
     let bsp_apic = apic::local::id();
     let num_cpus = acpi.cpu_apic_ids.len();
-    let workers = blos::sched::runtime::init(&acpi.cpu_apic_ids);
+    let workers = blos::sched::runtime::init(&acpi.cpu_apic_ids, &acpi.numa_affinities);
     for ((i, &apic_id), worker) in acpi.cpu_apic_ids.iter().enumerate().zip(workers) {
         blos::percpu::allocate(i, apic_id as u32, worker, num_cpus);
     }

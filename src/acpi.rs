@@ -15,6 +15,9 @@ pub struct AcpiInfo {
     pub io_apic_gsi_base: u32,
     /// APIC IDs of the enabled processors, BSP first as reported by the firmware.
     pub cpu_apic_ids: Vec<u8>,
+    /// `(apic_id, numa_node)` from the SRAT; empty when the firmware provides no SRAT (then
+    /// the whole machine is treated as one NUMA node).
+    pub numa_affinities: Vec<(u32, u32)>,
 }
 
 /// Reads primitives from physical addresses via the identity-offset mapping.
@@ -104,8 +107,8 @@ fn sdt_signature(phys: Phys, paddr: u64) -> [u8; 4] {
     phys.read::<[u8; 4]>(paddr)
 }
 
-/// Find the MADT (signature `"APIC"`) among the root table's entries.
-fn find_madt(phys: Phys, root: &RootTable) -> Option<u64> {
+/// Find the system table with 4-byte signature `sig` among the root table's entries.
+fn find_table(phys: Phys, root: &RootTable, sig: &[u8; 4]) -> Option<u64> {
     let total = sdt_length(phys, root.addr) as u64;
     let mut off = 36; // past the SDT header
     while off + root.entry_size <= total {
@@ -114,12 +117,55 @@ fn find_madt(phys: Phys, root: &RootTable) -> Option<u64> {
         } else {
             phys.read::<u32>(root.addr + off) as u64
         };
-        if &sdt_signature(phys, entry_addr) == b"APIC" {
+        if &sdt_signature(phys, entry_addr) == sig {
             return Some(entry_addr);
         }
         off += root.entry_size;
     }
     None
+}
+
+/// Parse the SRAT into `(apic_id, numa_node)` pairs for every enabled processor. Handles both
+/// Local-APIC (type 0) and Local-x2APIC (type 2) affinity structures.
+fn parse_srat(phys: Phys, srat: u64) -> Vec<(u32, u32)> {
+    let total = sdt_length(phys, srat) as u64;
+    let mut out = Vec::new();
+    let mut off = 48; // SDT header (36) + 4 reserved + 8 reserved
+    while off + 2 <= total {
+        let entry_type = phys.byte(srat + off);
+        let entry_len = phys.byte(srat + off + 1) as u64;
+        if entry_len < 2 {
+            break; // malformed; avoid an infinite loop
+        }
+        match entry_type {
+            0 => {
+                // Local APIC affinity: enabled flag at +4 (bit0); proximity domain is split
+                // across +2 (low 8 bits) and +9..12 (high 24 bits); APIC id at +3.
+                let flags = phys.read::<u32>(srat + off + 4);
+                if flags & 1 != 0 {
+                    let apic_id = phys.byte(srat + off + 3) as u32;
+                    let lo = phys.byte(srat + off + 2) as u32;
+                    let hi = (phys.byte(srat + off + 9) as u32)
+                        | ((phys.byte(srat + off + 10) as u32) << 8)
+                        | ((phys.byte(srat + off + 11) as u32) << 16);
+                    out.push((apic_id, lo | (hi << 8)));
+                }
+            }
+            2 => {
+                // Local x2APIC affinity: proximity domain (32-bit) at +4, x2APIC id at +8,
+                // flags at +12 (bit0 = enabled).
+                let flags = phys.read::<u32>(srat + off + 12);
+                if flags & 1 != 0 {
+                    let node = phys.read::<u32>(srat + off + 4);
+                    let apic_id = phys.read::<u32>(srat + off + 8);
+                    out.push((apic_id, node));
+                }
+            }
+            _ => {}
+        }
+        off += entry_len;
+    }
+    out
 }
 
 /// Parse the MADT interrupt-controller structure list.
@@ -130,6 +176,7 @@ fn parse_madt(phys: Phys, madt: u64) -> AcpiInfo {
         io_apic_addr: 0,
         io_apic_gsi_base: 0,
         cpu_apic_ids: Vec::new(),
+        numa_affinities: Vec::new(),
     };
 
     let mut off = 44; // header (36) + local apic addr (4) + flags (4)
@@ -173,6 +220,10 @@ pub fn discover(physical_memory_offset: u64) -> Option<AcpiInfo> {
     };
     let rsdp = find_rsdp(phys)?;
     let root = root_table(phys, rsdp);
-    let madt = find_madt(phys, &root)?;
-    Some(parse_madt(phys, madt))
+    let madt = find_table(phys, &root, b"APIC")?;
+    let mut info = parse_madt(phys, madt);
+    if let Some(srat) = find_table(phys, &root, b"SRAT") {
+        info.numa_affinities = parse_srat(phys, srat);
+    }
+    Some(info)
 }

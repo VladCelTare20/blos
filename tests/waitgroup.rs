@@ -34,7 +34,7 @@ fn main(boot_info: &'static BootInfo) -> ! {
     x86_64::instructions::interrupts::enable();
 
     let num_cpus = acpi.cpu_apic_ids.len();
-    let workers = sched::runtime::init(&acpi.cpu_apic_ids);
+    let workers = sched::runtime::init(&acpi.cpu_apic_ids, &acpi.numa_affinities);
     for ((index, &apic_id), worker) in acpi.cpu_apic_ids.iter().enumerate().zip(workers) {
         percpu::allocate(index, apic_id as u32, worker, num_cpus);
     }

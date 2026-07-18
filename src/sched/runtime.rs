@@ -8,7 +8,7 @@ use super::deque::{self, Steal, Stealer};
 use super::injector::Injector;
 use super::policy::{self, SchedStats};
 use super::task::{self, Task, COMPLETE, IDLE, NOTIFIED, RUNNING, RUNNING_NOTIFIED};
-use crate::{apic, interrupts, percpu};
+use crate::{apic, interrupts, percpu, topology};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use conquer_once::spin::OnceCell;
@@ -31,7 +31,9 @@ static APIC_IDS: OnceCell<Vec<u8>> = OnceCell::uninit();
 
 /// Initialize the runtime for `apic_ids.len()` cores. Returns one [`deque::Worker`] per
 /// core (to be stored in that core's PerCpu block); the matching stealers are kept here.
-pub fn init(apic_ids: &[u8]) -> Vec<deque::Worker> {
+/// Also detects the machine topology (`numa_affinities` from the ACPI SRAT, may be empty) so
+/// stealing prefers cache-near victims.
+pub fn init(apic_ids: &[u8], numa_affinities: &[(u32, u32)]) -> Vec<deque::Worker> {
     let n = apic_ids.len();
     let mut workers = Vec::with_capacity(n);
     let mut stealers = Vec::with_capacity(n);
@@ -44,6 +46,8 @@ pub fn init(apic_ids: &[u8]) -> Vec<deque::Worker> {
     STEALERS.init_once(|| stealers);
     PARKED.init_once(|| (0..n).map(|_| AtomicBool::new(false)).collect());
     APIC_IDS.init_once(|| apic_ids.to_vec());
+    let apic_ids_u32: Vec<u32> = apic_ids.iter().map(|&id| id as u32).collect();
+    topology::init(&apic_ids_u32, numa_affinities);
     workers
 }
 
@@ -158,20 +162,23 @@ fn run_task(task: Arc<Task>, cpu_index: usize) {
     local.stats.load = policy::ewma_update(local.stats.load, depth, 3);
 }
 
-/// Try to steal one handle from another core (round-robin victim order; Stage 3 makes this
-/// a learned choice).
-fn steal(_cpu_index: usize) -> Option<usize> {
+/// Try to steal one handle from another core. Victims are tried in topology order — SMT
+/// sibling, then same-LLC, then same-package, then remote — so a steal reuses a warm cache
+/// line before reaching across the machine. The self-tuning budget caps how far out we
+/// reach: few victims when balanced, more when steals are paying off. Every attempt feeds
+/// the learned bandit + tuner (which still drive the budget, and the victim choice when no
+/// topology was detected).
+fn steal(cpu_index: usize) -> Option<usize> {
     let stealers = STEALERS.try_get().ok()?;
     let n = stealers.len();
     if n < 2 {
         return None;
     }
     let cpu = percpu::this_cpu();
-    // The self-tuning budget: try few victims when the machine is balanced, more when
-    // steals are paying off. Each attempt targets a bandit-chosen victim.
     let budget = cpu.local.lock().tuner.victim_budget(n).max(1);
-    for _ in 0..budget {
-        let victim = cpu.local.lock().bandit.choose_victim()?;
+
+    // Try one victim: steal, then record the outcome for the learned policy.
+    let try_victim = |victim: usize| -> Option<usize> {
         let stolen = loop {
             match stealers[victim].steal() {
                 Steal::Success(handle) => break Some(handle),
@@ -184,7 +191,27 @@ fn steal(_cpu_index: usize) -> Option<usize> {
         local.tuner.record(stolen.is_some());
         if stolen.is_some() {
             local.stats.steals += 1;
-            return stolen;
+        }
+        stolen
+    };
+
+    match topology::get() {
+        // Nearest-first: try the closest `budget` victims (cache-warm before remote).
+        Some(t) => {
+            for &victim in t.victim_order(cpu_index).iter().take(budget) {
+                if let Some(handle) = try_victim(victim) {
+                    return Some(handle);
+                }
+            }
+        }
+        // No topology detected: fall back to the learned bandit's victim choice.
+        None => {
+            for _ in 0..budget {
+                let victim = cpu.local.lock().bandit.choose_victim()?;
+                if let Some(handle) = try_victim(victim) {
+                    return Some(handle);
+                }
+            }
         }
     }
     None

@@ -86,17 +86,18 @@ impl Process {
         self.stack_top
     }
 
-    /// Hand this process to the scheduler as a preemptible userspace thread on the calling core.
-    /// The process's page table + entry are captured; because the boot frame allocator never
-    /// frees, the address space stays valid even after this `Process` value is dropped.
-    pub fn spawn(self) {
-        crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top);
+    /// Hand this process to the scheduler as a preemptible userspace thread on the calling core,
+    /// returning its process id. The process's page table + entry are captured; because the boot
+    /// frame allocator never frees, the address space stays valid even after this `Process` value
+    /// is dropped.
+    pub fn spawn(self) -> u64 {
+        crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top)
     }
 
     /// Like [`Process::spawn`], but place the userspace thread on the core with APIC id
-    /// `apic_id`, so processes run in parallel across cores.
-    pub fn spawn_on(self, apic_id: u8) {
-        crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top);
+    /// `apic_id`, so processes run in parallel across cores. Returns its process id.
+    pub fn spawn_on(self, apic_id: u8) -> u64 {
+        crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top)
     }
 
     /// Load an ELF into a fresh, isolated address space.

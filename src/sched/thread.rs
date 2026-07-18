@@ -21,7 +21,7 @@ use crate::apic;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 use x86_64::registers::control::{Cr3, Cr3Flags};
@@ -199,7 +199,12 @@ struct Slot {
     /// For a userspace thread, its `(ring-3 entry, user stack)`; `None` for kernel threads. The
     /// generic userspace trampoline reads this to know which program to drop into ring 3.
     user: Option<(u64, u64)>,
+    /// Process id, for userspace threads (0 for kernel threads). Lets a parent `wait` on a child.
+    pid: u64,
 }
+
+/// Monotonic process-id source for userspace threads (0 is reserved for kernel threads).
+static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
 impl Slot {
     /// Lexicographic scheduling key; the runnable slot with the smallest key runs next.
@@ -268,6 +273,7 @@ pub fn init_current() {
                 cr3: current_cr3(),
                 kstack_top: 0,
                 user: None,
+                pid: 0,
             }],
             current: 0,
             last_tsc: rdtsc(),
@@ -291,6 +297,7 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
         cr3: current_cr3(),
         kstack_top: 0,
         user: None,
+        pid: 0,
     });
 }
 
@@ -317,11 +324,12 @@ extern "C" fn user_thread_entry() -> ! {
 
 /// Append a userspace thread: a kernel thread whose entry drops into ring 3 running the program
 /// at `entry`/`user_stack` under the address space rooted at `cr3`. Its own kernel stack is its
-/// privilege (RSP0) stack for syscalls and preemption.
-fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) {
+/// privilege (RSP0) stack for syscalls and preemption. Returns the new thread's process id.
+fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> u64 {
     let (rsp, stack) = new_stack(user_thread_entry);
     let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
     let vruntime = s.min_vruntime();
+    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     s.slots.push(Slot {
         rsp,
         _stack: Some(stack),
@@ -332,21 +340,36 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) {
         cr3,
         kstack_top,
         user: Some((entry, user_stack)),
+        pid,
     });
+    pid
+}
+
+/// The process id of the userspace thread currently running on this core (0 if the current
+/// thread is a kernel thread). Read by `SYS_EXIT` to record a process's result.
+pub fn current_user_pid() -> u64 {
+    interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_ref()
+            .map_or(0, |s| s.slots[s.current].pid)
+    })
 }
 
 /// Spawn a preemptible **userspace** thread on the calling core: it runs the program at
 /// `entry`/`user_stack` in ring 3 under the page table rooted at `cr3`, time-sliced against every
 /// other thread. Userspace threads stay on the core they were spawned on (their RSP0 lives in
-/// that core's TSS). Prefer [`crate::process::Process::spawn`].
-pub fn spawn_user(cr3: u64, entry: u64, user_stack: u64) {
+/// that core's TSS). Returns the new process's id. Prefer [`crate::process::Process::spawn`].
+pub fn spawn_user(cr3: u64, entry: u64, user_stack: u64) -> u64 {
     // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`).
-    interrupts::without_interrupts(|| {
-        if let Some(s) = this_sched().lock().as_mut() {
-            add_user_thread(s, cr3, entry, user_stack);
-        }
+    let pid = interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_mut()
+            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack))
     });
     crate::apic::timer_rearm();
+    pid
 }
 
 /// Turn on timer-driven preemption (global; cores with no scheduler yet are unaffected).
@@ -396,17 +419,19 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
 /// processes run in parallel across cores. The thread runs the program at `entry`/`user_stack`
 /// in ring 3 under the page table `cr3`, and stays on that core. The target picks it up on its
 /// next tick / idle check.
-pub fn spawn_user_on(apic_id: u8, cr3: u64, entry: u64, user_stack: u64) {
-    interrupts::without_interrupts(|| {
-        if let Some(s) = SCHED[apic_id as usize].lock().as_mut() {
-            add_user_thread(s, cr3, entry, user_stack);
-        }
+pub fn spawn_user_on(apic_id: u8, cr3: u64, entry: u64, user_stack: u64) -> u64 {
+    let pid = interrupts::without_interrupts(|| {
+        SCHED[apic_id as usize]
+            .lock()
+            .as_mut()
+            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack))
     });
     // Wake the target so it runs the new thread and re-arms its own (possibly tickless) timer.
     if apic_id as u32 != apic::local::id() {
         apic::local::send_fixed_ipi(apic_id, crate::interrupts::WAKE_VECTOR);
     }
     crate::sched::runtime::wake_one_idle();
+    pid
 }
 
 /// Spawn a preemptible thread on the core with APIC ID `apic_id` (to spread compute work
@@ -480,6 +505,7 @@ fn move_thread(from: usize, to: usize) -> bool {
             cr3,
             kstack_top: 0,
             user: None,
+            pid: 0,
         });
         true
     })

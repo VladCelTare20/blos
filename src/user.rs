@@ -28,6 +28,8 @@ pub const SYS_READFILE: u64 = 4;
 pub const SYS_WRITEFILE: u64 = 5;
 pub const SYS_SPAWN: u64 = 6;
 pub const SYS_GETCPU: u64 = 7;
+pub const SYS_SPAWN_ASYNC: u64 = 8;
+pub const SYS_WAIT: u64 = 9;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -68,6 +70,24 @@ static LAST_USER_EXIT_BY_CORE: [AtomicU64; MAX_APIC] =
 /// `apic_id` (`u64::MAX` if none has).
 pub fn last_user_exit_on(apic_id: u8) -> u64 {
     LAST_USER_EXIT_BY_CORE[apic_id as usize].load(Ordering::SeqCst)
+}
+
+/// A process-id keyed table of exit codes, so a parent can `wait` on a child it spawned. Sized
+/// generously; a pid indexes it modulo the length (a real kernel would use a proper pid map).
+/// `RUNNING` marks a live (or never-used) slot.
+const PID_SLOTS: usize = 4096;
+const RUNNING: u64 = u64::MAX;
+static PID_EXIT: [AtomicU64; PID_SLOTS] = [const { AtomicU64::new(RUNNING) }; PID_SLOTS];
+
+fn pid_slot(pid: u64) -> &'static AtomicU64 {
+    &PID_EXIT[(pid as usize) % PID_SLOTS]
+}
+
+/// The exit code of process `pid`, or `None` if it has not exited yet. Lets a supervisor (or a
+/// test) observe a spawned process's result.
+pub fn process_exit_code(pid: u64) -> Option<u64> {
+    let code = pid_slot(pid).load(Ordering::SeqCst);
+    (code != RUNNING).then_some(code)
 }
 /// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
 /// to this many levels of ring-3-within-a-syscall.
@@ -300,6 +320,42 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     }
 }
 
+/// `spawn_async(path, path_len)` → load the program at `path` into its own address space and hand
+/// it to the scheduler as a **concurrent** preemptible process, returning its pid (0 on error).
+/// Unlike [`sys_spawn`], the child runs alongside the caller; use `wait` to collect its result.
+fn sys_spawn_async(path_ptr: u64, path_len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return 0;
+    };
+    let Ok(elf) = crate::fs::read(path) else {
+        return 0;
+    };
+    let loaded = crate::memory::with_global(|_mapper, fa, phys| {
+        crate::process::Process::load(&elf, fa, phys)
+    });
+    let Some(Some(child)) = loaded else {
+        return 0;
+    };
+    let pid = child.spawn();
+    // Mark the child live *before returning to the caller* — safe because this core runs the
+    // syscall with interrupts masked, so the child (queued on this core) cannot run or exit yet.
+    pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+    pid
+}
+
+/// `wait(pid)` → block until the child process `pid` exits, then return its exit code. Blocking
+/// is cooperative: the caller yields the CPU so the child (and everything else) makes progress,
+/// re-checking each time it is rescheduled.
+fn sys_wait(pid: u64) -> u64 {
+    loop {
+        let code = pid_slot(pid).load(Ordering::SeqCst);
+        if code != RUNNING {
+            return code;
+        }
+        crate::sched::thread::yield_now();
+    }
+}
+
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
@@ -312,11 +368,16 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 // SAFETY: depth >= 1 here, and kjmp(depth-1) was populated by run_at.
                 unsafe { blos_longjmp(kjmp(depth - 1), 1) };
             } else {
-                // Preemptible userspace thread: record the code and terminate the thread. The
-                // scheduler switches to another thread and never returns to this one.
+                // Preemptible userspace thread: record the code (globally, per-core, and per-pid
+                // so a waiting parent sees it) and terminate the thread. The scheduler switches
+                // to another thread and never returns to this one.
                 LAST_USER_EXIT.store(frame.rdi, Ordering::SeqCst);
                 LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize]
                     .store(frame.rdi, Ordering::SeqCst);
+                let pid = crate::sched::thread::current_user_pid();
+                if pid != 0 {
+                    pid_slot(pid).store(frame.rdi, Ordering::SeqCst);
+                }
                 crate::sched::thread::exit();
             }
         }
@@ -327,6 +388,8 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_SPAWN => sys_spawn(frame.rdi, frame.rsi),
         SYS_GETCPU => crate::apic::local::id() as u64,
+        SYS_SPAWN_ASYNC => sys_spawn_async(frame.rdi, frame.rsi),
+        SYS_WAIT => sys_wait(frame.rdi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;
@@ -541,6 +604,12 @@ const MOV_RDX_RAX: [u8; 3] = [0x48, 0x89, 0xC2]; // mov rdx, rax
 const MOV_RDI_RAX: [u8; 3] = [0x48, 0x89, 0xC7]; // mov rdi, rax
 const DEC_RCX: [u8; 3] = [0x48, 0xFF, 0xC9]; // dec rcx
 const JNZ_BACK5: [u8; 2] = [0x75, 0xFB]; // jnz -5 (back to the dec)
+const MOV_R12_RAX: [u8; 3] = [0x49, 0x89, 0xC4]; // mov r12, rax
+const MOV_R13_RAX: [u8; 3] = [0x49, 0x89, 0xC5]; // mov r13, rax
+const MOV_R14_RAX: [u8; 3] = [0x49, 0x89, 0xC6]; // mov r14, rax
+const MOV_RDI_R12: [u8; 3] = [0x4C, 0x89, 0xE7]; // mov rdi, r12
+const MOV_RDI_R13: [u8; 3] = [0x4C, 0x89, 0xEF]; // mov rdi, r13
+const ADD_RAX_R14: [u8; 3] = [0x4C, 0x01, 0xF0]; // add rax, r14
 
 /// Emit `movabs <reg>, imm64` (`opcode` is the register's 2-byte prefix) and return the offset
 /// of the 8-byte immediate, so an address can be patched in once the layout is known.
@@ -672,6 +741,47 @@ pub fn demo_spin_getcpu(vaddr: u64, iterations: u64) -> Vec<u8> {
     code.extend_from_slice(&MOV_RDI_RAX); // exit code = cpu id
     emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
     code.extend_from_slice(&INT80);
+    wrap_elf(vaddr, &code)
+}
+
+/// A program that launches two child programs **concurrently** (`SYS_SPAWN_ASYNC`), waits for
+/// each (`SYS_WAIT`), and exits with the sum of their exit codes — demonstrating a parent
+/// orchestrating child processes that run alongside it.
+pub fn demo_spawn_wait(vaddr: u64, path_a: &[u8], path_b: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    // pidA = spawn_async(path_a)
+    emit_movabs(&mut code, MOV_RAX, SYS_SPAWN_ASYNC);
+    let pa = emit_movabs(&mut code, MOV_RDI, 0);
+    emit_movabs(&mut code, MOV_RSI, path_a.len() as u64);
+    code.extend_from_slice(&INT80);
+    code.extend_from_slice(&MOV_R12_RAX); // r12 = pidA
+                                          // pidB = spawn_async(path_b)
+    emit_movabs(&mut code, MOV_RAX, SYS_SPAWN_ASYNC);
+    let pb = emit_movabs(&mut code, MOV_RDI, 0);
+    emit_movabs(&mut code, MOV_RSI, path_b.len() as u64);
+    code.extend_from_slice(&INT80);
+    code.extend_from_slice(&MOV_R13_RAX); // r13 = pidB
+                                          // codeA = wait(pidA)
+    emit_movabs(&mut code, MOV_RAX, SYS_WAIT);
+    code.extend_from_slice(&MOV_RDI_R12);
+    code.extend_from_slice(&INT80);
+    code.extend_from_slice(&MOV_R14_RAX); // r14 = codeA
+                                          // codeB = wait(pidB)
+    emit_movabs(&mut code, MOV_RAX, SYS_WAIT);
+    code.extend_from_slice(&MOV_RDI_R13);
+    code.extend_from_slice(&INT80); // rax = codeB
+                                    // exit(codeA + codeB)
+    code.extend_from_slice(&ADD_RAX_R14); // rax = codeB + codeA
+    code.extend_from_slice(&MOV_RDI_RAX);
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    code.extend_from_slice(&INT80);
+
+    let a_addr = vaddr + code.len() as u64;
+    let b_addr = a_addr + path_a.len() as u64;
+    code[pa..pa + 8].copy_from_slice(&a_addr.to_le_bytes());
+    code[pb..pb + 8].copy_from_slice(&b_addr.to_le_bytes());
+    code.extend_from_slice(path_a);
+    code.extend_from_slice(path_b);
     wrap_elf(vaddr, &code)
 }
 

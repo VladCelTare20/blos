@@ -7,11 +7,14 @@
 #![no_std]
 #![cfg_attr(test, no_main)]
 #![feature(custom_test_frameworks)]
+#![feature(abi_x86_interrupt)]
 #![test_runner(crate::test_runner)]
 #![reexport_test_harness_main = "test_main"]
 
 use core::panic::PanicInfo;
 
+pub mod gdt;
+pub mod interrupts;
 pub mod serial;
 pub mod vga_buffer;
 
@@ -37,8 +40,11 @@ pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
     hlt_loop()
 }
 
-/// One-time kernel subsystem initialization. Grows as subsystems land (GDT, IDT, …).
-pub fn init() {}
+/// One-time kernel subsystem initialization: load the GDT/TSS, then the IDT.
+pub fn init() {
+    gdt::init();
+    interrupts::init_idt();
+}
 
 /// Park the CPU efficiently, waking only for interrupts. Never returns.
 pub fn hlt_loop() -> ! {

@@ -108,6 +108,8 @@ fn execute(line: &str) {
         "clear" => vga_buffer::clear_screen(),
         "mem" => cmd_mem(),
         "uptime" => cmd_uptime(),
+        "cores" => cmd_cores(),
+        "bench" => cmd_bench(args),
         "panic" => panic!("panic requested from shell"),
         other => println!("unknown command: '{}' (try 'help')", other),
     }
@@ -119,7 +121,9 @@ fn cmd_help() {
     println!("  echo    print the given text");
     println!("  clear   clear the screen");
     println!("  mem     show heap usage");
-    println!("  uptime  show time since boot");
+    println!("  uptime  show timer ticks since boot");
+    println!("  cores   show the number of online CPU cores");
+    println!("  bench   [n]  run n compute tasks across all cores and time them");
     println!("  panic   trigger a kernel panic (demonstrates the panic handler)");
 }
 
@@ -131,12 +135,61 @@ fn cmd_mem() {
     );
 }
 
+fn cmd_cores() {
+    use core::sync::atomic::Ordering;
+    let online = crate::smp::CPUS_ONLINE.load(Ordering::SeqCst);
+    println!("{online} CPU core(s) online, running the work-stealing runtime");
+}
+
+/// Completion counter for the `bench` command.
+static BENCH_DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// Read the timestamp counter — a real, core-count-independent wall-clock (unlike the
+/// per-core timer tick, whose global rate scales with the number of cores).
+#[inline]
+fn rdtsc() -> u64 {
+    // SAFETY: RDTSC is always available on x86_64 and only reads the cycle counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+fn cmd_bench(args: &str) {
+    use core::sync::atomic::Ordering;
+    let n: usize = args.trim().parse().unwrap_or(4000);
+    let iters: u64 = 200_000;
+
+    BENCH_DONE.store(0, Ordering::SeqCst);
+    let start = rdtsc();
+
+    // Compute-bound tasks; the runtime spreads them across every core.
+    for _ in 0..n {
+        crate::sched::runtime::spawn(async move {
+            let mut acc: u64 = 0;
+            for i in 0..iters {
+                acc = acc.wrapping_add(i).wrapping_mul(0x9E37_79B1);
+            }
+            core::hint::black_box(acc);
+            BENCH_DONE.fetch_add(1, Ordering::Relaxed);
+        });
+    }
+
+    // Reporter task: waits (cooperatively) for all tasks, then prints the elapsed ticks.
+    crate::sched::runtime::spawn(async move {
+        while BENCH_DONE.load(Ordering::SeqCst) < n {
+            crate::sched::runtime::yield_now().await;
+        }
+        let mcycles = rdtsc().wrapping_sub(start) / 1_000_000;
+        let cores = crate::smp::CPUS_ONLINE.load(Ordering::SeqCst);
+        println!("bench: {n} tasks x {iters} iters on {cores} cores = {mcycles} Mcycles");
+        crate::serial_println!("BENCH n={n} cores={cores} mcycles={mcycles}");
+    });
+
+    println!("bench: spawned {n} compute tasks across all cores...");
+}
+
 fn cmd_uptime() {
     use core::sync::atomic::Ordering;
-    // The PIT drives IRQ0 at ~18.2065 Hz at its default divisor.
     let ticks = interrupts::TICKS.load(Ordering::Relaxed);
-    let seconds = ticks * 10 / 182;
-    println!("uptime: {} ticks (~{} s)", ticks, seconds);
+    println!("uptime: {ticks} LAPIC timer ticks");
 }
 
 #[cfg(test)]

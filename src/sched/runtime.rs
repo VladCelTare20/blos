@@ -43,6 +43,29 @@ pub fn spawn(future: impl Future<Output = ()> + Send + 'static) {
     schedule(Task::new(future));
 }
 
+/// Cooperatively yield: return control to the scheduler once, then continue. Lets a
+/// long-running task give other work a turn (and, in the injector-drained case, lets peers
+/// steal).
+pub async fn yield_now() {
+    use core::pin::Pin;
+    use core::task::Context;
+
+    struct YieldNow(bool);
+    impl Future for YieldNow {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+    YieldNow(false).await
+}
+
 /// Make `task` runnable: advance its state and, if we own the transition, enqueue a handle
 /// and wake an idle core. Called from `spawn` and from a task's waker.
 pub fn schedule(task: Arc<Task>) {

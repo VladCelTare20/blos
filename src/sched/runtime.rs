@@ -16,8 +16,15 @@ use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
-static INJECTOR: Injector = Injector::new();
+/// Lock-free ring capacity before the injector spills to its overflow deque.
+const INJECTOR_CAPACITY: usize = 1 << 14;
+
+static INJECTOR: OnceCell<Injector> = OnceCell::uninit();
 static STEALERS: OnceCell<Vec<Stealer>> = OnceCell::uninit();
+
+fn injector() -> &'static Injector {
+    INJECTOR.try_get().expect("runtime not initialized")
+}
 static PARKED: OnceCell<Vec<AtomicBool>> = OnceCell::uninit();
 /// `cpu_index -> apic_id`, for directing wake IPIs.
 static APIC_IDS: OnceCell<Vec<u8>> = OnceCell::uninit();
@@ -33,6 +40,7 @@ pub fn init(apic_ids: &[u8]) -> Vec<deque::Worker> {
         workers.push(worker);
         stealers.push(stealer);
     }
+    INJECTOR.init_once(|| Injector::with_capacity(INJECTOR_CAPACITY));
     STEALERS.init_once(|| stealers);
     PARKED.init_once(|| (0..n).map(|_| AtomicBool::new(false)).collect());
     APIC_IDS.init_once(|| apic_ids.to_vec());
@@ -109,7 +117,7 @@ fn enqueue(task: Arc<Task>) {
     let handle = task::into_handle(task);
     let pushed = percpu::current().is_some_and(|cpu| cpu.run_queue.push(handle));
     if !pushed {
-        INJECTOR.push(handle);
+        injector().push(handle);
     }
     wake_one_idle();
 }
@@ -181,7 +189,7 @@ fn next_task(cpu_index: usize) -> Option<Arc<Task>> {
         .run_queue
         .pop()
         .or_else(|| steal(cpu_index))
-        .or_else(|| INJECTOR.pop())?;
+        .or_else(|| injector().pop())?;
     // SAFETY: every handle in a run queue came from `task::into_handle` exactly once.
     Some(unsafe { task::from_handle(handle) })
 }
@@ -224,7 +232,7 @@ pub fn stats() -> alloc::vec::Vec<(usize, u32, SchedStats)> {
 /// Whether this core could make progress (used for the race-free park re-check).
 /// Non-destructive — must never consume a task.
 fn has_work(cpu_index: usize) -> bool {
-    if !INJECTOR.is_empty() {
+    if !injector().is_empty() {
         return true;
     }
     if let Ok(stealers) = STEALERS.try_get() {

@@ -8,7 +8,7 @@ use super::deque::{self, Steal, Stealer};
 use super::injector::Injector;
 use super::policy::{self, SchedStats};
 use super::task::{self, Task, COMPLETE, IDLE, NOTIFIED, RUNNING, RUNNING_NOTIFIED};
-use crate::{apic, interrupts, percpu, topology};
+use crate::{apic, interrupts, percpu, rcu, topology};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use conquer_once::spin::OnceCell;
@@ -48,6 +48,7 @@ pub fn init(apic_ids: &[u8], numa_affinities: &[(u32, u32)]) -> Vec<deque::Worke
     APIC_IDS.init_once(|| apic_ids.to_vec());
     let apic_ids_u32: Vec<u32> = apic_ids.iter().map(|&id| id as u32).collect();
     topology::init(&apic_ids_u32, numa_affinities);
+    rcu::init(n);
     workers
 }
 
@@ -248,9 +249,13 @@ fn park(cpu_index: usize) {
         return;
     }
     percpu::this_cpu().local.lock().stats.parks += 1;
+    // An idle core holds no RCU references — an extended quiescent state — so grace periods
+    // need not wait for it to wake. Enter before sleeping, exit before touching shared data.
+    rcu::enter_idle(cpu_index);
     // Sleep in a hardware C-state (MWAIT) or a bare halt. Interrupts are still masked; a wake
     // IPI that raced the park stays pending and ends the wait, so no wake is ever lost.
     crate::power::enter_idle();
+    rcu::exit_idle(cpu_index);
     parked[cpu_index].store(false, Ordering::SeqCst);
     // MWAIT leaves interrupts masked on return; enable so the pending wake is serviced (a
     // no-op after the enable-and-halt fallback, which already returns with them enabled).
@@ -307,6 +312,9 @@ pub fn run(cpu_index: usize) -> ! {
     super::thread::init_current();
     super::thread::enable_preemption();
     loop {
+        // Between iterations the executor holds no RCU references — a quiescent state. (A
+        // read section runs preemption-disabled, so it always completes before we get here.)
+        rcu::quiescent_state(cpu_index);
         match next_task(cpu_index) {
             Some(task) => run_task(task, cpu_index),
             None if super::thread::has_other_ready() => {

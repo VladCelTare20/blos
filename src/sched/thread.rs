@@ -21,13 +21,33 @@ use crate::apic;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
 
 const THREAD_STACK_SIZE: usize = 64 * 1024;
 const MAX_APIC: usize = 256;
 const RFLAGS_IF: u64 = 0x202; // reserved bit 1 + IF (bit 9)
+
+/// Per-core preemption-disable depth (nestable). While non-zero the timer keeps ticking but
+/// does not context-switch this core — the basis for non-preemptible RCU read sections and
+/// other short critical regions that must run to completion on one core.
+static PREEMPT_DEPTH: [AtomicU32; MAX_APIC] = [const { AtomicU32::new(0) }; MAX_APIC];
+
+/// Disable preemption on the calling core (nestable). Pair with [`preempt_enable`].
+pub fn preempt_disable() {
+    PREEMPT_DEPTH[apic::local::id() as usize].fetch_add(1, Ordering::SeqCst);
+}
+
+/// Re-enable preemption on the calling core (undo one [`preempt_disable`]).
+pub fn preempt_enable() {
+    PREEMPT_DEPTH[apic::local::id() as usize].fetch_sub(1, Ordering::SeqCst);
+}
+
+/// Whether preemption is currently disabled on the calling core.
+fn preempt_disabled() -> bool {
+    PREEMPT_DEPTH[apic::local::id() as usize].load(Ordering::Relaxed) > 0
+}
 
 /// Default scheduling weight (priority). Higher weight → larger CPU share.
 pub const DEFAULT_WEIGHT: u32 = 100;
@@ -226,6 +246,12 @@ pub fn has_other_ready() -> bool {
 ///   until a spawn (which re-arms, see [`spawn_prio`]/[`spawn_on`]) or a wake gives it work.
 pub fn on_timer_tick() {
     if !PREEMPT_ENABLED.load(Ordering::Relaxed) {
+        crate::apic::timer_rearm();
+        return;
+    }
+    // Preemption disabled (e.g. inside an RCU read section): keep the tick alive so the core
+    // is preempted the moment the critical section ends, but don't switch away now.
+    if preempt_disabled() {
         crate::apic::timer_rearm();
         return;
     }

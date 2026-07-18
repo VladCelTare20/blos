@@ -24,6 +24,7 @@ pub mod interrupts;
 pub mod memory;
 pub mod percpu;
 pub mod power;
+pub mod rcu;
 pub mod sched;
 pub mod serial;
 pub mod shell;

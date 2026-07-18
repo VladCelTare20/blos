@@ -82,8 +82,11 @@ impl Stream for ScancodeStream {
 /// Async task: decode scancodes from the stream and echo characters to the screen.
 pub async fn print_keypresses() {
     let mut scancodes = ScancodeStream::new();
-    let mut keyboard =
-        Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore);
+    let mut keyboard = Keyboard::new(
+        ScancodeSet1::new(),
+        layouts::Us104Key,
+        HandleControl::Ignore,
+    );
 
     while let Some(scancode) = scancodes.next().await {
         if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
@@ -136,8 +139,11 @@ mod tests {
     #[test_case]
     fn scancode_set1_decodes_letter_a() {
         use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
-        let mut keyboard =
-            Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore);
+        let mut keyboard = Keyboard::new(
+            ScancodeSet1::new(),
+            layouts::Us104Key,
+            HandleControl::Ignore,
+        );
         // 0x1E is the make (press) code for the 'a' key in scancode set 1.
         let event = keyboard
             .add_byte(0x1E)

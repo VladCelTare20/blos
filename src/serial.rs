@@ -19,10 +19,7 @@ lazy_static! {
 pub fn _print(args: fmt::Arguments) {
     // Lock without interrupts so a serial-writing IRQ can never deadlock on the same lock.
     interrupts::without_interrupts(|| {
-        SERIAL1
-            .lock()
-            .write_fmt(args)
-            .expect("serial write failed");
+        SERIAL1.lock().write_fmt(args).expect("serial write failed");
     });
 }
 

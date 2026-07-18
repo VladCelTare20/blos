@@ -67,8 +67,11 @@ impl Default for Shell {
 /// Async task: drive the shell from the keyboard scancode stream.
 pub async fn run() {
     let mut scancodes = ScancodeStream::new();
-    let mut keyboard =
-        Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore);
+    let mut keyboard = Keyboard::new(
+        ScancodeSet1::new(),
+        layouts::Us104Key,
+        HandleControl::Ignore,
+    );
     let mut shell = Shell::new();
 
     println!();
@@ -118,7 +121,10 @@ fn cmd_help() {
 
 fn cmd_mem() {
     let (used, free, total) = allocator::heap_stats();
-    println!("heap: {} used / {} free / {} total bytes", used, free, total);
+    println!(
+        "heap: {} used / {} free / {} total bytes",
+        used, free, total
+    );
 }
 
 fn cmd_uptime() {

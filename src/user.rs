@@ -11,7 +11,7 @@ use crate::gdt;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -20,11 +20,15 @@ pub const SYS_EXIT: u64 = 0;
 pub const SYS_WRITE: u64 = 1;
 pub const SYS_GETPID: u64 = 2;
 
-/// Where a loaded program's user stack tops out, and its size.
-const USER_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
-const USER_STACK_PAGES: u64 = 16;
+/// Userspace lives entirely under L4 slot 1 (`0x80_0000_0000`..`0xFF_FFFF_FFFF`), a 512 GiB
+/// region the kernel never maps — so a process can be given a *private* L4[1] subtree while
+/// sharing every kernel entry. Code loads at the base; the stack tops out near the slot's end.
+pub const USER_L4_INDEX: usize = 1;
 /// Conventional load address for the built-in demo programs (a static, non-PIE layout).
-pub const DEMO_LOAD_ADDR: u64 = 0x40_0000;
+pub const DEMO_LOAD_ADDR: u64 = 0x80_0000_0000;
+/// Where a loaded program's user stack tops out (also under L4[1]), and its size.
+const USER_STACK_TOP: u64 = 0x0000_00F0_0000_0000;
+const USER_STACK_PAGES: u64 = 16;
 
 static EXIT_CODE: AtomicU64 = AtomicU64::new(0);
 /// setjmp buffer (rbx, rbp, r12..r15, rsp, rip) for returning from a user `exit` to [`run`].
@@ -197,23 +201,30 @@ pub struct UserImage {
     pub stack_top: u64,
 }
 
-/// Run a loaded image in ring 3 and return its exit code (from `SYS_EXIT`).
-///
-/// Ring 3 is entered with interrupts disabled (non-preemptible), and `exit` returns here via a
-/// long-jump that doesn't restore RFLAGS — so we snapshot the caller's interrupt state and
-/// restore it before returning, or the kernel would resume with interrupts wedged off.
-pub fn run(image: &UserImage) -> u64 {
-    let irqs_were_on = x86_64::instructions::interrupts::are_enabled();
+/// Enter ring 3 at `entry`/`stack_top` under the *current* address space and return the exit
+/// code. The caller must have interrupts disabled (ring 3 runs non-preemptibly); this returns
+/// with interrupts still disabled, since the `exit` long-jump doesn't restore RFLAGS. Used by
+/// [`run`] (single address space) and by `process::Process::run` (after switching CR3).
+pub fn run_at(entry: u64, stack_top: u64) -> u64 {
     // SAFETY: blos_setjmp saves this kernel context; `exit` long-jumps back here.
     let jumped = unsafe { blos_setjmp(core::ptr::addr_of_mut!(KJMP) as *mut u64) };
     if jumped == 0 {
         // SAFETY: entry/stack come from a validated ELF mapped user-accessible.
-        unsafe { enter_ring3(image.entry, image.stack_top) };
+        unsafe { enter_ring3(entry, stack_top) };
     }
+    EXIT_CODE.load(Ordering::SeqCst)
+}
+
+/// Run a loaded image in ring 3 (in the current address space) and return its exit code.
+/// Interrupts are disabled around the ring-3 excursion and restored to the caller's state.
+pub fn run(image: &UserImage) -> u64 {
+    let irqs_were_on = x86_64::instructions::interrupts::are_enabled();
+    x86_64::instructions::interrupts::disable();
+    let code = run_at(image.entry, image.stack_top);
     if irqs_were_on {
         x86_64::instructions::interrupts::enable();
     }
-    EXIT_CODE.load(Ordering::SeqCst)
+    code
 }
 
 /// Map `pages` fresh, zeroed, user-accessible pages starting at `base` (page-aligned), executable
@@ -293,11 +304,26 @@ pub fn load_elf(
         let page_base = vaddr & !0xFFF;
         let pages = (vaddr + memsz).div_ceil(0x1000) - page_base / 0x1000;
         map_user_range(mapper, fa, phys_offset, page_base, pages);
-        // Copy the file-backed part; the rest was zeroed by the mapping.
+        // Copy the file-backed part page-by-page *through the physical map*: the target pages
+        // live in `mapper`'s address space, which may not be the current CR3 (a process is
+        // mapped before its CR3 is loaded), so writing via `vaddr` directly would fault.
         let src = elf.get(offset..offset + filesz)?;
-        // SAFETY: [vaddr, vaddr+filesz) is now mapped writable in this address space.
-        unsafe {
-            core::ptr::copy_nonoverlapping(src.as_ptr(), vaddr as *mut u8, filesz);
+        let mut copied = 0usize;
+        while copied < filesz {
+            let va = vaddr + copied as u64;
+            let page_off = (va & 0xFFF) as usize;
+            let n = core::cmp::min(filesz - copied, 0x1000 - page_off);
+            let phys = mapper.translate_addr(VirtAddr::new(va))?;
+            // SAFETY: `phys` is the frame backing this user page (just mapped writable); the
+            // physical map makes it reachable regardless of the active address space.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    src[copied..].as_ptr(),
+                    (phys_offset + phys.as_u64()) as *mut u8,
+                    n,
+                );
+            }
+            copied += n;
         }
     }
 

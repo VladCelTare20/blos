@@ -193,15 +193,18 @@ impl Shell {
                 return;
             }
         };
-        // Load into user-accessible pages using the global mapper + frame allocator.
-        let image = crate::memory::with_global(|mapper, fa, phys| {
-            crate::user::load_elf(&elf, mapper, fa, phys)
+        // Load the ELF into its own isolated address space (per-process page table).
+        let process = crate::memory::with_global(|_mapper, fa, phys| {
+            crate::process::Process::load(&elf, fa, phys)
         });
-        match image {
-            Some(Some(image)) => {
-                println!("exec: running {} (entry {:#x})", path, image.entry);
-                let code = crate::user::run(&image);
-                println!("exec: {} exited with code {}", path, code);
+        match process {
+            Some(Some(proc)) => {
+                println!(
+                    "exec: running {} as pid {} (entry {:#x})",
+                    path, proc.pid, proc.entry
+                );
+                let code = proc.run();
+                println!("exec: pid {} exited with code {}", proc.pid, code);
             }
             Some(None) => println!("exec: {}: not a valid x86-64 ELF executable", path),
             None => println!("exec: memory manager unavailable"),

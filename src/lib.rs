@@ -29,6 +29,7 @@ pub mod net;
 pub mod pci;
 pub mod percpu;
 pub mod power;
+pub mod process;
 pub mod rcu;
 pub mod sched;
 pub mod serial;

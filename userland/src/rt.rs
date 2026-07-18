@@ -21,6 +21,8 @@ pub const SYS_GETCPU: u64 = 7;
 pub const SYS_SPAWN_ASYNC: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
+pub const SYS_ARGS: u64 = 11;
+pub const SYS_LISTDIR: u64 = 12;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
@@ -97,7 +99,8 @@ pub fn write_file(path: &str, data: &[u8]) -> u64 {
     )
 }
 
-/// Launch the program at `path` concurrently; returns its pid (0 on error).
+/// Launch the program at `path` concurrently (argv defaults to `[path]`); returns its pid (0 on
+/// error).
 pub fn spawn(path: &str) -> u64 {
     syscall(
         SYS_SPAWN_ASYNC,
@@ -105,6 +108,43 @@ pub fn spawn(path: &str) -> u64 {
         path.len() as u64,
         0,
         0,
+    )
+}
+
+/// Launch the program at `path` concurrently with the argument line `args` (whitespace-separated,
+/// `argv[0]` first); returns its pid (0 on error).
+pub fn spawn_args(path: &str, args: &str) -> u64 {
+    syscall(
+        SYS_SPAWN_ASYNC,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        args.as_ptr() as u64,
+        args.len() as u64,
+    )
+}
+
+/// Copy this process's raw argument line into `buf`; returns its length.
+pub fn read_args(buf: &mut [u8]) -> usize {
+    syscall(SYS_ARGS, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) as usize
+}
+
+/// This process's arguments as whitespace-separated words (`argv`), read into the scratch `buf`.
+/// `argv[0]` is the program name.
+pub fn args(buf: &mut [u8]) -> core::str::SplitAsciiWhitespace<'_> {
+    let n = read_args(buf);
+    let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
+    s.split_ascii_whitespace()
+}
+
+/// List directory `path` into `buf` as newline-separated entry names (a trailing `/` marks
+/// subdirectories); returns bytes written, or `u64::MAX` if `path` is not a directory.
+pub fn list_dir(path: &str, buf: &mut [u8]) -> u64 {
+    syscall(
+        SYS_LISTDIR,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
     )
 }
 

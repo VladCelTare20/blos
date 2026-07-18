@@ -56,21 +56,26 @@ pub fn read_line(buf: &mut [u8]) -> usize {
             let Some(DecodedKey::Unicode(c)) = decoded else {
                 continue;
             };
+            // Echo to both the VGA screen and the serial console, so an interactive session
+            // works over a serial line (headless server) as well as on a monitor.
             match c {
                 '\n' | '\r' => {
                     println!();
+                    crate::serial_println!();
                     return len;
                 }
                 '\u{8}' | '\u{7f}' => {
                     if len > 0 {
                         len -= 1;
                         crate::vga_buffer::backspace();
+                        crate::serial_print!("\u{8} \u{8}");
                     }
                 }
                 c if !c.is_control() && len < buf.len() => {
                     buf[len] = c as u8;
                     len += 1;
                     print!("{c}");
+                    crate::serial_print!("{c}");
                 }
                 _ => {}
             }

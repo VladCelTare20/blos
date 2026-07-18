@@ -8,12 +8,24 @@ pub static HELLO: &[u8] = include_bytes!(env!("USERLAND_HELLO"));
 pub static SH: &[u8] = include_bytes!(env!("USERLAND_SH"));
 /// The `mkfile` program: writes a file through a syscall.
 pub static MKFILE: &[u8] = include_bytes!(env!("USERLAND_MKFILE"));
+/// The `echo` program: prints its arguments.
+pub static ECHO: &[u8] = include_bytes!(env!("USERLAND_ECHO"));
+/// The `cat` program: prints a file.
+pub static CAT: &[u8] = include_bytes!(env!("USERLAND_CAT"));
+/// The `ls` program: lists a directory.
+pub static LS: &[u8] = include_bytes!(env!("USERLAND_LS"));
+/// The `write` program: writes a word of text to a file.
+pub static WRITE: &[u8] = include_bytes!(env!("USERLAND_WRITE"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/hello", HELLO),
     ("/bin/sh", SH),
     ("/bin/mkfile", MKFILE),
+    ("/bin/echo", ECHO),
+    ("/bin/cat", CAT),
+    ("/bin/ls", LS),
+    ("/bin/write", WRITE),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

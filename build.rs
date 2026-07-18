@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::Command;
 
 /// Programs to build and embed; each is `userland/src/bin/<name>.rs`.
-const PROGRAMS: &[&str] = &["hello", "sh", "mkfile"];
+const PROGRAMS: &[&str] = &["hello", "sh", "mkfile", "echo", "cat", "ls", "write"];
 
 fn main() {
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();

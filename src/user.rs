@@ -12,8 +12,11 @@
 //! with the code.
 
 use crate::gdt;
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use lazy_static::lazy_static;
+use spin::Mutex;
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
@@ -31,6 +34,8 @@ pub const SYS_GETCPU: u64 = 7;
 pub const SYS_SPAWN_ASYNC: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
+pub const SYS_ARGS: u64 = 11;
+pub const SYS_LISTDIR: u64 = 12;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -321,12 +326,30 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     }
 }
 
-/// `spawn_async(path, path_len)` → load the program at `path` into its own address space and hand
-/// it to the scheduler as a **concurrent** preemptible process, returning its pid (0 on error).
-/// Unlike [`sys_spawn`], the child runs alongside the caller; use `wait` to collect its result.
-fn sys_spawn_async(path_ptr: u64, path_len: u64) -> u64 {
+lazy_static! {
+    /// The command-line arguments of each live process, by pid. A child reads its own via
+    /// [`SYS_ARGS`]; the entry is dropped when the process exits.
+    static ref PID_ARGS: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
+}
+
+/// `spawn_async(path, path_len, args, args_len)` → load the program at `path` into its own address
+/// space and hand it to the scheduler as a **concurrent** preemptible process, returning its pid
+/// (0 on error). `args` is the whitespace-separated argument line the child reads via `SYS_ARGS`
+/// (its `argv`); if empty, the path is used, so `argv[0]` is always set. Unlike [`sys_spawn`], the
+/// child runs alongside the caller; use `wait` to collect its result.
+fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return 0;
+    };
+    // Snapshot the args (or default to the path) before spawning, while still in the parent's
+    // address space where the pointer is valid.
+    let args: Vec<u8> = if args_len == 0 {
+        path.as_bytes().to_vec()
+    } else {
+        match user_bytes(args_ptr, args_len) {
+            Some(b) => b.to_vec(),
+            None => return 0,
+        }
     };
     let Ok(elf) = crate::fs::read(path) else {
         return 0;
@@ -338,10 +361,52 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64) -> u64 {
         return 0;
     };
     let pid = child.spawn();
-    // Mark the child live *before returning to the caller* — safe because this core runs the
-    // syscall with interrupts masked, so the child (queued on this core) cannot run or exit yet.
+    // Record args + mark the child live *before returning to the caller* — safe because this core
+    // runs the syscall with interrupts masked, so the child (queued here) cannot run or exit yet.
+    PID_ARGS.lock().insert(pid, args);
     pid_slot(pid).store(RUNNING, Ordering::SeqCst);
     pid
+}
+
+/// `args(buf, buf_cap)` → copy the calling process's argument line into `buf`; returns its length.
+fn sys_args(buf_ptr: u64, buf_cap: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    let args = PID_ARGS.lock();
+    let Some(data) = args.get(&pid) else {
+        return 0;
+    };
+    let n = core::cmp::min(data.len() as u64, buf_cap);
+    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
+        return 0;
+    };
+    dst.copy_from_slice(&data[..n as usize]);
+    n
+}
+
+/// `listdir(path, path_len, buf, buf_cap)` → write the directory's entries into `buf` as
+/// newline-separated names (a trailing `/` marks subdirectories); returns bytes written, or
+/// `u64::MAX` if `path` is not a directory.
+fn sys_listdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let Ok(entries) = crate::fs::list(path) else {
+        return u64::MAX;
+    };
+    let mut out = Vec::new();
+    for e in entries {
+        out.extend_from_slice(e.name.as_bytes());
+        if e.kind == crate::fs::FileKind::Dir {
+            out.push(b'/');
+        }
+        out.push(b'\n');
+    }
+    let n = core::cmp::min(out.len() as u64, buf_cap);
+    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
+        return u64::MAX;
+    };
+    dst.copy_from_slice(&out[..n as usize]);
+    n
 }
 
 /// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing
@@ -387,6 +452,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
                 let pid = crate::sched::thread::current_user_pid();
                 if pid != 0 {
                     pid_slot(pid).store(frame.rdi, Ordering::SeqCst);
+                    PID_ARGS.lock().remove(&pid);
                 }
                 crate::sched::thread::exit();
             }
@@ -398,9 +464,11 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_SPAWN => sys_spawn(frame.rdi, frame.rsi),
         SYS_GETCPU => crate::apic::local::id() as u64,
-        SYS_SPAWN_ASYNC => sys_spawn_async(frame.rdi, frame.rsi),
+        SYS_SPAWN_ASYNC => sys_spawn_async(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WAIT => sys_wait(frame.rdi),
         SYS_READLINE => sys_readline(frame.rdi, frame.rsi),
+        SYS_ARGS => sys_args(frame.rdi, frame.rsi),
+        SYS_LISTDIR => sys_listdir(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

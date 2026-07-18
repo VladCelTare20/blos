@@ -4,7 +4,6 @@
 
 extern crate alloc;
 
-use blos::task::{executor::Executor, Task};
 use blos::{acpi, allocator, apic, hlt_loop, memory, println, serial_println};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
@@ -46,10 +45,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     apic::init(&acpi, &mut mapper, &mut frame_allocator);
     x86_64::instructions::interrupts::enable();
 
-    // Per-CPU blocks for every core, then boot the Application Processors.
+    // Build the multi-core runtime: one work-stealing deque per core, placed into each
+    // core's per-CPU block. Then boot the Application Processors — they join the runtime.
     let bsp_apic = apic::local::id();
-    for (i, &apic_id) in acpi.cpu_apic_ids.iter().enumerate() {
-        blos::percpu::allocate(i, apic_id as u32);
+    let workers = blos::sched::runtime::init(&acpi.cpu_apic_ids);
+    for ((i, &apic_id), worker) in acpi.cpu_apic_ids.iter().enumerate().zip(workers) {
+        blos::percpu::allocate(i, apic_id as u32, worker);
     }
     let bsp_index = acpi
         .cpu_apic_ids
@@ -63,21 +64,18 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         &mut frame_allocator,
         boot_info.physical_memory_offset,
     );
-    boot_log!(
-        "SMP: {} / {} cores online",
-        blos::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::SeqCst),
-        acpi.cpu_apic_ids.len()
-    );
+    let cores = blos::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::SeqCst);
+    boot_log!("SMP: {} / {} cores online", cores, acpi.cpu_apic_ids.len());
 
     boot_log!("BlOS: kernel initialized");
-    println!("ready.");
+    println!("ready — {cores} cores.");
 
-    let mut executor = Executor::new();
+    // Spawn the foreground task, then join this core to the work-stealing runtime.
     #[cfg(feature = "shell")]
-    executor.spawn(Task::new(blos::shell::run()));
+    blos::sched::runtime::spawn(blos::shell::run());
     #[cfg(not(feature = "shell"))]
-    executor.spawn(Task::new(blos::task::keyboard::print_keypresses()));
-    executor.run();
+    blos::sched::runtime::spawn(blos::task::keyboard::print_keypresses());
+    blos::sched::runtime::run(bsp_index);
 }
 
 #[panic_handler]

@@ -122,7 +122,8 @@ extern "C" fn ap_entry(cpu_index: u64) -> ! {
 
     CPUS_ONLINE.fetch_add(1, Ordering::SeqCst);
 
-    crate::hlt_loop();
+    // Join the work-stealing runtime: run tasks, steal, and park when idle.
+    crate::sched::runtime::run(cpu_index as usize);
 }
 
 /// Allocate a per-AP kernel stack (heap-direct via `vec!` so no giant stack temporary is

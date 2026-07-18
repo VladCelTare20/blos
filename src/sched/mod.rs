@@ -1,5 +1,8 @@
 //! The Hydra multi-core scheduler: a per-core work-stealing runtime with a learned
-//! balancer. This module tree grows over Stages 2–4; for now it hosts the lock-free
-//! work-stealing deque.
+//! balancer (the balancer lands in Stage 3). Each core runs [`runtime::run`], draining its
+//! own [`deque`], stealing from peers, and pulling the shared [`injector`].
 
 pub mod deque;
+pub mod injector;
+pub mod runtime;
+pub mod task;

@@ -1,0 +1,201 @@
+//! The Hydra runtime: one work-stealing scheduler per core.
+//!
+//! Each core drains its own deque (LIFO, cache-warm), then steals from peers, then pulls
+//! the global injector, and parks (`hlt`) when everything is empty — re-armed by a wake
+//! IPI. Tasks are `Arc<Task>`; run-queue slots are raw handles (see [`super::task`]).
+
+use super::deque::{self, Steal, Stealer};
+use super::injector::Injector;
+use super::task::{self, Task, IDLE, NOTIFIED, RUNNING, RUNNING_NOTIFIED};
+use crate::{apic, interrupts, percpu};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use conquer_once::spin::OnceCell;
+use core::future::Future;
+use core::sync::atomic::{AtomicBool, Ordering};
+use core::task::Poll;
+
+static INJECTOR: Injector = Injector::new();
+static STEALERS: OnceCell<Vec<Stealer>> = OnceCell::uninit();
+static PARKED: OnceCell<Vec<AtomicBool>> = OnceCell::uninit();
+/// `cpu_index -> apic_id`, for directing wake IPIs.
+static APIC_IDS: OnceCell<Vec<u8>> = OnceCell::uninit();
+
+/// Initialize the runtime for `apic_ids.len()` cores. Returns one [`deque::Worker`] per
+/// core (to be stored in that core's PerCpu block); the matching stealers are kept here.
+pub fn init(apic_ids: &[u8]) -> Vec<deque::Worker> {
+    let n = apic_ids.len();
+    let mut workers = Vec::with_capacity(n);
+    let mut stealers = Vec::with_capacity(n);
+    for _ in 0..n {
+        let (worker, stealer) = deque::new();
+        workers.push(worker);
+        stealers.push(stealer);
+    }
+    STEALERS.init_once(|| stealers);
+    PARKED.init_once(|| (0..n).map(|_| AtomicBool::new(false)).collect());
+    APIC_IDS.init_once(|| apic_ids.to_vec());
+    workers
+}
+
+/// Spawn a future as a new task on the runtime.
+pub fn spawn(future: impl Future<Output = ()> + Send + 'static) {
+    schedule(Task::new(future));
+}
+
+/// Make `task` runnable: advance its state and, if we own the transition, enqueue a handle
+/// and wake an idle core. Called from `spawn` and from a task's waker.
+pub fn schedule(task: Arc<Task>) {
+    loop {
+        match task.state.load(Ordering::Acquire) {
+            IDLE => {
+                if task
+                    .state
+                    .compare_exchange(IDLE, NOTIFIED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    enqueue(task);
+                    return;
+                }
+            }
+            RUNNING => {
+                // Woken mid-poll: mark it; the runner will re-enqueue after the poll.
+                if task
+                    .state
+                    .compare_exchange(
+                        RUNNING,
+                        RUNNING_NOTIFIED,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    )
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            // NOTIFIED or RUNNING_NOTIFIED: a run is already pending. Drop this reference.
+            _ => return,
+        }
+    }
+}
+
+/// Push a task handle onto a run queue (the current core's deque, else the injector) and
+/// wake a parked core to pick it up.
+fn enqueue(task: Arc<Task>) {
+    let handle = task::into_handle(task);
+    let pushed = percpu::current().is_some_and(|cpu| cpu.run_queue.push(handle));
+    if !pushed {
+        INJECTOR.push(handle);
+    }
+    wake_one_idle();
+}
+
+/// Poll a dequeued task, applying the state transitions that keep it from being lost or
+/// double-scheduled.
+fn run_task(task: Arc<Task>, cpu_index: usize) {
+    task.last_core.store(cpu_index, Ordering::Relaxed);
+    task.state.store(RUNNING, Ordering::Release);
+    match task.poll() {
+        Poll::Ready(()) => {
+            task.state.store(IDLE, Ordering::Release);
+        }
+        Poll::Pending => {
+            // If nobody woke us during the poll, go idle; otherwise re-enqueue.
+            if task
+                .state
+                .compare_exchange(RUNNING, IDLE, Ordering::AcqRel, Ordering::Acquire)
+                .is_err()
+            {
+                task.state.store(NOTIFIED, Ordering::Release);
+                enqueue(task);
+            }
+        }
+    }
+}
+
+/// Try to steal one handle from another core (round-robin victim order; Stage 3 makes this
+/// a learned choice).
+fn steal(cpu_index: usize) -> Option<usize> {
+    let stealers = STEALERS.try_get().ok()?;
+    let n = stealers.len();
+    for offset in 1..n {
+        let victim = (cpu_index + offset) % n;
+        loop {
+            match stealers[victim].steal() {
+                Steal::Success(handle) => return Some(handle),
+                Steal::Retry => continue,
+                Steal::Empty => break,
+            }
+        }
+    }
+    None
+}
+
+/// Pick the next task: local deque, then stealing, then the injector.
+fn next_task(cpu_index: usize) -> Option<Arc<Task>> {
+    let cpu = percpu::this_cpu();
+    let handle = cpu
+        .run_queue
+        .pop()
+        .or_else(|| steal(cpu_index))
+        .or_else(|| INJECTOR.pop())?;
+    // SAFETY: every handle in a run queue came from `task::into_handle` exactly once.
+    Some(unsafe { task::from_handle(handle) })
+}
+
+/// Park until a wake IPI or other interrupt arrives, re-checking for work first to avoid a
+/// lost wake-up.
+fn park(cpu_index: usize) {
+    use x86_64::instructions::interrupts as irq;
+    let parked = PARKED.try_get().expect("runtime not initialized");
+    parked[cpu_index].store(true, Ordering::SeqCst);
+
+    irq::disable();
+    if has_work(cpu_index) {
+        parked[cpu_index].store(false, Ordering::SeqCst);
+        irq::enable();
+        return;
+    }
+    // Atomically enable interrupts and halt; a wake IPI that raced our park is pending and
+    // fires immediately, so we never sleep through available work.
+    irq::enable_and_hlt();
+    parked[cpu_index].store(false, Ordering::SeqCst);
+}
+
+/// Whether this core could make progress (used for the race-free park re-check).
+/// Non-destructive — must never consume a task.
+fn has_work(cpu_index: usize) -> bool {
+    if !INJECTOR.is_empty() {
+        return true;
+    }
+    if let Ok(stealers) = STEALERS.try_get() {
+        return stealers
+            .iter()
+            .enumerate()
+            .any(|(i, s)| i != cpu_index && !s.is_empty());
+    }
+    false
+}
+
+/// Wake one parked core (if any) with an IPI so it re-checks its queues.
+fn wake_one_idle() {
+    let (Ok(parked), Ok(apic_ids)) = (PARKED.try_get(), APIC_IDS.try_get()) else {
+        return;
+    };
+    for (i, flag) in parked.iter().enumerate() {
+        if flag.swap(false, Ordering::SeqCst) {
+            apic::local::send_fixed_ipi(apic_ids[i], interrupts::WAKE_VECTOR);
+            return;
+        }
+    }
+}
+
+/// Run this core's scheduler loop forever.
+pub fn run(cpu_index: usize) -> ! {
+    loop {
+        match next_task(cpu_index) {
+            Some(task) => run_task(task, cpu_index),
+            None => park(cpu_index),
+        }
+    }
+}

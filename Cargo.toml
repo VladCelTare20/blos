@@ -56,6 +56,10 @@ harness = false
 name = "smp"
 harness = false
 
+[[test]]
+name = "scheduler"
+harness = false
+
 [package.metadata.bootimage]
 test-args = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",

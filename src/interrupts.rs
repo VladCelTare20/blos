@@ -9,6 +9,8 @@ use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame, Pag
 /// Interrupt vectors (freely chosen now that we deliver via the APIC, not the PIC).
 pub const TIMER_VECTOR: u8 = 32;
 pub const KEYBOARD_VECTOR: u8 = 33;
+/// Inter-processor "wake" IPI: nudges a parked core out of `hlt` to re-check its queues.
+pub const WAKE_VECTOR: u8 = 0x40;
 /// LAPIC spurious-interrupt vector (Intel requires bits 0..3 set; 0xFF satisfies that).
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
 
@@ -30,6 +32,7 @@ lazy_static! {
         }
         idt[TIMER_VECTOR].set_handler_fn(timer_interrupt_handler);
         idt[KEYBOARD_VECTOR].set_handler_fn(keyboard_interrupt_handler);
+        idt[WAKE_VECTOR].set_handler_fn(wake_ipi_handler);
         idt[SPURIOUS_VECTOR].set_handler_fn(spurious_interrupt_handler);
         idt
     };
@@ -83,6 +86,11 @@ extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStac
     // SAFETY: 0x60 is the PS/2 data port; reading it retrieves and acknowledges the byte.
     let scancode: u8 = unsafe { Port::new(0x60).read() };
     crate::task::keyboard::add_scancode(scancode);
+    crate::apic::eoi();
+}
+
+/// Wake IPI: its only job is to break the target core out of `hlt`; acknowledge and return.
+extern "x86-interrupt" fn wake_ipi_handler(_stack_frame: InterruptStackFrame) {
     crate::apic::eoi();
 }
 

@@ -113,3 +113,11 @@ pub fn send_sipi(dest_apic_id: u8, vector: u8) {
         core::hint::spin_loop();
     }
 }
+
+/// Send a fixed-delivery inter-processor interrupt (used to wake a parked core).
+pub fn send_fixed_ipi(dest_apic_id: u8, vector: u8) {
+    send_ipi(dest_apic_id, ICR_ASSERT | vector as u32);
+    while ipi_pending() {
+        core::hint::spin_loop();
+    }
+}

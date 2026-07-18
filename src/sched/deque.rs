@@ -123,7 +123,27 @@ impl Worker {
     }
 }
 
+impl Worker {
+    /// Approximate number of queued items (owner's view). Non-destructive.
+    pub fn len(&self) -> usize {
+        let b = self.inner.bottom.load(Ordering::Relaxed);
+        let t = self.inner.top.load(Ordering::Acquire);
+        (b.wrapping_sub(t) as isize).max(0) as usize
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
 impl Stealer {
+    /// Whether the deque currently appears empty. Non-destructive (unlike [`Stealer::steal`]).
+    pub fn is_empty(&self) -> bool {
+        let t = self.inner.top.load(Ordering::Acquire);
+        let b = self.inner.bottom.load(Ordering::Acquire);
+        (b.wrapping_sub(t) as isize) <= 0
+    }
+
     /// Attempt to steal a value from the top (FIFO).
     pub fn steal(&self) -> Steal {
         let t = self.inner.top.load(Ordering::Acquire);

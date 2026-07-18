@@ -39,6 +39,7 @@ pub mod task;
 pub mod time;
 pub mod topology;
 pub mod user;
+pub mod userland;
 pub mod vga_buffer;
 pub mod watchdog;
 

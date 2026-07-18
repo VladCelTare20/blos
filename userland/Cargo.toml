@@ -1,0 +1,25 @@
+[package]
+name = "userland"
+version = "0.1.0"
+edition = "2021"
+description = "BlOS userspace: a tiny runtime (rt) and the programs that run in ring 3"
+
+# The shared user runtime: syscalls, program entry, console I/O, panic handler.
+[lib]
+name = "rt"
+path = "src/rt.rs"
+
+[[bin]]
+name = "hello"
+path = "src/bin/hello.rs"
+
+[profile.dev]
+panic = "abort"
+opt-level = 1
+
+[profile.release]
+panic = "abort"
+opt-level = "z"
+lto = true
+
+[workspace]

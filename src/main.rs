@@ -82,18 +82,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         }
     }
 
-    // Seed userspace demo programs + a data file into the filesystem, then publish the mapper +
-    // frame allocator globally so the shell can load and run them (see the `exec` command).
-    // `/bin/hello` greets from ring 3; `/bin/readmotd` reads `/etc/motd` back through a syscall.
-    blos::fs::mkdir_all("/bin").ok();
+    // Install the real userspace programs (compiled from the `userland/` crate) into /bin, plus
+    // a data file, then publish the mapper + frame allocator globally so the shell can load and
+    // run them (see the `exec` command).
+    blos::userland::install();
     blos::fs::mkdir_all("/etc").ok();
     blos::fs::write("/etc/motd", b"Welcome to BlOS - a from-scratch Rust OS.\n").ok();
-    blos::fs::write("/bin/hello", &blos::user::demo_hello()).ok();
-    blos::fs::write(
-        "/bin/readmotd",
-        &blos::user::demo_readfile(blos::user::DEMO_LOAD_ADDR, b"/etc/motd"),
-    )
-    .ok();
     blos::memory::install_global(mapper, frame_allocator, boot_info.physical_memory_offset);
 
     boot_log!("BlOS: kernel initialized");

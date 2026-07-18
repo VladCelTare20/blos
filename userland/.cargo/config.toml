@@ -1,0 +1,15 @@
+# Build user programs as freestanding, static, position-dependent x86-64 ELFs the kernel loads.
+[build]
+target = "x86_64-unknown-none"
+rustflags = [
+    "-C", "relocation-model=static",
+    # The conventional user load address (L4 slot 1) is above 4 GiB, so absolute references
+    # need 64-bit relocations — the large code model. Applies to build-std too.
+    "-C", "code-model=large",
+    "-C", "link-arg=-Tuser.ld",
+    "-C", "link-arg=-no-pie",
+]
+
+[unstable]
+build-std = ["core", "compiler_builtins", "alloc"]
+build-std-features = ["compiler-builtins-mem"]

@@ -20,6 +20,12 @@ pub const BROADCAST: MacAddr = [0xFF; 6];
 pub const ETHERTYPE_ARP: u16 = 0x0806;
 pub const ETHERTYPE_IPV4: u16 = 0x0800;
 pub const PROTO_ICMP: u8 = 1;
+pub const PROTO_TCP: u8 = 6;
+pub const PROTO_UDP: u8 = 17;
+
+pub mod dhcp;
+pub mod dns;
+pub mod tcp;
 
 /// This guest's address on QEMU's user network, and its gateway.
 pub const OUR_IP: Ipv4Addr = [10, 0, 2, 15];
@@ -142,6 +148,63 @@ pub fn ipv4(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, payload: &[u8]) -> Vec<u8> 
     h
 }
 
+/// The transport checksum over the IPv4 pseudo-header + `segment` (TCP or UDP).
+pub fn transport_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, segment: &[u8]) -> u16 {
+    let mut pseudo = Vec::with_capacity(12 + segment.len());
+    pseudo.extend_from_slice(&src);
+    pseudo.extend_from_slice(&dst);
+    pseudo.push(0);
+    pseudo.push(proto);
+    pseudo.extend_from_slice(&(segment.len() as u16).to_be_bytes());
+    pseudo.extend_from_slice(segment);
+    checksum(&pseudo)
+}
+
+/// Build a UDP datagram (with pseudo-header checksum) from `src_port` to `dst_port`.
+pub fn udp(
+    src_ip: Ipv4Addr,
+    dst_ip: Ipv4Addr,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let len = 8 + payload.len();
+    let mut u = Vec::with_capacity(len);
+    u.extend_from_slice(&src_port.to_be_bytes());
+    u.extend_from_slice(&dst_port.to_be_bytes());
+    u.extend_from_slice(&(len as u16).to_be_bytes());
+    u.extend_from_slice(&[0, 0]); // checksum placeholder
+    u.extend_from_slice(payload);
+    let ck = transport_checksum(src_ip, dst_ip, PROTO_UDP, &u);
+    let ck = if ck == 0 { 0xFFFF } else { ck }; // 0 means "no checksum"; send all-ones instead
+    u[6..8].copy_from_slice(&ck.to_be_bytes());
+    u
+}
+
+/// If `frame` is an IPv4/UDP datagram destined for `dst_port`, return `(src_ip, src_port, payload)`.
+pub fn parse_udp(frame: &[u8], dst_port: u16) -> Option<(Ipv4Addr, u16, Vec<u8>)> {
+    if frame.len() < 14 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
+        return None;
+    }
+    let ip = &frame[14..];
+    let ihl = (ip[0] & 0x0F) as usize * 4;
+    if ip[9] != PROTO_UDP || ip.len() < ihl + 8 {
+        return None;
+    }
+    let src_ip: Ipv4Addr = ip[12..16].try_into().ok()?;
+    let udp = &ip[ihl..];
+    let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+    if u16::from_be_bytes([udp[2], udp[3]]) != dst_port {
+        return None;
+    }
+    let ulen = u16::from_be_bytes([udp[4], udp[5]]) as usize;
+    let end = ulen.min(udp.len());
+    if end < 8 {
+        return None;
+    }
+    Some((src_ip, src_port, udp[8..end].to_vec()))
+}
+
 /// Build an ICMP echo request (ping) with the given identifier/sequence.
 pub fn icmp_echo(id: u16, seq: u16, payload: &[u8]) -> Vec<u8> {
     let mut m = Vec::with_capacity(8 + payload.len());
@@ -173,20 +236,25 @@ pub fn is_icmp_echo_reply(frame: &[u8], from_ip: Ipv4Addr) -> bool {
 
 // --- high-level operations (poll the NIC) ---
 
-fn rdtsc() -> u64 {
+pub(crate) fn rdtsc() -> u64 {
     // SAFETY: RDTSC only reads the cycle counter.
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Poll for a frame matching `f` for up to `timeout_ms`, re-sending `probe` periodically.
-fn poll_for<T>(probe: &[u8], timeout_ms: u64, mut f: impl FnMut(&[u8]) -> Option<T>) -> Option<T> {
+/// Poll `receive()` for up to `timeout_ms`, re-sending `probe` every ~200 ms, applying `f` to
+/// each received frame and returning the first `Some` result. Shared by the higher protocols.
+pub(crate) fn poll_reply<T>(
+    probe: &[u8],
+    timeout_ms: u64,
+    mut f: impl FnMut(&[u8]) -> Option<T>,
+) -> Option<T> {
     let hz = crate::apic::tsc_hz().max(1);
     let deadline = rdtsc() + hz / 1000 * timeout_ms;
     let mut next_probe = rdtsc();
     while rdtsc() < deadline {
-        if rdtsc() >= next_probe {
+        if !probe.is_empty() && rdtsc() >= next_probe {
             transmit(probe);
-            next_probe = rdtsc() + hz / 5; // re-probe every ~200 ms
+            next_probe = rdtsc() + hz / 5;
         }
         if let Some(frame) = receive() {
             if let Some(v) = f(&frame) {
@@ -202,7 +270,7 @@ fn poll_for<T>(probe: &[u8], timeout_ms: u64, mut f: impl FnMut(&[u8]) -> Option
 pub fn arp_resolve(target_ip: Ipv4Addr) -> Option<MacAddr> {
     let src = mac()?;
     let probe = arp_request(src, OUR_IP, target_ip);
-    poll_for(&probe, 2000, |frame| parse_arp_reply(frame, target_ip))
+    poll_reply(&probe, 2000, |frame| parse_arp_reply(frame, target_ip))
 }
 
 /// Ping `target_ip` (resolving its MAC first). Returns whether an echo reply came back.
@@ -214,7 +282,7 @@ pub fn ping(target_ip: Ipv4Addr) -> bool {
     let icmp = icmp_echo(1, 1, b"blos-ping");
     let ip = ipv4(OUR_IP, target_ip, PROTO_ICMP, &icmp);
     let probe = ethernet(dst, src, ETHERTYPE_IPV4, &ip);
-    poll_for(&probe, 2000, |frame| {
+    poll_reply(&probe, 2000, |frame| {
         is_icmp_echo_reply(frame, target_ip).then_some(())
     })
     .is_some()

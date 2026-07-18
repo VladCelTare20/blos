@@ -125,6 +125,8 @@ impl Shell {
             "lspci" => cmd_lspci(),
             "ifconfig" => cmd_ifconfig(),
             "ping" => cmd_ping(args),
+            "dhcp" => cmd_dhcp(),
+            "nslookup" => cmd_nslookup(args),
             "bench" => cmd_bench(args),
             "pwd" => println!("{}", self.cwd),
             "cd" => self.cmd_cd(args),
@@ -353,7 +355,39 @@ fn cmd_help() {
     println!("  system:  mem  uptime  date  cores  sched  topology  watchdog  lspci  bench [n]");
     println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
     println!("           mkdir <d>   write <f> <text>   rm <path>");
-    println!("  net:     ifconfig   ping [ip]");
+    println!("  net:     ifconfig   ping [ip]   dhcp   nslookup <host>");
+}
+
+fn cmd_dhcp() {
+    match crate::net::dhcp::acquire() {
+        Some(l) => println!(
+            "lease: {}.{}.{}.{}  gateway {}.{}.{}.{}  dns {}.{}.{}.{}",
+            l.ip[0],
+            l.ip[1],
+            l.ip[2],
+            l.ip[3],
+            l.gateway[0],
+            l.gateway[1],
+            l.gateway[2],
+            l.gateway[3],
+            l.dns[0],
+            l.dns[1],
+            l.dns[2],
+            l.dns[3]
+        ),
+        None => println!("dhcp: no response"),
+    }
+}
+
+fn cmd_nslookup(args: &str) {
+    if args.is_empty() {
+        println!("usage: nslookup <hostname>");
+        return;
+    }
+    match crate::net::dns::resolve(args) {
+        Some(ip) => println!("{} -> {}.{}.{}.{}", args, ip[0], ip[1], ip[2], ip[3]),
+        None => println!("nslookup: no answer for {}", args),
+    }
 }
 
 fn cmd_ifconfig() {

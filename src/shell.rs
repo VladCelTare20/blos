@@ -10,7 +10,7 @@ use alloc::string::String;
 use futures_util::stream::StreamExt;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 
-const PROMPT: &str = "blos> ";
+const PROMPT: &str = "> ";
 
 /// Maximum accepted input-line length; further characters are ignored so pathological
 /// input can never grow the line buffer without bound.
@@ -19,12 +19,15 @@ const MAX_LINE_LEN: usize = 256;
 /// Line editing plus command dispatch. Feed it decoded keys via [`Shell::handle_key`].
 pub struct Shell {
     line: String,
+    /// Current working directory (an absolute, normalized path).
+    cwd: String,
 }
 
 impl Shell {
     pub fn new() -> Self {
         Shell {
             line: String::new(),
+            cwd: String::from("/"),
         }
     }
 
@@ -33,9 +36,14 @@ impl Shell {
         &self.line
     }
 
-    /// Print the command prompt.
+    /// The current working directory.
+    pub fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    /// Print the command prompt (shows the working directory).
     pub fn prompt(&self) {
-        print!("{}", PROMPT);
+        print!("blos:{}{}", self.cwd, PROMPT);
     }
 
     /// Process one decoded key: Enter runs the line, Backspace edits it, and any other
@@ -44,8 +52,8 @@ impl Shell {
         match key {
             DecodedKey::Unicode('\n') => {
                 println!();
-                execute(self.line.trim());
-                self.line.clear();
+                let line = core::mem::take(&mut self.line);
+                self.execute(line.trim());
                 self.prompt();
             }
             DecodedKey::Unicode('\u{8}') => {
@@ -91,46 +99,221 @@ pub async fn run() {
     }
 }
 
-/// Parse and run one command line.
-fn execute(line: &str) {
-    let line = line.trim();
-    if line.is_empty() {
-        return;
-    }
-    let (command, args) = match line.split_once(|c: char| c.is_whitespace()) {
-        Some((c, a)) => (c, a.trim()),
-        None => (line, ""),
-    };
+impl Shell {
+    /// Parse and run one command line.
+    fn execute(&mut self, line: &str) {
+        let line = line.trim();
+        if line.is_empty() {
+            return;
+        }
+        let (command, args) = match line.split_once(|c: char| c.is_whitespace()) {
+            Some((c, a)) => (c, a.trim()),
+            None => (line, ""),
+        };
 
-    match command {
-        "help" => cmd_help(),
-        "echo" => println!("{}", args),
-        "clear" => vga_buffer::clear_screen(),
-        "mem" => cmd_mem(),
-        "uptime" => cmd_uptime(),
-        "cores" => cmd_cores(),
-        "sched" => cmd_sched(),
-        "topology" => cmd_topology(),
-        "watchdog" => cmd_watchdog(),
-        "bench" => cmd_bench(args),
-        "panic" => panic!("panic requested from shell"),
-        other => println!("unknown command: '{}' (try 'help')", other),
+        match command {
+            "help" => cmd_help(),
+            "echo" => println!("{}", args),
+            "clear" => vga_buffer::clear_screen(),
+            "mem" => cmd_mem(),
+            "uptime" => cmd_uptime(),
+            "cores" => cmd_cores(),
+            "sched" => cmd_sched(),
+            "topology" => cmd_topology(),
+            "watchdog" => cmd_watchdog(),
+            "bench" => cmd_bench(args),
+            "pwd" => println!("{}", self.cwd),
+            "cd" => self.cmd_cd(args),
+            "ls" => self.cmd_ls(args),
+            "cat" => self.cmd_cat(args),
+            "mkdir" => self.cmd_mkdir(args),
+            "write" => self.cmd_write(args),
+            "rm" => self.cmd_rm(args),
+            "stat" => self.cmd_stat(args),
+            "tree" => self.cmd_tree(args),
+            "panic" => panic!("panic requested from shell"),
+            other => println!("unknown command: '{}' (try 'help')", other),
+        }
+    }
+
+    /// Turn a user argument into an absolute, normalized path relative to the working dir.
+    fn abspath(&self, arg: &str) -> String {
+        let joined = if arg.starts_with('/') {
+            String::from(arg)
+        } else if self.cwd == "/" {
+            alloc::format!("/{arg}")
+        } else {
+            alloc::format!("{}/{arg}", self.cwd)
+        };
+        normalize(&joined)
+    }
+
+    fn cmd_cd(&mut self, args: &str) {
+        let target = if args.is_empty() { "/" } else { args };
+        let path = self.abspath(target);
+        match crate::fs::stat(&path) {
+            Ok(m) if m.kind == crate::fs::FileKind::Dir => self.cwd = path,
+            Ok(_) => println!("cd: not a directory: {}", path),
+            Err(e) => println!("cd: {}: {}", path, fs_err(e)),
+        }
+    }
+
+    fn cmd_ls(&self, args: &str) {
+        let path = self.abspath(if args.is_empty() { "." } else { args });
+        match crate::fs::list(&path) {
+            Ok(entries) => {
+                for e in entries {
+                    if e.kind == crate::fs::FileKind::Dir {
+                        println!("  {}/", e.name);
+                    } else {
+                        println!("  {}  ({} bytes)", e.name, e.size);
+                    }
+                }
+            }
+            Err(e) => println!("ls: {}: {}", path, fs_err(e)),
+        }
+    }
+
+    fn cmd_cat(&self, args: &str) {
+        if args.is_empty() {
+            println!("usage: cat <file>");
+            return;
+        }
+        let path = self.abspath(args);
+        match crate::fs::read(&path) {
+            Ok(bytes) => print!("{}", core::str::from_utf8(&bytes).unwrap_or("<binary>")),
+            Err(e) => println!("cat: {}: {}", path, fs_err(e)),
+        }
+    }
+
+    fn cmd_mkdir(&self, args: &str) {
+        if args.is_empty() {
+            println!("usage: mkdir <dir>");
+            return;
+        }
+        let path = self.abspath(args);
+        // `mkdir -p` semantics: create any missing parents too.
+        if let Err(e) = crate::fs::mkdir_all(&path) {
+            println!("mkdir: {}: {}", path, fs_err(e));
+        }
+    }
+
+    fn cmd_write(&self, args: &str) {
+        let Some((file, text)) = args.split_once(|c: char| c.is_whitespace()) else {
+            println!("usage: write <file> <text>");
+            return;
+        };
+        let path = self.abspath(file);
+        if let Err(e) = crate::fs::write(&path, text.as_bytes()) {
+            println!("write: {}: {}", path, fs_err(e));
+        }
+    }
+
+    fn cmd_rm(&self, args: &str) {
+        if args.is_empty() {
+            println!("usage: rm <path>");
+            return;
+        }
+        let path = self.abspath(args);
+        if let Err(e) = crate::fs::remove(&path) {
+            println!("rm: {}: {}", path, fs_err(e));
+        }
+    }
+
+    fn cmd_stat(&self, args: &str) {
+        if args.is_empty() {
+            println!("usage: stat <path>");
+            return;
+        }
+        let path = self.abspath(args);
+        match crate::fs::stat(&path) {
+            Ok(m) => {
+                let kind = match m.kind {
+                    crate::fs::FileKind::Dir => "directory",
+                    crate::fs::FileKind::File => "file",
+                };
+                println!(
+                    "{}: {} ({} {})",
+                    path,
+                    kind,
+                    m.size,
+                    if m.kind == crate::fs::FileKind::Dir {
+                        "entries"
+                    } else {
+                        "bytes"
+                    }
+                );
+            }
+            Err(e) => println!("stat: {}: {}", path, fs_err(e)),
+        }
+    }
+
+    fn cmd_tree(&self, args: &str) {
+        let path = self.abspath(if args.is_empty() { "." } else { args });
+        println!("{}", path);
+        tree_at(&path, 1);
+    }
+}
+
+/// Recursively print the directory `path` indented by `depth` levels.
+fn tree_at(path: &str, depth: usize) {
+    let Ok(entries) = crate::fs::list(path) else {
+        return;
+    };
+    for e in entries {
+        for _ in 0..depth {
+            print!("  ");
+        }
+        let child = if path == "/" {
+            alloc::format!("/{}", e.name)
+        } else {
+            alloc::format!("{}/{}", path, e.name)
+        };
+        if e.kind == crate::fs::FileKind::Dir {
+            println!("{}/", e.name);
+            tree_at(&child, depth + 1);
+        } else {
+            println!("{}", e.name);
+        }
+    }
+}
+
+/// Normalize an absolute path: drop `.`, resolve `..`, collapse `//`.
+fn normalize(path: &str) -> String {
+    let mut stack: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+    for comp in path.split('/').filter(|c| !c.is_empty()) {
+        match comp {
+            "." => {}
+            ".." => {
+                stack.pop();
+            }
+            c => stack.push(c),
+        }
+    }
+    let mut s = String::from("/");
+    s.push_str(&stack.join("/"));
+    s
+}
+
+/// A short message for a filesystem error.
+fn fs_err(e: crate::fs::FsError) -> &'static str {
+    use crate::fs::FsError::*;
+    match e {
+        NotFound => "no such file or directory",
+        AlreadyExists => "already exists",
+        NotADirectory => "not a directory",
+        IsADirectory => "is a directory",
+        NotEmpty => "directory not empty",
+        InvalidPath => "invalid path",
     }
 }
 
 fn cmd_help() {
     println!("BlOS shell commands:");
-    println!("  help    show this list");
-    println!("  echo    print the given text");
-    println!("  clear   clear the screen");
-    println!("  mem     show heap usage");
-    println!("  uptime  show timer ticks since boot");
-    println!("  cores   show the number of online CPU cores");
-    println!("  sched   show per-core scheduler stats (tasks/steals/parks/load)");
-    println!("  topology  show detected CPU topology (SMT/LLC/NUMA + steal order)");
-    println!("  watchdog  sample per-core liveness (advancing / parked / stalled)");
-    println!("  bench   [n]  run n compute tasks across all cores and time them");
-    println!("  panic   trigger a kernel panic (demonstrates the panic handler)");
+    println!("  help / clear / echo / panic");
+    println!("  system:  mem  uptime  cores  sched  topology  watchdog  bench [n]");
+    println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
+    println!("           mkdir <d>   write <f> <text>   rm <path>");
 }
 
 fn cmd_mem() {
@@ -339,5 +522,39 @@ mod tests {
             shell.handle_key(DecodedKey::Unicode('x'));
         }
         assert!(shell.line().len() <= super::MAX_LINE_LEN);
+    }
+
+    #[test_case]
+    fn abspath_joins_and_normalizes() {
+        let mut shell = Shell::new();
+        shell.cwd = alloc::string::String::from("/a/b");
+        assert_eq!(shell.abspath("c"), "/a/b/c");
+        assert_eq!(shell.abspath("./c"), "/a/b/c");
+        assert_eq!(shell.abspath("../c"), "/a/c");
+        assert_eq!(shell.abspath("/x/y"), "/x/y");
+        assert_eq!(shell.abspath(".."), "/a");
+    }
+
+    #[test_case]
+    fn shell_filesystem_commands() {
+        let mut shell = Shell::new();
+        // mkdir -p, cd (absolute), pwd via cwd.
+        shell.execute("mkdir /sh/inner");
+        shell.execute("cd /sh");
+        assert_eq!(shell.cwd(), "/sh");
+        // write with a relative path resolves against cwd.
+        shell.execute("write note.txt hi there");
+        assert_eq!(crate::fs::read("/sh/note.txt").unwrap(), b"hi there");
+        // relative cd down then `..` back up.
+        shell.execute("cd inner");
+        assert_eq!(shell.cwd(), "/sh/inner");
+        shell.execute("cd ..");
+        assert_eq!(shell.cwd(), "/sh");
+        // rm the file.
+        shell.execute("rm note.txt");
+        assert!(!crate::fs::exists("/sh/note.txt"));
+        // cd into a nonexistent dir leaves cwd unchanged.
+        shell.execute("cd /does/not/exist");
+        assert_eq!(shell.cwd(), "/sh");
     }
 }

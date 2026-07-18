@@ -1,0 +1,427 @@
+//! In-memory filesystem (ramfs) behind a small path-based VFS.
+//!
+//! A Unix-flavoured model: every object is a [`Node`] — a byte **file** or a **directory** that
+//! maps names to child node ids. Node id 0 is the root directory. Paths are `/`-separated and
+//! resolved from the root, honouring `.` and `..` (kept on a walk stack, so no parent pointers
+//! are needed). The whole tree lives behind one `RwLock`, so reads (`read`/`list`/`stat`) run
+//! concurrently and only mutations (`mkdir`/`write`/`remove`) are exclusive.
+//!
+//! This is deliberately a concrete ramfs with a filesystem-agnostic free-function API, so a
+//! real VFS trait (to mount a disk filesystem alongside it) can slot in later without changing
+//! callers.
+
+use alloc::collections::BTreeMap;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use lazy_static::lazy_static;
+use spin::RwLock;
+
+/// Filesystem operation errors.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FsError {
+    /// A path component does not exist.
+    NotFound,
+    /// Target already exists (create/mkdir).
+    AlreadyExists,
+    /// A path component that must be a directory is a file.
+    NotADirectory,
+    /// Operation needs a file but the target is a directory (or vice versa).
+    IsADirectory,
+    /// Removing a non-empty directory.
+    NotEmpty,
+    /// Malformed path (e.g. empty name, or operating on the root itself).
+    InvalidPath,
+}
+
+/// What a node is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    File,
+    Dir,
+}
+
+/// A node's metadata: what it is and (for files) how many bytes it holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Metadata {
+    pub kind: FileKind,
+    pub size: usize,
+}
+
+/// One entry in a directory listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirEntry {
+    pub name: String,
+    pub kind: FileKind,
+    pub size: usize,
+}
+
+type NodeId = usize;
+const ROOT: NodeId = 0;
+
+enum Node {
+    File(Vec<u8>),
+    Dir(BTreeMap<String, NodeId>),
+}
+
+/// The in-memory filesystem tree.
+pub struct Ramfs {
+    nodes: BTreeMap<NodeId, Node>,
+    next: NodeId,
+}
+
+/// Split `path` into `(parent, name)`, or `None` if it names the root / has no final component.
+fn split_parent(path: &str) -> Option<(&str, &str)> {
+    let trimmed = path.trim_end_matches('/');
+    let idx = trimmed.rfind('/')?;
+    let name = &trimmed[idx + 1..];
+    if name.is_empty() {
+        return None;
+    }
+    let parent = if idx == 0 { "/" } else { &trimmed[..idx] };
+    Some((parent, name))
+}
+
+impl Ramfs {
+    /// A fresh filesystem with an empty root directory.
+    pub fn new() -> Self {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(ROOT, Node::Dir(BTreeMap::new()));
+        Ramfs { nodes, next: 1 }
+    }
+
+    fn alloc(&mut self, node: Node) -> NodeId {
+        let id = self.next;
+        self.next += 1;
+        self.nodes.insert(id, node);
+        id
+    }
+
+    /// Resolve an absolute path to a node id, following `.`/`..` via a walk stack.
+    fn resolve(&self, path: &str) -> Result<NodeId, FsError> {
+        let mut stack = alloc::vec![ROOT];
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            match comp {
+                "." => {}
+                ".." => {
+                    if stack.len() > 1 {
+                        stack.pop();
+                    }
+                }
+                name => {
+                    let cur = *stack.last().unwrap();
+                    match self.nodes.get(&cur) {
+                        Some(Node::Dir(children)) => {
+                            let child = *children.get(name).ok_or(FsError::NotFound)?;
+                            stack.push(child);
+                        }
+                        Some(Node::File(_)) => return Err(FsError::NotADirectory),
+                        None => return Err(FsError::NotFound),
+                    }
+                }
+            }
+        }
+        Ok(*stack.last().unwrap())
+    }
+
+    /// Resolve `path`'s parent directory id and validate it is a directory that does/doesn't
+    /// already contain `name` as required.
+    fn parent_dir(&self, path: &str) -> Result<(NodeId, String), FsError> {
+        let (parent, name) = split_parent(path).ok_or(FsError::InvalidPath)?;
+        let pid = self.resolve(parent)?;
+        match self.nodes.get(&pid) {
+            Some(Node::Dir(_)) => Ok((pid, name.to_string())),
+            Some(Node::File(_)) => Err(FsError::NotADirectory),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    fn child(&self, dir: NodeId, name: &str) -> Option<NodeId> {
+        match self.nodes.get(&dir) {
+            Some(Node::Dir(children)) => children.get(name).copied(),
+            _ => None,
+        }
+    }
+
+    fn link(&mut self, dir: NodeId, name: String, id: NodeId) {
+        if let Some(Node::Dir(children)) = self.nodes.get_mut(&dir) {
+            children.insert(name, id);
+        }
+    }
+
+    /// Create an empty directory at `path`.
+    pub fn mkdir(&mut self, path: &str) -> Result<(), FsError> {
+        let (pid, name) = self.parent_dir(path)?;
+        if self.child(pid, &name).is_some() {
+            return Err(FsError::AlreadyExists);
+        }
+        let id = self.alloc(Node::Dir(BTreeMap::new()));
+        self.link(pid, name, id);
+        Ok(())
+    }
+
+    /// Create every missing directory along `path` (like `mkdir -p`).
+    pub fn mkdir_all(&mut self, path: &str) -> Result<(), FsError> {
+        let mut acc = String::from("/");
+        for comp in path.split('/').filter(|c| !c.is_empty()) {
+            if acc.len() > 1 {
+                acc.push('/');
+            }
+            acc.push_str(comp);
+            match self.mkdir(&acc) {
+                Ok(()) | Err(FsError::AlreadyExists) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(())
+    }
+
+    /// Write `data` to the file at `path`, creating or overwriting it.
+    pub fn write(&mut self, path: &str, data: &[u8]) -> Result<(), FsError> {
+        let (pid, name) = self.parent_dir(path)?;
+        match self.child(pid, &name) {
+            Some(id) => match self.nodes.get_mut(&id) {
+                Some(Node::File(content)) => {
+                    content.clear();
+                    content.extend_from_slice(data);
+                    Ok(())
+                }
+                _ => Err(FsError::IsADirectory),
+            },
+            None => {
+                let id = self.alloc(Node::File(data.to_vec()));
+                self.link(pid, name, id);
+                Ok(())
+            }
+        }
+    }
+
+    /// Append `data` to the file at `path` (creating it if absent). Returns the new length.
+    pub fn append(&mut self, path: &str, data: &[u8]) -> Result<usize, FsError> {
+        let (pid, name) = self.parent_dir(path)?;
+        match self.child(pid, &name) {
+            Some(id) => match self.nodes.get_mut(&id) {
+                Some(Node::File(content)) => {
+                    content.extend_from_slice(data);
+                    Ok(content.len())
+                }
+                _ => Err(FsError::IsADirectory),
+            },
+            None => {
+                let id = self.alloc(Node::File(data.to_vec()));
+                self.link(pid, name, id);
+                Ok(data.len())
+            }
+        }
+    }
+
+    /// Read the whole file at `path`.
+    pub fn read(&self, path: &str) -> Result<Vec<u8>, FsError> {
+        match self.nodes.get(&self.resolve(path)?) {
+            Some(Node::File(content)) => Ok(content.clone()),
+            Some(Node::Dir(_)) => Err(FsError::IsADirectory),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    /// List the directory at `path`, sorted by name.
+    pub fn list(&self, path: &str) -> Result<Vec<DirEntry>, FsError> {
+        match self.nodes.get(&self.resolve(path)?) {
+            Some(Node::Dir(children)) => Ok(children
+                .iter()
+                .map(|(name, &id)| DirEntry {
+                    name: name.clone(),
+                    kind: self.kind_of(id),
+                    size: self.size_of(id),
+                })
+                .collect()),
+            Some(Node::File(_)) => Err(FsError::NotADirectory),
+            None => Err(FsError::NotFound),
+        }
+    }
+
+    /// Metadata for the node at `path`.
+    pub fn stat(&self, path: &str) -> Result<Metadata, FsError> {
+        let id = self.resolve(path)?;
+        Ok(Metadata {
+            kind: self.kind_of(id),
+            size: self.size_of(id),
+        })
+    }
+
+    /// Whether anything exists at `path`.
+    pub fn exists(&self, path: &str) -> bool {
+        self.resolve(path).is_ok()
+    }
+
+    /// Remove the file or empty directory at `path`.
+    pub fn remove(&mut self, path: &str) -> Result<(), FsError> {
+        let (pid, name) = self.parent_dir(path)?;
+        let id = self.child(pid, &name).ok_or(FsError::NotFound)?;
+        if let Some(Node::Dir(children)) = self.nodes.get(&id) {
+            if !children.is_empty() {
+                return Err(FsError::NotEmpty);
+            }
+        }
+        if let Some(Node::Dir(children)) = self.nodes.get_mut(&pid) {
+            children.remove(&name);
+        }
+        self.nodes.remove(&id);
+        Ok(())
+    }
+
+    fn kind_of(&self, id: NodeId) -> FileKind {
+        match self.nodes.get(&id) {
+            Some(Node::Dir(_)) => FileKind::Dir,
+            _ => FileKind::File,
+        }
+    }
+
+    fn size_of(&self, id: NodeId) -> usize {
+        match self.nodes.get(&id) {
+            Some(Node::File(c)) => c.len(),
+            Some(Node::Dir(c)) => c.len(),
+            None => 0,
+        }
+    }
+}
+
+impl Default for Ramfs {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+lazy_static! {
+    /// The system filesystem.
+    static ref FS: RwLock<Ramfs> = RwLock::new(Ramfs::new());
+}
+
+/// Create a directory at `path`.
+pub fn mkdir(path: &str) -> Result<(), FsError> {
+    FS.write().mkdir(path)
+}
+/// Create every missing directory along `path`.
+pub fn mkdir_all(path: &str) -> Result<(), FsError> {
+    FS.write().mkdir_all(path)
+}
+/// Write (create/overwrite) the file at `path`.
+pub fn write(path: &str, data: &[u8]) -> Result<(), FsError> {
+    FS.write().write(path, data)
+}
+/// Append to the file at `path` (creating it if absent); returns the new length.
+pub fn append(path: &str, data: &[u8]) -> Result<usize, FsError> {
+    FS.write().append(path, data)
+}
+/// Read the whole file at `path`.
+pub fn read(path: &str) -> Result<Vec<u8>, FsError> {
+    FS.read().read(path)
+}
+/// List the directory at `path`.
+pub fn list(path: &str) -> Result<Vec<DirEntry>, FsError> {
+    FS.read().list(path)
+}
+/// Metadata for the node at `path`.
+pub fn stat(path: &str) -> Result<Metadata, FsError> {
+    FS.read().stat(path)
+}
+/// Whether anything exists at `path`.
+pub fn exists(path: &str) -> bool {
+    FS.read().exists(path)
+}
+/// Remove the file or empty directory at `path`.
+pub fn remove(path: &str) -> Result<(), FsError> {
+    FS.write().remove(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{split_parent, FileKind, FsError, Ramfs};
+
+    #[test_case]
+    fn split_parent_cases() {
+        assert_eq!(split_parent("/foo/bar"), Some(("/foo", "bar")));
+        assert_eq!(split_parent("/foo"), Some(("/", "foo")));
+        assert_eq!(split_parent("/foo/bar/"), Some(("/foo", "bar")));
+        assert_eq!(split_parent("/"), None); // the root has no parent
+        assert_eq!(split_parent("foo"), None); // not absolute
+    }
+
+    #[test_case]
+    fn create_read_write_roundtrip() {
+        let mut fs = Ramfs::new();
+        fs.write("/hello.txt", b"world").unwrap();
+        assert_eq!(fs.read("/hello.txt").unwrap(), b"world");
+        // Overwrite.
+        fs.write("/hello.txt", b"again").unwrap();
+        assert_eq!(fs.read("/hello.txt").unwrap(), b"again");
+        assert_eq!(fs.stat("/hello.txt").unwrap().size, 5);
+        assert_eq!(fs.stat("/hello.txt").unwrap().kind, FileKind::File);
+    }
+
+    #[test_case]
+    fn nested_directories_and_dotdot() {
+        let mut fs = Ramfs::new();
+        fs.mkdir_all("/a/b/c").unwrap();
+        fs.write("/a/b/c/f", b"x").unwrap();
+        assert!(fs.exists("/a/b/c/f"));
+        // `..` climbs back out.
+        assert_eq!(fs.read("/a/b/c/../c/f").unwrap(), b"x");
+        assert_eq!(fs.read("/a/b/c/../../b/c/f").unwrap(), b"x");
+        // `.` is a no-op.
+        assert!(fs.exists("/a/./b/./c"));
+    }
+
+    #[test_case]
+    fn listing_is_sorted_with_kinds() {
+        let mut fs = Ramfs::new();
+        fs.mkdir("/dir").unwrap();
+        fs.write("/apple", b"..").unwrap();
+        fs.write("/banana", b"....").unwrap();
+        let names: alloc::vec::Vec<_> = fs
+            .list("/")
+            .unwrap()
+            .iter()
+            .map(|e| e.name.clone())
+            .collect();
+        assert_eq!(names, alloc::vec!["apple", "banana", "dir"]); // BTreeMap → sorted
+        let dir = fs
+            .list("/")
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "dir")
+            .unwrap();
+        assert_eq!(dir.kind, FileKind::Dir);
+        let banana = fs
+            .list("/")
+            .unwrap()
+            .into_iter()
+            .find(|e| e.name == "banana")
+            .unwrap();
+        assert_eq!(banana.size, 4);
+    }
+
+    #[test_case]
+    fn error_conditions() {
+        let mut fs = Ramfs::new();
+        assert_eq!(fs.read("/missing"), Err(FsError::NotFound));
+        assert_eq!(fs.mkdir("/"), Err(FsError::InvalidPath));
+        fs.mkdir("/d").unwrap();
+        assert_eq!(fs.mkdir("/d"), Err(FsError::AlreadyExists));
+        assert_eq!(fs.read("/d"), Err(FsError::IsADirectory));
+        fs.write("/d/f", b"z").unwrap();
+        assert_eq!(fs.mkdir("/d/f/x"), Err(FsError::NotADirectory));
+        assert_eq!(fs.remove("/d"), Err(FsError::NotEmpty));
+        // Empty it, then removal works.
+        fs.remove("/d/f").unwrap();
+        fs.remove("/d").unwrap();
+        assert!(!fs.exists("/d"));
+    }
+
+    #[test_case]
+    fn append_grows_file() {
+        let mut fs = Ramfs::new();
+        assert_eq!(fs.append("/log", b"a").unwrap(), 1);
+        assert_eq!(fs.append("/log", b"bc").unwrap(), 3);
+        assert_eq!(fs.read("/log").unwrap(), b"abc");
+    }
+}

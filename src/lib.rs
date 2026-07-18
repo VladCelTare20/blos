@@ -19,6 +19,7 @@ pub mod acpi;
 pub mod allocator;
 pub mod apic;
 pub mod config;
+pub mod fs;
 pub mod gdt;
 pub mod interrupts;
 pub mod memory;

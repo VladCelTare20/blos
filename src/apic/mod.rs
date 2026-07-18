@@ -154,6 +154,7 @@ pub fn init(
     local::enable(SPURIOUS_VECTOR);
     io_apic::set_irq(1, KEYBOARD_VECTOR, local::id() as u8);
     calibrate();
+    crate::power::init();
     start_scheduler_timer();
 }
 
@@ -163,5 +164,6 @@ pub fn init_ap() {
     // x2APIC mode is per-core hardware state, so each AP must enable it on itself.
     local::init_mode();
     local::enable(SPURIOUS_VECTOR);
+    crate::power::init();
     start_scheduler_timer();
 }

@@ -239,16 +239,22 @@ fn park(cpu_index: usize) {
     // our own flag and then sleep advertising "not parked".
     irq::disable();
     parked[cpu_index].store(true, Ordering::SeqCst);
+    // Arm MONITOR on the parked flag before the final work re-check (no-op without MWAIT):
+    // a writer that clears the flag now cancels the idle even if the IPI is missed.
+    crate::power::arm_idle_monitor(&parked[cpu_index] as *const _ as *const u8);
     if has_work(cpu_index) {
         parked[cpu_index].store(false, Ordering::SeqCst);
         irq::enable();
         return;
     }
     percpu::this_cpu().local.lock().stats.parks += 1;
-    // Atomically enable interrupts and halt; a wake IPI that raced our park is pending and
-    // fires immediately, so we never sleep through available work.
-    irq::enable_and_hlt();
+    // Sleep in a hardware C-state (MWAIT) or a bare halt. Interrupts are still masked; a wake
+    // IPI that raced the park stays pending and ends the wait, so no wake is ever lost.
+    crate::power::enter_idle();
     parked[cpu_index].store(false, Ordering::SeqCst);
+    // MWAIT leaves interrupts masked on return; enable so the pending wake is serviced (a
+    // no-op after the enable-and-halt fallback, which already returns with them enabled).
+    irq::enable();
 }
 
 /// Snapshot every core's scheduler counters `(cpu_index, apic_id, stats)` for `sched`.

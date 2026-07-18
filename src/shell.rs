@@ -231,9 +231,26 @@ fn cmd_uptime() {
     let secs = crate::apic::uptime_seconds();
     let hz = crate::apic::tsc_hz();
     println!(
-        "uptime: {secs} s  (TSC {} MHz, {} Hz scheduler tick/core)",
+        "uptime: {secs} s  (TSC {} MHz, tickless {} scheduler tick/core)",
         hz / 1_000_000,
-        1000
+        if crate::apic::in_tsc_deadline_mode() {
+            "tsc-deadline"
+        } else {
+            "lapic-oneshot"
+        }
+    );
+    println!(
+        "power: idle={}  freq={}",
+        if crate::power::mwait_idle_enabled() {
+            "mwait/C1"
+        } else {
+            "hlt"
+        },
+        if crate::power::hwp_enabled() {
+            "HWP (autonomous)"
+        } else {
+            "fixed"
+        }
     );
 }
 

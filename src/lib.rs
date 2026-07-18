@@ -23,6 +23,7 @@ pub mod gdt;
 pub mod interrupts;
 pub mod memory;
 pub mod percpu;
+pub mod power;
 pub mod sched;
 pub mod serial;
 pub mod shell;

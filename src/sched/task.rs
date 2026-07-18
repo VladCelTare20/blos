@@ -22,6 +22,9 @@ pub(super) const NOTIFIED: u8 = 1;
 pub(super) const RUNNING: u8 = 2;
 /// Being polled, and woken again meanwhile — must be re-enqueued after the poll.
 pub(super) const RUNNING_NOTIFIED: u8 = 3;
+/// Terminal: the future returned `Ready`. A late waker that finds this state is a no-op,
+/// so a completed future is never polled again.
+pub(super) const COMPLETE: u8 = 4;
 
 pub struct Task {
     future: UnsafeCell<Pin<Box<dyn Future<Output = ()> + Send>>>,

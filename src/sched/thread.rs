@@ -5,6 +5,7 @@
 //! round-robins between the initial context and all spawned threads; Stage 4.2 drives the
 //! same switch from the LAPIC timer to preempt non-yielding threads.
 
+use crate::apic;
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -81,9 +82,19 @@ struct Contexts {
     current: usize,
 }
 
-static CONTEXTS: Mutex<Option<Contexts>> = Mutex::new(None);
+const MAX_APIC: usize = 256;
 
-/// Install a cooperative round-robin over the initial context plus `entries`.
+/// Per-core thread scheduler state, indexed by APIC ID — each core mutates only its own
+/// entry, so timer-driven preemption is sound even across cores (no shared `current`/stacks).
+static CONTEXTS: [Mutex<Option<Contexts>>; MAX_APIC] = [const { Mutex::new(None) }; MAX_APIC];
+
+/// This core's thread scheduler slot.
+fn this_ctx() -> &'static Mutex<Option<Contexts>> {
+    &CONTEXTS[apic::local::id() as usize]
+}
+
+/// Install a cooperative round-robin over the initial context plus `entries`, for the
+/// calling core.
 pub fn init(entries: &[extern "C" fn() -> !]) {
     let mut rsps = vec![0u64]; // slot 0: the initial context (filled on first switch)
     for &entry in entries {
@@ -91,7 +102,7 @@ pub fn init(entries: &[extern "C" fn() -> !]) {
         rsps.push(thread.rsp);
         core::mem::forget(thread); // leak the stack so it outlives the thread scheduler
     }
-    *CONTEXTS.lock() = Some(Contexts { rsps, current: 0 });
+    *this_ctx().lock() = Some(Contexts { rsps, current: 0 });
 }
 
 /// Whether timer-driven preemption is active on this core.
@@ -120,7 +131,7 @@ pub fn yield_now() {
     interrupts::disable();
 
     let choice = {
-        let mut guard = CONTEXTS.lock();
+        let mut guard = this_ctx().lock();
         match guard.as_mut() {
             Some(ctx) if ctx.rsps.len() >= 2 => {
                 let cur = ctx.current;

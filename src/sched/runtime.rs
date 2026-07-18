@@ -7,7 +7,7 @@
 use super::deque::{self, Steal, Stealer};
 use super::injector::Injector;
 use super::policy::{self, SchedStats};
-use super::task::{self, Task, IDLE, NOTIFIED, RUNNING, RUNNING_NOTIFIED};
+use super::task::{self, Task, COMPLETE, IDLE, NOTIFIED, RUNNING, RUNNING_NOTIFIED};
 use crate::{apic, interrupts, percpu};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
@@ -121,7 +121,8 @@ fn run_task(task: Arc<Task>, cpu_index: usize) {
     task.state.store(RUNNING, Ordering::Release);
     match task.poll() {
         Poll::Ready(()) => {
-            task.state.store(IDLE, Ordering::Release);
+            // Terminal state: a late waker will find COMPLETE and never re-poll this future.
+            task.state.store(COMPLETE, Ordering::Release);
         }
         Poll::Pending => {
             // If nobody woke us during the poll, go idle; otherwise re-enqueue.
@@ -190,9 +191,11 @@ fn next_task(cpu_index: usize) -> Option<Arc<Task>> {
 fn park(cpu_index: usize) {
     use x86_64::instructions::interrupts as irq;
     let parked = PARKED.try_get().expect("runtime not initialized");
-    parked[cpu_index].store(true, Ordering::SeqCst);
-
+    // Disable interrupts BEFORE publishing the parked flag: a wake IPI that races us then
+    // stays pending through the check and fires at enable_and_hlt, so we can never clear
+    // our own flag and then sleep advertising "not parked".
     irq::disable();
+    parked[cpu_index].store(true, Ordering::SeqCst);
     if has_work(cpu_index) {
         parked[cpu_index].store(false, Ordering::SeqCst);
         irq::enable();

@@ -27,7 +27,7 @@ use x86_64::instructions::interrupts;
 
 const THREAD_STACK_SIZE: usize = 64 * 1024;
 const MAX_APIC: usize = 256;
-const RFLAGS_IF: u64 = 0x202; // reserved bit 1 + IF (bit 9)
+const RFLAGS_RESERVED: u64 = 0x2; // reserved bit 1 only (interrupts masked)
 
 /// Per-core preemption-disable depth (nestable). While non-zero the timer keeps ticking but
 /// does not context-switch this core — the basis for non-preemptible RCU read sections and
@@ -77,10 +77,37 @@ core::arch::global_asm!(
     "  pop rbx",
     "  popfq",
     "  ret",
+    // Entry point of a freshly created thread: `new_stack` leaves the real entry in r15 and
+    // makes the first switch `ret` here with interrupts still masked. Clear this core's
+    // "releasing" marker (the predecessor's context is now fully saved — the same thing a
+    // resumed thread does after `switch`), enable interrupts, then jump into the real entry.
+    ".global blos_thread_trampoline",
+    "blos_thread_trampoline:",
+    "  call blos_thread_bootstrap", // preserves r15 (callee-saved)
+    "  sti",
+    "  jmp r15",
 );
 
 extern "C" {
     fn blos_context_switch(save_prev_rsp: *mut u64, next_rsp: u64);
+    fn blos_thread_trampoline();
+}
+
+/// Sentinel for [`RELEASING`]: no thread is mid-save on this core.
+const NO_SLOT: usize = usize::MAX;
+
+/// Per-core index of the slot whose context is currently being saved by an in-flight
+/// `switch` (or [`NO_SLOT`]). A migrator must not touch this slot — its `rsp` is in flux —
+/// until the thread being switched *to* (or a fresh thread's trampoline) clears it, which
+/// only happens once the save has completed. This closes the migrate-vs-context-switch race.
+static RELEASING: [core::sync::atomic::AtomicUsize; MAX_APIC] =
+    [const { core::sync::atomic::AtomicUsize::new(NO_SLOT) }; MAX_APIC];
+
+/// Called at the start of every freshly created thread (from the entry trampoline): clear the
+/// releasing marker for this core, mirroring what a resumed thread does after `switch`.
+#[no_mangle]
+extern "C" fn blos_thread_bootstrap() {
+    RELEASING[apic::local::id() as usize].store(NO_SLOT, Ordering::Release);
 }
 
 /// Save the current context's `rsp` into `*prev` and resume `next`.
@@ -91,18 +118,23 @@ unsafe fn switch(prev: *mut u64, next: u64) {
     blos_context_switch(prev, next);
 }
 
-/// Build a fresh thread stack that enters `entry` (interrupts enabled). Returns the initial
-/// `rsp` and the owning stack allocation.
+/// Build a fresh thread stack whose first `switch` lands in the entry trampoline, which then
+/// jumps to `entry`. The real entry is planted in the `r15` save slot (the trampoline reads it
+/// from there), and RFLAGS starts with interrupts masked — the trampoline enables them after
+/// clearing the releasing marker. Returns the initial `rsp` and the owning stack allocation.
 fn new_stack(entry: extern "C" fn() -> !) -> (u64, Box<[u8]>) {
     let stack = vec![0u8; THREAD_STACK_SIZE].into_boxed_slice();
     let top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
-    // Frame the first switch pops (in order): 6 zeroed callee-saved, RFLAGS, then `entry`.
-    // SAFETY: both writes land inside the freshly allocated, aligned stack.
+    let rsp = top - 16 - 6 * 8; // r15 slot is at rsp; the first switch pops it into r15
+                                // Frame the first switch pops (bottom→top): r15=entry, 5 zeroed callee-saved, RFLAGS
+                                // (interrupts masked), then the trampoline as the `ret` target.
+                                // SAFETY: all writes land inside the freshly allocated, aligned stack.
     unsafe {
-        ((top - 8) as *mut u64).write(entry as *const () as u64);
-        ((top - 16) as *mut u64).write(RFLAGS_IF);
+        ((top - 8) as *mut u64).write(blos_thread_trampoline as *const () as u64);
+        ((top - 16) as *mut u64).write(RFLAGS_RESERVED);
+        (rsp as *mut u64).write(entry as *const () as u64);
     }
-    (top - 16 - 6 * 8, stack)
+    (rsp, stack)
 }
 
 /// Scheduling class, in strict descending precedence: a runnable thread of a higher class
@@ -297,6 +329,63 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     if apic_id as u32 != apic::local::id() {
         apic::local::send_fixed_ipi(apic_id, crate::interrupts::WAKE_VECTOR);
     }
+    // Also wake an idle core so, if this placement overloaded the target, a parked peer wakes
+    // and migrates a thread off it (active load balancing) instead of sleeping through it.
+    crate::sched::runtime::wake_one_idle();
+}
+
+/// Live-migrate one runnable compute thread from the core with APIC id `peer_apic` to this
+/// core, for active load balancing. Returns whether a thread was moved.
+///
+/// It never takes the peer's current thread, its executor (slot 0, no owned stack), or a
+/// thread whose context is mid-save (marked in [`RELEASING`]) — so a migrated thread is always
+/// fully **off-cpu**: its saved `rsp` and stack are settled and can be resumed on another core.
+/// Both schedulers are locked in APIC-id order (a global order, so no ABBA deadlock).
+pub fn migrate_from(peer_apic: u8) -> bool {
+    let me = apic::local::id() as usize;
+    let peer = peer_apic as usize;
+    if me == peer {
+        return false;
+    }
+    let (lo, hi) = if me < peer { (me, peer) } else { (peer, me) };
+    interrupts::without_interrupts(|| {
+        let mut g_lo = SCHED[lo].lock();
+        let mut g_hi = SCHED[hi].lock();
+        // Bind me/peer to the two guards (distinct, so both borrows are sound).
+        let (me_opt, peer_opt) = if me == lo {
+            (g_lo.as_mut(), g_hi.as_mut())
+        } else {
+            (g_hi.as_mut(), g_lo.as_mut())
+        };
+        let (Some(me_s), Some(peer_s)) = (me_opt, peer_opt) else {
+            return false;
+        };
+        let cur = peer_s.current;
+        let releasing = RELEASING[peer].load(Ordering::Acquire);
+        let Some(j) =
+            peer_s.slots.iter().enumerate().position(|(i, sl)| {
+                i != cur && i != releasing && !sl.finished && sl._stack.is_some()
+            })
+        else {
+            return false;
+        };
+        // Detach from the peer (tombstone the slot) and attach to us at a fair-share vruntime.
+        let stack = peer_s.slots[j]._stack.take();
+        let rsp = peer_s.slots[j].rsp;
+        let weight = peer_s.slots[j].weight;
+        let class = peer_s.slots[j].class;
+        peer_s.slots[j].finished = true;
+        let vruntime = me_s.min_vruntime();
+        me_s.slots.push(Slot {
+            rsp,
+            _stack: stack,
+            finished: false,
+            vruntime,
+            weight,
+            class,
+        });
+        true
+    })
 }
 
 /// Number of runnable (non-finished) threads on the core with APIC id `apic_id`, or
@@ -398,7 +487,7 @@ pub fn yield_now() {
                             }
                         }
                         s.current = nxt;
-                        Some((&mut s.slots[cur].rsp as *mut u64, s.slots[nxt].rsp))
+                        Some((&mut s.slots[cur].rsp as *mut u64, s.slots[nxt].rsp, cur))
                     }
                     // `cur` is still the lowest-vruntime runnable thread — keep running it.
                     _ => None,
@@ -408,11 +497,19 @@ pub fn yield_now() {
         }
     };
 
-    if let Some((prev, next)) = choice {
-        SWITCHES[apic::local::id() as usize].fetch_add(1, Ordering::Relaxed);
+    if let Some((prev, next, cur)) = choice {
+        let core = apic::local::id() as usize;
+        SWITCHES[core].fetch_add(1, Ordering::Relaxed);
+        // Mark the outgoing slot as mid-save so a migrator on another core won't touch it
+        // until its context is fully saved. The thread we switch *to* clears the marker.
+        RELEASING[core].store(cur, Ordering::Release);
         // SAFETY: `prev` is written before we run `next` (so before any realloc from a
         // spawn on the resumed thread); slots are push-only so `cur`/`next` stay valid.
         unsafe { switch(prev, next) };
+        // Resumed as some other thread; the predecessor we were switched away from has now
+        // been fully saved, so release its slot for migration (mirrors the fresh-thread
+        // trampoline's `blos_thread_bootstrap`).
+        RELEASING[apic::local::id() as usize].store(NO_SLOT, Ordering::Release);
     }
 
     if was_enabled {

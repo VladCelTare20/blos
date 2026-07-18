@@ -330,8 +330,10 @@ fn has_work(cpu_index: usize) -> bool {
     false
 }
 
-/// Wake one parked core (if any) with an IPI so it re-checks its queues.
-fn wake_one_idle() {
+/// Wake one parked core (if any) with an IPI so it re-checks its queues — and, when idle,
+/// tries to migrate a thread off an overloaded peer. Called when new work (a task or a
+/// compute thread) appears, so idle cores rebalance instead of sleeping through the imbalance.
+pub(crate) fn wake_one_idle() {
     let (Ok(parked), Ok(apic_ids)) = (PARKED.try_get(), APIC_IDS.try_get()) else {
         return;
     };
@@ -367,7 +369,22 @@ pub fn run(cpu_index: usize) -> ! {
                 apic::timer_rearm();
                 super::thread::yield_now();
             }
+            // Idle: try to pull a compute thread from an overloaded peer (active balancing)
+            // before parking; if one migrates, loop back and run it.
+            None if try_migrate_thread() => {}
             None => park(cpu_index),
         }
     }
+}
+
+/// Idle-core load balancing: try to live-migrate one compute thread from a peer to this core.
+/// Returns whether a thread was pulled.
+fn try_migrate_thread() -> bool {
+    let Ok(apic_ids) = APIC_IDS.try_get() else {
+        return false;
+    };
+    let me = apic::local::id() as u8;
+    apic_ids
+        .iter()
+        .any(|&peer| peer != me && super::thread::migrate_from(peer))
 }

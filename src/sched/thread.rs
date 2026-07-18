@@ -9,6 +9,13 @@
 //! thread's interrupt-enable flag travels with it (a preempted thread resumes with
 //! interrupts on; a fresh thread starts preemptible). Scheduler state is per-APIC-ID, so
 //! cores never touch each other's threads.
+//!
+//! **Locking invariant:** a core's `SCHED` mutex is taken from both thread context and the
+//! timer IRQ (`on_timer_tick` → `yield_now`). Because it is a non-reentrant spinlock, every
+//! non-IRQ acquisition of the *calling core's* SCHED must hold interrupts off for the whole
+//! critical section — otherwise a tick landing mid-section re-enters `yield_now` and
+//! self-deadlocks the core. `yield_now` disables interrupts itself; the others use
+//! `without_interrupts`.
 
 use crate::apic;
 use alloc::boxed::Box;
@@ -16,6 +23,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
+use x86_64::instructions::interrupts;
 
 const THREAD_STACK_SIZE: usize = 64 * 1024;
 const MAX_APIC: usize = 256;
@@ -119,16 +127,20 @@ fn this_sched() -> &'static Mutex<Option<Scheduler>> {
 /// Register the calling context as this core's thread 0 (the async executor). Call once
 /// per core before spawning threads or enabling preemption.
 pub fn init_current() {
-    *this_sched().lock() = Some(Scheduler {
-        slots: vec![Slot {
-            rsp: 0,
-            _stack: None,
-            finished: false,
-            vruntime: 0,
-            weight: DEFAULT_WEIGHT,
-        }],
-        current: 0,
-        last_tsc: rdtsc(),
+    // Interrupts off around the lock: the timer IRQ also locks this core's SCHED (via
+    // `on_timer_tick` → `yield_now`), and preemption may already be enabled by another core.
+    interrupts::without_interrupts(|| {
+        *this_sched().lock() = Some(Scheduler {
+            slots: vec![Slot {
+                rsp: 0,
+                _stack: None,
+                finished: false,
+                vruntime: 0,
+                weight: DEFAULT_WEIGHT,
+            }],
+            current: 0,
+            last_tsc: rdtsc(),
+        });
     });
 }
 
@@ -159,30 +171,42 @@ pub fn spawn(entry: extern "C" fn() -> !) {
 /// Spawn a preemptible thread on the calling core with an explicit weight (priority):
 /// higher weight ⇒ larger CPU share.
 pub fn spawn_prio(entry: extern "C" fn() -> !, weight: u32) {
-    let mut guard = this_sched().lock();
-    if let Some(s) = guard.as_mut() {
-        add_thread(s, entry, weight);
-    }
+    // Interrupts off: the timer IRQ locks this same SCHED, so a tick landing mid-critical-
+    // section would re-enter `yield_now` and self-deadlock the non-reentrant mutex.
+    interrupts::without_interrupts(|| {
+        let mut guard = this_sched().lock();
+        if let Some(s) = guard.as_mut() {
+            add_thread(s, entry, weight);
+        }
+    });
 }
 
 /// Spawn a preemptible thread on the core with APIC ID `apic_id` (to spread compute work
 /// across cores). The target core picks it up on its next timer tick / idle check.
 pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
-    let mut guard = SCHED[apic_id as usize].lock();
-    if let Some(s) = guard.as_mut() {
-        add_thread(s, entry, DEFAULT_WEIGHT);
-    }
+    // Interrupts off so that if `apic_id` is the calling core, its own timer IRQ can't
+    // re-enter `yield_now` while we hold the lock (harmless for a remote core).
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHED[apic_id as usize].lock();
+        if let Some(s) = guard.as_mut() {
+            add_thread(s, entry, DEFAULT_WEIGHT);
+        }
+    });
 }
 
 /// Whether this core has a runnable thread other than the current one — the async idle
 /// loop uses this to decide whether to yield to a compute thread or park.
 pub fn has_other_ready() -> bool {
-    let guard = this_sched().lock();
-    guard.as_ref().is_some_and(|s| {
-        s.slots
-            .iter()
-            .enumerate()
-            .any(|(i, slot)| i != s.current && !slot.finished)
+    // Interrupts off: this runs in the idle loop with interrupts enabled, and the timer IRQ
+    // locks the same SCHED — without this guard a tick in the lock window self-deadlocks.
+    interrupts::without_interrupts(|| {
+        let guard = this_sched().lock();
+        guard.as_ref().is_some_and(|s| {
+            s.slots
+                .iter()
+                .enumerate()
+                .any(|(i, slot)| i != s.current && !slot.finished)
+        })
     })
 }
 
@@ -196,8 +220,6 @@ pub fn on_timer_tick() {
 /// Switch to the next runnable thread on this core (round-robin), if any. Interrupt-safe;
 /// the switch carries each context's IF.
 pub fn yield_now() {
-    use x86_64::instructions::interrupts;
-
     let was_enabled = interrupts::are_enabled();
     interrupts::disable();
 
@@ -257,12 +279,13 @@ pub fn yield_now() {
 
 /// Terminate the current thread. Never returns.
 pub fn exit() -> ! {
-    {
+    // Interrupts off around the lock (see `has_other_ready`); `yield_now` then re-checks.
+    interrupts::without_interrupts(|| {
         let mut guard = this_sched().lock();
         if let Some(s) = guard.as_mut() {
             s.slots[s.current].finished = true;
         }
-    }
+    });
     yield_now(); // switch to another runnable thread (thread 0 is never finished)
     crate::hlt_loop(); // fallback: nothing else to run
 }

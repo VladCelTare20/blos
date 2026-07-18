@@ -73,6 +73,27 @@ pub fn selectors() -> &'static Selectors {
     &GDT.1
 }
 
+/// The stack (RSP0) the CPU switches to on a ring-3 → ring-0 transition.
+pub fn privilege_stack() -> VirtAddr {
+    TSS.privilege_stack_table[0]
+}
+
+/// Set the RSP0 the CPU switches to on the *next* ring-3 → ring-0 transition. Used to give each
+/// level of nested userspace (a program that `spawn`s another) its own kernel syscall stack, so
+/// an inner program's syscalls don't clobber an outer one's in-flight stack frame.
+///
+/// Safe in practice on this single-core, non-preemptible userspace path: RSP0 is consulted only
+/// on a ring-3 → ring-0 switch (a syscall — interrupts are masked in ring 3), never while the
+/// kernel runs in ring 0, so there is no concurrent reader.
+pub fn set_privilege_stack(top: VirtAddr) {
+    // SAFETY: the TSS lives in a static; the CPU only reads privilege_stack_table[0] on the next
+    // privilege-raising transition, and userspace here is entered from one core at a time.
+    unsafe {
+        let tss = &*TSS as *const TaskStateSegment as *mut TaskStateSegment;
+        (*tss).privilege_stack_table[0] = top;
+    }
+}
+
 /// Load the GDT and point CS + the TSS register at our descriptors.
 pub fn init() {
     use x86_64::instructions::segmentation::{Segment, CS};

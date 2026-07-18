@@ -13,7 +13,7 @@
 
 use crate::gdt;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
@@ -26,6 +26,7 @@ pub const SYS_GETPID: u64 = 2;
 pub const SYS_GETTIME: u64 = 3;
 pub const SYS_READFILE: u64 = 4;
 pub const SYS_WRITEFILE: u64 = 5;
+pub const SYS_SPAWN: u64 = 6;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -46,8 +47,35 @@ const USER_STACK_TOP: u64 = 0x0000_00F0_0000_0000;
 const USER_STACK_PAGES: u64 = 16;
 
 static EXIT_CODE: AtomicU64 = AtomicU64::new(0);
-/// setjmp buffer (rbx, rbp, r12..r15, rsp, rip) for returning from a user `exit` to [`run`].
-static mut KJMP: [u64; 8] = [0; 8];
+/// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
+/// to this many levels of ring-3-within-a-syscall.
+const MAX_NEST: usize = 8;
+/// A stack of setjmp buffers (rbx, rbp, r12..r15, rsp, rip), one per nested [`run_at`], so a
+/// child's `exit` long-jumps back to *its* launcher rather than the outermost one.
+static mut KJMP: [[u64; 8]; MAX_NEST] = [[0; 8]; MAX_NEST];
+/// Current userspace nesting depth (number of live `run_at` frames). Only one run-tree exists at
+/// a time — userspace is non-preemptible and entered from a single point — so this is not shared
+/// across concurrent contexts.
+static NEST_DEPTH: AtomicUsize = AtomicUsize::new(0);
+
+/// Pointer to nesting frame `d`'s setjmp buffer.
+fn kjmp(d: usize) -> *mut u64 {
+    // SAFETY: `d` is bounded by MAX_NEST at every call site; taking a raw pointer into the
+    // static array forms no reference to it.
+    unsafe { core::ptr::addr_of_mut!(KJMP[d]) as *mut u64 }
+}
+
+/// Per-nesting-level kernel syscall stacks. Level `d`'s program makes its syscalls on `RSP0`
+/// pointed here, so a child (level `d+1`) never overwrites its parent's in-flight syscall frame.
+const NEST_STACK_SIZE: usize = 0x4000; // 16 KiB per level
+static mut NEST_STACKS: [[u8; NEST_STACK_SIZE]; MAX_NEST] = [[0; NEST_STACK_SIZE]; MAX_NEST];
+
+/// Top (highest address) of nesting level `d`'s kernel syscall stack.
+fn nest_stack_top(d: usize) -> VirtAddr {
+    // SAFETY: `d < MAX_NEST` at every call site; address-of forms no reference to the static.
+    let base = unsafe { core::ptr::addr_of!(NEST_STACKS[d]) as u64 };
+    VirtAddr::new(base + NEST_STACK_SIZE as u64)
+}
 
 /// The trap frame a syscall builds on the kernel (privilege) stack: the general-purpose
 /// registers we save/restore, then the CPU's interrupt frame. Field order matches the push
@@ -231,20 +259,42 @@ fn sys_writefile(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64) -> 
     }
 }
 
+/// `spawn(path, path_len)` → run the program at `path` to completion in its own isolated address
+/// space and return its exit code (`u64::MAX` on error). Runs *nested*: the caller is a ring-3
+/// program whose `spawn` syscall we are servicing, so this drops a level deeper and returns here.
+fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let Ok(elf) = crate::fs::read(path) else {
+        return u64::MAX;
+    };
+    let loaded = crate::memory::with_global(|_mapper, fa, phys| {
+        crate::process::Process::load(&elf, fa, phys)
+    });
+    match loaded {
+        Some(Some(child)) => child.run(),
+        _ => u64::MAX,
+    }
+}
+
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     let ret = match frame.rax {
         SYS_EXIT => {
             EXIT_CODE.store(frame.rdi, Ordering::SeqCst);
-            // SAFETY: KJMP was populated by `run` before entering user mode.
-            unsafe { blos_longjmp(core::ptr::addr_of_mut!(KJMP) as *mut u64, 1) };
+            // Long-jump back to the innermost live `run_at` (this program's launcher).
+            let d = NEST_DEPTH.load(Ordering::SeqCst) - 1;
+            // SAFETY: depth >= 1 while a program runs, and kjmp(d) was populated by run_at.
+            unsafe { blos_longjmp(kjmp(d), 1) };
         }
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETPID => 1,
         SYS_GETTIME => crate::time::now_unix(),
         SYS_READFILE => sys_readfile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_SPAWN => sys_spawn(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;
@@ -287,12 +337,21 @@ pub struct UserImage {
 /// with interrupts still disabled, since the `exit` long-jump doesn't restore RFLAGS. Used by
 /// [`run`] (single address space) and by `process::Process::run` (after switching CR3).
 pub fn run_at(entry: u64, stack_top: u64) -> u64 {
-    // SAFETY: blos_setjmp saves this kernel context; `exit` long-jumps back here.
-    let jumped = unsafe { blos_setjmp(core::ptr::addr_of_mut!(KJMP) as *mut u64) };
+    let depth = NEST_DEPTH.fetch_add(1, Ordering::SeqCst);
+    assert!(depth < MAX_NEST, "userspace nesting too deep");
+    // Give this level its own syscall (RSP0) stack, so a program we go on to `spawn` can't
+    // clobber the stack frame of the syscall we're servicing. Restore the previous RSP0 after.
+    let prev_rsp0 = gdt::privilege_stack();
+    gdt::set_privilege_stack(nest_stack_top(depth));
+    // SAFETY: blos_setjmp saves this kernel context into our frame; `exit` (or a child's exit)
+    // long-jumps back here. kjmp(depth) is a distinct buffer per nesting level.
+    let jumped = unsafe { blos_setjmp(kjmp(depth)) };
     if jumped == 0 {
         // SAFETY: entry/stack come from a validated ELF mapped user-accessible.
         unsafe { enter_ring3(entry, stack_top) };
     }
+    gdt::set_privilege_stack(prev_rsp0);
+    NEST_DEPTH.fetch_sub(1, Ordering::SeqCst);
     EXIT_CODE.load(Ordering::SeqCst)
 }
 
@@ -435,6 +494,7 @@ const MOV_RDX: [u8; 2] = [0x48, 0xBA];
 const MOV_R10: [u8; 2] = [0x49, 0xBA];
 const INT80: [u8; 2] = [0xCD, 0x80];
 const MOV_RDX_RAX: [u8; 3] = [0x48, 0x89, 0xC2]; // mov rdx, rax
+const MOV_RDI_RAX: [u8; 3] = [0x48, 0x89, 0xC7]; // mov rdi, rax
 
 /// Emit `movabs <reg>, imm64` (`opcode` is the register's 2-byte prefix) and return the offset
 /// of the 8-byte immediate, so an address can be patched in once the layout is known.
@@ -526,6 +586,24 @@ pub fn demo_readfile(vaddr: u64, path: &[u8]) -> Vec<u8> {
     code[buf_p2..buf_p2 + 8].copy_from_slice(&buf_addr.to_le_bytes());
     code.extend_from_slice(path);
     code.resize(code.len() + BUF_CAP as usize, 0); // zeroed read buffer, part of the segment
+    wrap_elf(vaddr, &code)
+}
+
+/// A program that `spawn`s the program at `child_path` and exits with the child's exit code —
+/// a userspace process launching another userspace process (in its own isolated address space).
+pub fn demo_spawn(vaddr: u64, child_path: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    emit_movabs(&mut code, MOV_RAX, SYS_SPAWN);
+    let path_p = emit_movabs(&mut code, MOV_RDI, 0); // child path ptr
+    emit_movabs(&mut code, MOV_RSI, child_path.len() as u64); // child path len
+    code.extend_from_slice(&INT80); // rax = child exit code
+    code.extend_from_slice(&MOV_RDI_RAX); // exit with the child's code
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    code.extend_from_slice(&INT80);
+
+    let path_addr = vaddr + code.len() as u64;
+    code[path_p..path_p + 8].copy_from_slice(&path_addr.to_le_bytes());
+    code.extend_from_slice(child_path);
     wrap_elf(vaddr, &code)
 }
 

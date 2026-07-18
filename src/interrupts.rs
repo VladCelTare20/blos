@@ -1,9 +1,8 @@
 //! Interrupt Descriptor Table, CPU-exception handlers, and hardware IRQ handlers.
 
-use crate::{gdt, print, println};
+use crate::{gdt, println};
 use core::sync::atomic::{AtomicU64, Ordering};
 use lazy_static::lazy_static;
-use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
 use pic8259::ChainedPics;
 use spin::Mutex;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
@@ -52,13 +51,6 @@ lazy_static! {
     };
 }
 
-lazy_static! {
-    /// Stateful scancode decoder for the US 104-key layout (scancode set 1).
-    static ref KEYBOARD: Mutex<Keyboard<layouts::Us104Key, ScancodeSet1>> = Mutex::new(
-        Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore)
-    );
-}
-
 /// Load the IDT into the CPU. Safe to call once, early in `init()`.
 pub fn init_idt() {
     IDT.load();
@@ -87,17 +79,10 @@ extern "x86-interrupt" fn timer_interrupt_handler(_stack_frame: InterruptStackFr
 extern "x86-interrupt" fn keyboard_interrupt_handler(_stack_frame: InterruptStackFrame) {
     use x86_64::instructions::port::Port;
 
-    let mut keyboard = KEYBOARD.lock();
     // SAFETY: 0x60 is the PS/2 data port; reading it retrieves and acknowledges the byte.
     let scancode: u8 = unsafe { Port::new(0x60).read() };
-    if let Ok(Some(key_event)) = keyboard.add_byte(scancode) {
-        if let Some(key) = keyboard.process_keyevent(key_event) {
-            match key {
-                DecodedKey::Unicode(character) => print!("{}", character),
-                DecodedKey::RawKey(key) => print!("{:?}", key),
-            }
-        }
-    }
+    // Hand off to the async layer — the handler itself stays allocation-free and quick.
+    crate::task::keyboard::add_scancode(scancode);
 
     // SAFETY: the keyboard IRQ is the one being serviced; signalling its EOI is required.
     unsafe {
@@ -129,19 +114,5 @@ mod tests {
             x86_64::instructions::hlt();
         }
         panic!("timer IRQ never fired");
-    }
-
-    #[test_case]
-    fn scancode_set1_decodes_letter_a() {
-        use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
-        let mut keyboard =
-            Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore);
-        // 0x1E is the make (press) code for the 'a' key in scancode set 1.
-        let event = keyboard
-            .add_byte(0x1E)
-            .expect("valid scancode")
-            .expect("a key event");
-        let decoded = keyboard.process_keyevent(event).expect("a decoded key");
-        assert_eq!(decoded, DecodedKey::Unicode('a'));
     }
 }

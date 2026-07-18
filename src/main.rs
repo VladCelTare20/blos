@@ -4,6 +4,7 @@
 
 extern crate alloc;
 
+use blos::task::{executor::Executor, keyboard, Task};
 use blos::{allocator, hlt_loop, memory, println, serial_println};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
@@ -29,7 +30,9 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     serial_println!("BlOS: kernel initialized");
     println!("ready.");
 
-    hlt_loop();
+    let mut executor = Executor::new();
+    executor.spawn(Task::new(keyboard::print_keypresses()));
+    executor.run();
 }
 
 #[panic_handler]

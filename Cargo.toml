@@ -60,6 +60,10 @@ harness = false
 name = "scheduler"
 harness = false
 
+[[test]]
+name = "preempt"
+harness = false
+
 [package.metadata.bootimage]
 test-args = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",

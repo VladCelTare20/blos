@@ -1,5 +1,6 @@
 //! Interrupt Descriptor Table, CPU-exception handlers, and hardware IRQ handlers.
 
+use crate::config::{PIC_1_OFFSET, PIC_2_OFFSET};
 use crate::{gdt, println};
 use core::sync::atomic::{AtomicU64, Ordering};
 use lazy_static::lazy_static;
@@ -7,15 +8,10 @@ use pic8259::ChainedPics;
 use spin::Mutex;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
-/// Remapped 8259 PIC vector offsets. Vectors 0..31 are reserved for CPU exceptions,
-/// so the master PIC is remapped to 32 and the slave to 40.
-pub const PIC_1_OFFSET: u8 = 32;
-pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
-
-/// The chained master/slave 8259 PICs.
+/// The chained master/slave 8259 PICs, remapped to the offsets from [`crate::config`].
 pub static PICS: Mutex<ChainedPics> =
-    // SAFETY: 32/40 sit clear of the CPU exception vectors; wrong offsets are the only
-    // hazard when constructing this, and these are correct.
+    // SAFETY: the configured offsets sit clear of the CPU exception vectors; wrong
+    // offsets are the only hazard when constructing this, and config enforces ≥ 32.
     Mutex::new(unsafe { ChainedPics::new(PIC_1_OFFSET, PIC_2_OFFSET) });
 
 /// Monotonic timer tick counter (IRQ0). Read by the shell's `uptime` command.

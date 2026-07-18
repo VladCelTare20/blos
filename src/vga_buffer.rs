@@ -154,7 +154,7 @@ lazy_static! {
     /// through [`_print`] (or lock explicitly) so access is serialized.
     pub static ref WRITER: Mutex<Writer> = Mutex::new(Writer {
         column_position: 0,
-        color_code: ColorCode::new(Color::Yellow, Color::Black),
+        color_code: crate::config::DEFAULT_VGA_COLOR,
         // SAFETY: 0xb8000 is the fixed address of the VGA text buffer, identity-mapped
         // by the bootloader. This is the only `&mut Buffer` in the kernel and every
         // access to it is serialized by the enclosing Mutex, so the aliasing is sound.

@@ -5,6 +5,14 @@ edition = "2021"
 description = "BlOS — a lightweight, secure, fast, customizable x86_64 Rust kernel"
 license = "MIT"
 
+[features]
+default = ["shell", "serial-log"]
+# Run the interactive shell as the foreground task; without it the kernel just
+# echoes decoded keystrokes.
+shell = []
+# Emit boot/diagnostic messages over the serial port.
+serial-log = []
+
 [lib]
 name = "blos"
 path = "src/lib.rs"

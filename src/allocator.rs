@@ -7,10 +7,10 @@ use x86_64::structures::paging::{
 };
 use x86_64::VirtAddr;
 
-/// Start of the heap's virtual address range (arbitrary, but well clear of other maps).
-pub const HEAP_START: usize = 0x_4444_4444_0000;
-/// Heap size in bytes.
-pub const HEAP_SIZE: usize = 100 * 1024;
+/// Start of the heap's virtual address range (from [`crate::config`]).
+pub const HEAP_START: usize = crate::config::HEAP_START;
+/// Heap size in bytes (from [`crate::config`]).
+pub const HEAP_SIZE: usize = crate::config::HEAP_SIZE;
 
 #[global_allocator]
 static ALLOCATOR: LockedHeap = LockedHeap::empty();

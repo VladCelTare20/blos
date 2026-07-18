@@ -13,6 +13,8 @@ pub const KEYBOARD_VECTOR: u8 = 33;
 pub const WAKE_VECTOR: u8 = 0x40;
 /// LAPIC spurious-interrupt vector (Intel requires bits 0..3 set; 0xFF satisfies that).
 pub const SPURIOUS_VECTOR: u8 = 0xFF;
+/// Software-interrupt vector userspace uses to make syscalls (`int 0x80`).
+pub const SYSCALL_VECTOR: u8 = 0x80;
 
 /// Monotonic LAPIC-timer tick counter. Read by the shell's `uptime` command.
 pub static TICKS: AtomicU64 = AtomicU64::new(0);
@@ -43,6 +45,14 @@ lazy_static! {
         idt[KEYBOARD_VECTOR].set_handler_fn(keyboard_interrupt_handler);
         idt[WAKE_VECTOR].set_handler_fn(wake_ipi_handler);
         idt[SPURIOUS_VECTOR].set_handler_fn(spurious_interrupt_handler);
+        // Syscall gate: an assembly stub, reachable from ring 3 (DPL=3) via `int 0x80`.
+        // SAFETY: the address is our `syscall_entry` stub, which preserves the interrupt
+        // frame and returns via `iretq`; DPL 3 is required so userspace can invoke it.
+        unsafe {
+            idt[SYSCALL_VECTOR]
+                .set_handler_addr(x86_64::VirtAddr::new(crate::user::syscall_entry_addr()))
+                .set_privilege_level(x86_64::PrivilegeLevel::Ring3);
+        }
         idt
     };
 }

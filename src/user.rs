@@ -1,0 +1,388 @@
+//! Userspace: load an ELF executable, run it in ring 3, and service its syscalls.
+//!
+//! A program is loaded into user-accessible pages of the current address space (a single
+//! address space shared with the kernel — simple, but ring 3 still can't touch kernel-only
+//! pages), given a user stack, and entered via `iretq`. Syscalls come in through `int 0x80`:
+//! the CPU switches to the TSS privilege stack, a trap-frame stub saves the user registers and
+//! calls [`syscall_dispatch`], and the result goes back in `rax`. `exit` doesn't return through
+//! the stub — it long-jumps straight back to [`run`], unwinding to the kernel with the code.
+
+use crate::gdt;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+use x86_64::structures::paging::{
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTableFlags, PhysFrame, Size4KiB,
+};
+use x86_64::{PhysAddr, VirtAddr};
+
+// Syscall numbers (BlOS ABI: rax = number, rdi/rsi/rdx = args, `int 0x80`).
+pub const SYS_EXIT: u64 = 0;
+pub const SYS_WRITE: u64 = 1;
+pub const SYS_GETPID: u64 = 2;
+
+/// Where a loaded program's user stack tops out, and its size.
+const USER_STACK_TOP: u64 = 0x0000_7fff_0000_0000;
+const USER_STACK_PAGES: u64 = 16;
+/// Conventional load address for the built-in demo programs (a static, non-PIE layout).
+pub const DEMO_LOAD_ADDR: u64 = 0x40_0000;
+
+static EXIT_CODE: AtomicU64 = AtomicU64::new(0);
+/// setjmp buffer (rbx, rbp, r12..r15, rsp, rip) for returning from a user `exit` to [`run`].
+static mut KJMP: [u64; 8] = [0; 8];
+
+/// The trap frame a syscall builds on the kernel (privilege) stack: the general-purpose
+/// registers we save/restore, then the CPU's interrupt frame. Field order matches the push
+/// order in `syscall_entry`.
+#[repr(C)]
+struct TrapFrame {
+    r15: u64,
+    r14: u64,
+    r13: u64,
+    r12: u64,
+    rbp: u64,
+    rbx: u64,
+    r11: u64,
+    r10: u64,
+    r9: u64,
+    r8: u64,
+    rcx: u64,
+    rdx: u64,
+    rsi: u64,
+    rdi: u64,
+    rax: u64,
+    // CPU-pushed interrupt frame:
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+core::arch::global_asm!(
+    // int 0x80 entry: save the user GP registers into a trap frame, call the dispatcher with a
+    // pointer to it, then restore (rax now holds the return value) and iretq back to ring 3.
+    ".global syscall_entry",
+    "syscall_entry:",
+    "  push rax",
+    "  push rdi",
+    "  push rsi",
+    "  push rdx",
+    "  push rcx",
+    "  push r8",
+    "  push r9",
+    "  push r10",
+    "  push r11",
+    "  push rbx",
+    "  push rbp",
+    "  push r12",
+    "  push r13",
+    "  push r14",
+    "  push r15",
+    "  mov rdi, rsp", // &TrapFrame
+    "  call syscall_dispatch",
+    "  pop r15",
+    "  pop r14",
+    "  pop r13",
+    "  pop r12",
+    "  pop rbp",
+    "  pop rbx",
+    "  pop r11",
+    "  pop r10",
+    "  pop r9",
+    "  pop r8",
+    "  pop rcx",
+    "  pop rdx",
+    "  pop rsi",
+    "  pop rdi",
+    "  pop rax",
+    "  iretq",
+    // blos_setjmp(buf) -> u64: save callee-saved + rsp + return addr; returns 0.
+    ".global blos_setjmp",
+    "blos_setjmp:",
+    "  mov r8, [rsp]",
+    "  mov [rdi + 56], r8", // return address
+    "  mov [rdi + 0], rbx",
+    "  mov [rdi + 8], rbp",
+    "  mov [rdi + 16], r12",
+    "  mov [rdi + 24], r13",
+    "  mov [rdi + 32], r14",
+    "  mov [rdi + 40], r15",
+    "  lea r8, [rsp + 8]", // caller's rsp after ret
+    "  mov [rdi + 48], r8",
+    "  xor eax, eax",
+    "  ret",
+    // blos_longjmp(buf, val) -> !: restore the saved context, making blos_setjmp return `val`.
+    ".global blos_longjmp",
+    "blos_longjmp:",
+    "  mov rbx, [rdi + 0]",
+    "  mov rbp, [rdi + 8]",
+    "  mov r12, [rdi + 16]",
+    "  mov r13, [rdi + 24]",
+    "  mov r14, [rdi + 32]",
+    "  mov r15, [rdi + 40]",
+    "  mov rsp, [rdi + 48]",
+    "  mov rax, rsi",
+    "  jmp [rdi + 56]",
+);
+
+extern "C" {
+    fn syscall_entry();
+    fn blos_setjmp(buf: *mut u64) -> u64;
+    fn blos_longjmp(buf: *mut u64, val: u64) -> !;
+}
+
+/// Address of the `int 0x80` syscall entry stub, for installing the IDT gate.
+pub fn syscall_entry_addr() -> u64 {
+    syscall_entry as *const () as u64
+}
+
+/// Read up to `len` bytes of user memory at `ptr` (same address space) and print them.
+fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
+    let len = (len as usize).min(4096);
+    // SAFETY: `ptr` is a user pointer in the shared address space; bounded by 4096. A bad
+    // pointer would page-fault, which is the program's fault to make.
+    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
+    if let Ok(s) = core::str::from_utf8(bytes) {
+        crate::serial_print!("{s}");
+        crate::print!("{s}");
+    }
+    len as u64
+}
+
+/// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
+#[no_mangle]
+extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
+    let ret = match frame.rax {
+        SYS_EXIT => {
+            EXIT_CODE.store(frame.rdi, Ordering::SeqCst);
+            // SAFETY: KJMP was populated by `run` before entering user mode.
+            unsafe { blos_longjmp(core::ptr::addr_of_mut!(KJMP) as *mut u64, 1) };
+        }
+        SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
+        SYS_GETPID => 1,
+        _ => u64::MAX, // ENOSYS
+    };
+    frame.rax = ret;
+}
+
+/// Enter ring 3 at `entry` with stack `user_stack`. Never returns to the caller (the program
+/// leaves ring 3 only via a syscall).
+unsafe fn enter_ring3(entry: u64, user_stack: u64) -> ! {
+    let sel = gdt::selectors();
+    let cs = sel.user_code.0 as u64;
+    let ss = sel.user_data.0 as u64;
+    core::arch::asm!(
+        "mov ds, {ss:x}",
+        "mov es, {ss:x}",
+        "push {ss}",       // SS
+        "push {rsp}",      // RSP
+        "push {rflags}",   // RFLAGS
+        "push {cs}",       // CS
+        "push {entry}",    // RIP
+        "iretq",
+        ss = in(reg) ss,
+        rsp = in(reg) user_stack,
+        // IF clear: this first-cut userspace is non-preemptible (the scheduler has no
+        // notion of user contexts yet); a program leaves ring 3 only through a syscall.
+        rflags = in(reg) 0x002u64,
+        cs = in(reg) cs,
+        entry = in(reg) entry,
+        options(noreturn),
+    );
+}
+
+/// A loaded, ready-to-run user image.
+pub struct UserImage {
+    pub entry: u64,
+    pub stack_top: u64,
+}
+
+/// Run a loaded image in ring 3 and return its exit code (from `SYS_EXIT`).
+///
+/// Ring 3 is entered with interrupts disabled (non-preemptible), and `exit` returns here via a
+/// long-jump that doesn't restore RFLAGS — so we snapshot the caller's interrupt state and
+/// restore it before returning, or the kernel would resume with interrupts wedged off.
+pub fn run(image: &UserImage) -> u64 {
+    let irqs_were_on = x86_64::instructions::interrupts::are_enabled();
+    // SAFETY: blos_setjmp saves this kernel context; `exit` long-jumps back here.
+    let jumped = unsafe { blos_setjmp(core::ptr::addr_of_mut!(KJMP) as *mut u64) };
+    if jumped == 0 {
+        // SAFETY: entry/stack come from a validated ELF mapped user-accessible.
+        unsafe { enter_ring3(image.entry, image.stack_top) };
+    }
+    if irqs_were_on {
+        x86_64::instructions::interrupts::enable();
+    }
+    EXIT_CODE.load(Ordering::SeqCst)
+}
+
+/// Map `pages` fresh, zeroed, user-accessible pages starting at `base` (page-aligned), executable
+/// and writable. `phys_offset` reaches the frames to zero them.
+fn map_user_range(
+    mapper: &mut OffsetPageTable,
+    fa: &mut impl FrameAllocator<Size4KiB>,
+    phys_offset: u64,
+    base: u64,
+    pages: u64,
+) {
+    let flags =
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+    for i in 0..pages {
+        let addr = base + i * 0x1000;
+        let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(addr));
+        // Skip if already mapped (overlapping segments).
+        if mapper.translate_page(page).is_ok() {
+            continue;
+        }
+        let frame: PhysFrame = fa.allocate_frame().expect("out of frames for user page");
+        // SAFETY: zeroing the fresh frame via the physical mapping, then mapping it at a page
+        // in the user range that we just confirmed is unmapped.
+        unsafe {
+            core::ptr::write_bytes(
+                (phys_offset + frame.start_address().as_u64()) as *mut u8,
+                0,
+                4096,
+            );
+            mapper
+                .map_to(page, frame, flags, fa)
+                .expect("user map_to")
+                .flush();
+        }
+    }
+}
+
+fn rd_u16(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn rd_u32(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn rd_u64(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+/// Load a static ELF64 executable into user memory and set up a user stack. Returns the image,
+/// or `None` if the ELF is malformed / not an x86-64 executable.
+pub fn load_elf(
+    elf: &[u8],
+    mapper: &mut OffsetPageTable,
+    fa: &mut impl FrameAllocator<Size4KiB>,
+    phys_offset: u64,
+) -> Option<UserImage> {
+    if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 || elf[5] != 1 {
+        return None; // not ELF, not 64-bit, or not little-endian
+    }
+    if rd_u16(elf, 18) != 0x3E {
+        return None; // not x86-64
+    }
+    let entry = rd_u64(elf, 24);
+    let phoff = rd_u64(elf, 32) as usize;
+    let phentsize = rd_u16(elf, 54) as usize;
+    let phnum = rd_u16(elf, 56) as usize;
+
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        if ph + 56 > elf.len() || rd_u32(elf, ph) != 1 {
+            continue; // only PT_LOAD (type 1)
+        }
+        let offset = rd_u64(elf, ph + 8) as usize;
+        let vaddr = rd_u64(elf, ph + 16);
+        let filesz = rd_u64(elf, ph + 32) as usize;
+        let memsz = rd_u64(elf, ph + 40);
+
+        let page_base = vaddr & !0xFFF;
+        let pages = (vaddr + memsz).div_ceil(0x1000) - page_base / 0x1000;
+        map_user_range(mapper, fa, phys_offset, page_base, pages);
+        // Copy the file-backed part; the rest was zeroed by the mapping.
+        let src = elf.get(offset..offset + filesz)?;
+        // SAFETY: [vaddr, vaddr+filesz) is now mapped writable in this address space.
+        unsafe {
+            core::ptr::copy_nonoverlapping(src.as_ptr(), vaddr as *mut u8, filesz);
+        }
+    }
+
+    // A user stack just below USER_STACK_TOP.
+    let stack_base = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
+    map_user_range(mapper, fa, phys_offset, stack_base, USER_STACK_PAGES);
+    Some(UserImage {
+        entry,
+        stack_top: USER_STACK_TOP - 16, // 16-byte aligned, a little headroom
+    })
+}
+
+/// The built-in demo: a static ELF at [`DEMO_LOAD_ADDR`] that greets from ring 3 and exits 0.
+/// Seeded into the filesystem at `/bin/hello` so the shell's `exec` can load and run it.
+pub fn demo_hello() -> Vec<u8> {
+    demo_program(
+        DEMO_LOAD_ADDR,
+        0,
+        b"Hello from a ring-3 userspace process!\n",
+    )
+}
+
+/// A hand-assembled minimal user program: `write(1, msg, len)` then `exit(exit_code)`, laid out
+/// as a static ELF loaded at `vaddr`. Used to exercise the loader + ring-3 path without a
+/// separate userspace toolchain.
+pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
+    // Machine code (BlOS syscall ABI). `msg` is placed right after the code; its absolute
+    // address is patched into the `movabs rsi` below.
+    let mut code: Vec<u8> = Vec::new();
+    // mov rax, SYS_WRITE
+    code.extend_from_slice(&[0x48, 0xC7, 0xC0, 0x01, 0x00, 0x00, 0x00]);
+    // mov rdi, 1 (fd)
+    code.extend_from_slice(&[0x48, 0xC7, 0xC7, 0x01, 0x00, 0x00, 0x00]);
+    // movabs rsi, <msg addr> (patched)
+    code.extend_from_slice(&[0x48, 0xBE]);
+    let rsi_patch = code.len();
+    code.extend_from_slice(&[0; 8]);
+    // mov rdx, len
+    code.extend_from_slice(&[0x48, 0xC7, 0xC2]);
+    code.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+    // int 0x80
+    code.extend_from_slice(&[0xCD, 0x80]);
+    // mov rax, SYS_EXIT
+    code.extend_from_slice(&[0x48, 0xC7, 0xC0, 0x00, 0x00, 0x00, 0x00]);
+    // mov rdi, exit_code
+    code.extend_from_slice(&[0x48, 0xC7, 0xC7, exit_code, 0x00, 0x00, 0x00]);
+    // int 0x80
+    code.extend_from_slice(&[0xCD, 0x80]);
+
+    let msg_off = code.len();
+    // The message sits right after the code, both mapped starting at `vaddr` (the file
+    // offset 0x1000 where the segment lives maps *to* vaddr, so it's not part of the address).
+    let msg_addr = vaddr + msg_off as u64;
+    code[rsi_patch..rsi_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
+    code.extend_from_slice(msg);
+
+    // Wrap it in a minimal ELF: 64-byte header + one 56-byte program header, program at file
+    // offset 0x1000 mapped at `vaddr`.
+    let mut elf = Vec::new();
+    elf.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]); // magic, 64-bit, LE, SysV
+    elf.extend_from_slice(&[0; 8]); // padding
+    elf.extend_from_slice(&2u16.to_le_bytes()); // e_type = ET_EXEC
+    elf.extend_from_slice(&0x3Eu16.to_le_bytes()); // e_machine = x86-64
+    elf.extend_from_slice(&1u32.to_le_bytes()); // e_version
+    elf.extend_from_slice(&vaddr.to_le_bytes()); // e_entry
+    elf.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
+    elf.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+    elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    elf.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    elf.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
+    elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
+    elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
+    elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+                                                // Program header (PT_LOAD).
+    elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    elf.extend_from_slice(&5u32.to_le_bytes()); // p_flags = R+X
+    elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_offset
+    elf.extend_from_slice(&vaddr.to_le_bytes()); // p_vaddr
+    elf.extend_from_slice(&vaddr.to_le_bytes()); // p_paddr
+    elf.extend_from_slice(&(code.len() as u64).to_le_bytes()); // p_filesz
+    elf.extend_from_slice(&(code.len() as u64).to_le_bytes()); // p_memsz
+    elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
+    elf.resize(0x1000, 0); // pad to the program's file offset
+    elf.extend_from_slice(&code);
+    let _ = PhysAddr::new; // keep the import used
+    elf
+}

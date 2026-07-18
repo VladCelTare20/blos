@@ -139,6 +139,7 @@ impl Shell {
             "tree" => self.cmd_tree(args),
             "sync" => cmd_sync(),
             "fsload" => cmd_fsload(),
+            "exec" => self.cmd_exec(args),
             "panic" => panic!("panic requested from shell"),
             other => println!("unknown command: '{}' (try 'help')", other),
         }
@@ -179,6 +180,31 @@ impl Shell {
                 }
             }
             Err(e) => println!("ls: {}: {}", path, fs_err(e)),
+        }
+    }
+
+    /// Load an ELF from the filesystem (default `/bin/hello`) and run it in ring 3.
+    fn cmd_exec(&self, args: &str) {
+        let path = self.abspath(if args.is_empty() { "/bin/hello" } else { args });
+        let elf = match crate::fs::read(&path) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                println!("exec: {}: {}", path, fs_err(e));
+                return;
+            }
+        };
+        // Load into user-accessible pages using the global mapper + frame allocator.
+        let image = crate::memory::with_global(|mapper, fa, phys| {
+            crate::user::load_elf(&elf, mapper, fa, phys)
+        });
+        match image {
+            Some(Some(image)) => {
+                println!("exec: running {} (entry {:#x})", path, image.entry);
+                let code = crate::user::run(&image);
+                println!("exec: {} exited with code {}", path, code);
+            }
+            Some(None) => println!("exec: {}: not a valid x86-64 ELF executable", path),
+            None => println!("exec: memory manager unavailable"),
         }
     }
 
@@ -358,6 +384,7 @@ fn cmd_help() {
     println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
     println!("           mkdir <d>   write <f> <text>   rm <path>   sync   fsload");
     println!("  net:     ifconfig   ping [ip]   dhcp   nslookup <host>");
+    println!("  user:    exec [path]   (run an ELF in ring 3; default /bin/hello)");
 }
 
 fn cmd_dhcp() {

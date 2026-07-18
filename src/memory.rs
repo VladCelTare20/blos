@@ -86,6 +86,45 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
     }
 }
 
+/// The kernel's virtual-memory state, published globally once boot finishes mapping so that
+/// later, task-context code (e.g. the shell loading a userspace program) can allocate frames
+/// and map pages without threading the mapper and allocator through every call.
+pub struct MemoryManager {
+    pub mapper: OffsetPageTable<'static>,
+    pub frame_allocator: BootInfoFrameAllocator,
+    pub phys_offset: u64,
+}
+
+// SAFETY: after boot, the single kernel address space is shared by all cores; every access
+// goes through the `MEMORY` mutex below, which serializes the `&mut` handoff.
+unsafe impl Send for MemoryManager {}
+
+static MEMORY: spin::Mutex<Option<MemoryManager>> = spin::Mutex::new(None);
+
+/// Publish the mapper + frame allocator globally. Call once, after boot-time mapping is done
+/// and before any task-context code needs to allocate or map.
+pub fn install_global(
+    mapper: OffsetPageTable<'static>,
+    frame_allocator: BootInfoFrameAllocator,
+    phys_offset: u64,
+) {
+    *MEMORY.lock() = Some(MemoryManager {
+        mapper,
+        frame_allocator,
+        phys_offset,
+    });
+}
+
+/// Run `f` with the global mapper + frame allocator + physical-memory offset, if installed.
+pub fn with_global<R>(
+    f: impl FnOnce(&mut OffsetPageTable<'static>, &mut BootInfoFrameAllocator, u64) -> R,
+) -> Option<R> {
+    let mut guard = MEMORY.lock();
+    guard
+        .as_mut()
+        .map(|m| f(&mut m.mapper, &mut m.frame_allocator, m.phys_offset))
+}
+
 /// Identity-map a physical frame (`phys` → `phys`) as writable and executable — used to
 /// keep the AP trampoline reachable at its low physical address once paging turns on.
 pub fn identity_map(

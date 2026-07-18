@@ -82,6 +82,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         }
     }
 
+    // Seed a userspace demo program into the filesystem, then publish the mapper + frame
+    // allocator globally so the shell can load and run it (see the `exec` command).
+    blos::fs::mkdir_all("/bin").ok();
+    blos::fs::write("/bin/hello", &blos::user::demo_hello()).ok();
+    blos::memory::install_global(mapper, frame_allocator, boot_info.physical_memory_offset);
+
     boot_log!("BlOS: kernel initialized");
     println!("ready — {cores} cores.");
 

@@ -15,6 +15,7 @@ use x86_64::VirtAddr;
 pub const DOUBLE_FAULT_IST_INDEX: u16 = 0;
 
 const IST_STACK_SIZE: usize = 4096 * 5;
+const PRIV_STACK_SIZE: usize = 4096 * 5;
 
 lazy_static! {
     static ref TSS: TaskStateSegment = {
@@ -27,28 +28,49 @@ lazy_static! {
             let stack_start = VirtAddr::from_ptr(&raw const STACK);
             stack_start + IST_STACK_SIZE as u64
         };
+        // Privilege-stack (RSP0): the CPU switches to it on any ring-3 → ring-0 transition
+        // (a syscall via int 0x80, or an interrupt taken while in user mode).
+        tss.privilege_stack_table[0] = {
+            static mut PRIV: [u8; PRIV_STACK_SIZE] = [0; PRIV_STACK_SIZE];
+            VirtAddr::from_ptr(&raw const PRIV) + PRIV_STACK_SIZE as u64
+        };
         tss
     };
 }
 
-struct Selectors {
-    code_selector: SegmentSelector,
+/// GDT segment selectors, including the ring-3 user segments used to enter and leave userspace.
+pub struct Selectors {
+    pub kernel_code: SegmentSelector,
+    pub kernel_data: SegmentSelector,
+    pub user_code: SegmentSelector,
+    pub user_data: SegmentSelector,
     tss_selector: SegmentSelector,
 }
 
 lazy_static! {
     static ref GDT: (GlobalDescriptorTable, Selectors) = {
         let mut gdt = GlobalDescriptorTable::new();
-        let code_selector = gdt.append(Descriptor::kernel_code_segment());
+        let kernel_code = gdt.append(Descriptor::kernel_code_segment());
+        let kernel_data = gdt.append(Descriptor::kernel_data_segment());
+        let user_data = gdt.append(Descriptor::user_data_segment());
+        let user_code = gdt.append(Descriptor::user_code_segment());
         let tss_selector = gdt.append(Descriptor::tss_segment(&TSS));
         (
             gdt,
             Selectors {
-                code_selector,
+                kernel_code,
+                kernel_data,
+                user_code,
+                user_data,
                 tss_selector,
             },
         )
     };
+}
+
+/// The GDT selectors (kernel + user segments).
+pub fn selectors() -> &'static Selectors {
+    &GDT.1
 }
 
 /// Load the GDT and point CS + the TSS register at our descriptors.
@@ -60,7 +82,7 @@ pub fn init() {
     // SAFETY: both selectors index valid entries in the GDT loaded on the line above;
     // reloading CS and the task register with them is the defined boot sequence.
     unsafe {
-        CS::set_reg(GDT.1.code_selector);
+        CS::set_reg(GDT.1.kernel_code);
         load_tss(GDT.1.tss_selector);
     }
 }

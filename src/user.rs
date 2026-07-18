@@ -30,6 +30,7 @@ pub const SYS_SPAWN: u64 = 6;
 pub const SYS_GETCPU: u64 = 7;
 pub const SYS_SPAWN_ASYNC: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
+pub const SYS_READLINE: u64 = 10;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -343,6 +344,15 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64) -> u64 {
     pid
 }
 
+/// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing
+/// newline); returns its length.
+fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {
+    let Some(dst) = user_bytes_mut(buf_ptr, buf_cap) else {
+        return 0;
+    };
+    crate::task::keyboard::read_line(dst) as u64
+}
+
 /// `wait(pid)` → block until the child process `pid` exits, then return its exit code. Blocking
 /// is cooperative: the caller yields the CPU so the child (and everything else) makes progress,
 /// re-checking each time it is rescheduled.
@@ -390,6 +400,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_GETCPU => crate::apic::local::id() as u64,
         SYS_SPAWN_ASYNC => sys_spawn_async(frame.rdi, frame.rsi),
         SYS_WAIT => sys_wait(frame.rdi),
+        SYS_READLINE => sys_readline(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

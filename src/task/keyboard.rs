@@ -12,12 +12,73 @@ use core::task::{Context, Poll};
 use crossbeam_queue::ArrayQueue;
 use futures_util::stream::{Stream, StreamExt};
 use futures_util::task::AtomicWaker;
+use lazy_static::lazy_static;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
+use spin::Mutex;
 
 static SCANCODE_QUEUE: OnceCell<ArrayQueue<u8>> = OnceCell::uninit();
 static WAKER: AtomicWaker = AtomicWaker::new();
 
 const SCANCODE_QUEUE_CAPACITY: usize = 128;
+
+/// Initialize the shared scancode queue if it isn't already, and return it. Idempotent, so both
+/// the async [`ScancodeStream`] and the synchronous [`read_line`] can bring it up.
+fn scancode_queue() -> &'static ArrayQueue<u8> {
+    let _ = SCANCODE_QUEUE.try_init_once(|| ArrayQueue::new(SCANCODE_QUEUE_CAPACITY));
+    SCANCODE_QUEUE
+        .try_get()
+        .expect("scancode queue initialized just above")
+}
+
+lazy_static! {
+    /// Decoder for synchronous line reads (`SYS_READLINE`). Separate from the async task's
+    /// decoder; only one consumer of the scancode queue is active at a time (a foreground user
+    /// program while it runs, otherwise the async echo task).
+    static ref LINE_KEYBOARD: Mutex<Keyboard<layouts::Us104Key, ScancodeSet1>> =
+        Mutex::new(Keyboard::new(ScancodeSet1::new(), layouts::Us104Key, HandleControl::Ignore));
+}
+
+/// Read a line of console input into `buf` (up to its length), blocking cooperatively until
+/// Enter. Backspace edits; typed characters are echoed. Returns the line length (no newline).
+/// Used to service `SYS_READLINE` for userspace programs like the shell.
+pub fn read_line(buf: &mut [u8]) -> usize {
+    let queue = scancode_queue();
+    let mut len = 0usize;
+    loop {
+        while let Some(scancode) = queue.pop() {
+            let decoded = {
+                let mut kb = LINE_KEYBOARD.lock();
+                kb.add_byte(scancode)
+                    .ok()
+                    .flatten()
+                    .and_then(|ev| kb.process_keyevent(ev))
+            };
+            let Some(DecodedKey::Unicode(c)) = decoded else {
+                continue;
+            };
+            match c {
+                '\n' | '\r' => {
+                    println!();
+                    return len;
+                }
+                '\u{8}' | '\u{7f}' => {
+                    if len > 0 {
+                        len -= 1;
+                        crate::vga_buffer::backspace();
+                    }
+                }
+                c if !c.is_control() && len < buf.len() => {
+                    buf[len] = c as u8;
+                    len += 1;
+                    print!("{c}");
+                }
+                _ => {}
+            }
+        }
+        // Nothing buffered; yield so input can arrive and other threads run.
+        crate::sched::thread::yield_now();
+    }
+}
 
 /// Push a scancode from the keyboard interrupt handler. Must stay allocation-free and
 /// non-blocking; on a full or uninitialized queue it drops the byte with a warning.
@@ -33,6 +94,12 @@ pub(crate) fn add_scancode(scancode: u8) {
     }
 }
 
+/// Inject a raw scancode as if it came from the keyboard IRQ, initializing the queue if needed.
+/// For feeding synthetic input (tests) to the console line reader.
+pub fn inject_scancode(scancode: u8) {
+    let _ = scancode_queue().push(scancode);
+}
+
 /// A `Stream` of raw scancodes. Construct once (it initializes the shared queue).
 pub struct ScancodeStream {
     _private: (),
@@ -40,9 +107,8 @@ pub struct ScancodeStream {
 
 impl ScancodeStream {
     pub fn new() -> Self {
-        SCANCODE_QUEUE
-            .try_init_once(|| ArrayQueue::new(SCANCODE_QUEUE_CAPACITY))
-            .expect("ScancodeStream::new must be called only once");
+        // Idempotent: the synchronous `read_line` path may have already initialized the queue.
+        let _ = SCANCODE_QUEUE.try_init_once(|| ArrayQueue::new(SCANCODE_QUEUE_CAPACITY));
         ScancodeStream { _private: () }
     }
 }

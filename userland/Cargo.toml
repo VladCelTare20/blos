@@ -13,6 +13,14 @@ path = "src/rt.rs"
 name = "hello"
 path = "src/bin/hello.rs"
 
+[[bin]]
+name = "sh"
+path = "src/bin/sh.rs"
+
+[[bin]]
+name = "mkfile"
+path = "src/bin/mkfile.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

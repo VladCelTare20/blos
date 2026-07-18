@@ -4,9 +4,17 @@
 
 /// The `hello` program: greets from ring 3 and reports its pid + core.
 pub static HELLO: &[u8] = include_bytes!(env!("USERLAND_HELLO"));
+/// The `sh` program: a userspace shell that reads commands and launches programs.
+pub static SH: &[u8] = include_bytes!(env!("USERLAND_SH"));
+/// The `mkfile` program: writes a file through a syscall.
+pub static MKFILE: &[u8] = include_bytes!(env!("USERLAND_MKFILE"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
-pub const PROGRAMS: &[(&str, &[u8])] = &[("/bin/hello", HELLO)];
+pub const PROGRAMS: &[(&str, &[u8])] = &[
+    ("/bin/hello", HELLO),
+    ("/bin/sh", SH),
+    ("/bin/mkfile", MKFILE),
+];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the
 /// filesystem is up, so programs can be run by path.

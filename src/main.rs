@@ -68,6 +68,20 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let cores = blos::smp::CPUS_ONLINE.load(core::sync::atomic::Ordering::SeqCst);
     boot_log!("SMP: {} / {} cores online", cores, acpi.cpu_apic_ids.len());
 
+    // Bring up the network card, if present.
+    if blos::net::init(
+        &mut mapper,
+        &mut frame_allocator,
+        boot_info.physical_memory_offset,
+    ) {
+        if let Some(m) = blos::net::mac() {
+            println!(
+                "eth0: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            );
+        }
+    }
+
     boot_log!("BlOS: kernel initialized");
     println!("ready — {cores} cores.");
 

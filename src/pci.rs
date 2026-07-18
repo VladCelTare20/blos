@@ -43,7 +43,7 @@ fn config_address(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
 }
 
 /// Read a 32-bit word from a function's configuration space.
-fn config_read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
+pub fn config_read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
     // SAFETY: the standard PCI config mechanism — write the selector, read the data port.
     unsafe {
         let mut addr: Port<u32> = Port::new(CONFIG_ADDRESS);
@@ -51,6 +51,43 @@ fn config_read32(bus: u8, device: u8, function: u8, offset: u8) -> u32 {
         addr.write(config_address(bus, device, function, offset));
         data.read()
     }
+}
+
+/// Write a 32-bit word to a function's configuration space.
+pub fn config_write32(bus: u8, device: u8, function: u8, offset: u8, value: u32) {
+    // SAFETY: standard PCI config mechanism — select the register, then write the data port.
+    unsafe {
+        let mut addr: Port<u32> = Port::new(CONFIG_ADDRESS);
+        let mut data: Port<u32> = Port::new(CONFIG_DATA);
+        addr.write(config_address(bus, device, function, offset));
+        data.write(value);
+    }
+}
+
+impl PciDevice {
+    /// Raw contents of base address register `index` (0..6).
+    pub fn bar(&self, index: u8) -> u32 {
+        config_read32(self.bus, self.device, self.function, 0x10 + index * 4)
+    }
+
+    /// Enable memory-space decoding + bus mastering (DMA) for this device.
+    pub fn enable_bus_master(&self) {
+        let cmd = config_read32(self.bus, self.device, self.function, 0x04);
+        config_write32(
+            self.bus,
+            self.device,
+            self.function,
+            0x04,
+            cmd | (1 << 1) | (1 << 2), // memory space + bus master
+        );
+    }
+}
+
+/// Find the first device matching `vendor_id`/`device_id`, if present.
+pub fn find(vendor_id: u16, device_id: u16) -> Option<PciDevice> {
+    enumerate()
+        .into_iter()
+        .find(|d| d.vendor_id == vendor_id && d.device_id == device_id)
 }
 
 fn read_function(bus: u8, device: u8, function: u8) -> Option<PciDevice> {

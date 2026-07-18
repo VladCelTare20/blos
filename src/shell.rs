@@ -123,6 +123,8 @@ impl Shell {
             "watchdog" => cmd_watchdog(),
             "date" => cmd_date(),
             "lspci" => cmd_lspci(),
+            "ifconfig" => cmd_ifconfig(),
+            "ping" => cmd_ping(args),
             "bench" => cmd_bench(args),
             "pwd" => println!("{}", self.cwd),
             "cd" => self.cmd_cd(args),
@@ -351,6 +353,62 @@ fn cmd_help() {
     println!("  system:  mem  uptime  date  cores  sched  topology  watchdog  lspci  bench [n]");
     println!("  files:   ls [path]   cd [path]   pwd   cat <f>   tree [path]   stat <p>");
     println!("           mkdir <d>   write <f> <text>   rm <path>");
+    println!("  net:     ifconfig   ping [ip]");
+}
+
+fn cmd_ifconfig() {
+    match crate::net::mac() {
+        Some(m) => {
+            let ip = crate::net::OUR_IP;
+            println!(
+                "eth0: {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}  inet {}.{}.{}.{}  link {}",
+                m[0],
+                m[1],
+                m[2],
+                m[3],
+                m[4],
+                m[5],
+                ip[0],
+                ip[1],
+                ip[2],
+                ip[3],
+                if crate::net::link_up() { "up" } else { "down" }
+            );
+        }
+        None => println!("eth0: no NIC"),
+    }
+}
+
+fn cmd_ping(args: &str) {
+    let ip = if args.is_empty() {
+        crate::net::GATEWAY_IP
+    } else {
+        match parse_ipv4(args) {
+            Some(ip) => ip,
+            None => {
+                println!("usage: ping <a.b.c.d>");
+                return;
+            }
+        }
+    };
+    if crate::net::ping(ip) {
+        println!("reply from {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    } else {
+        println!("no reply from {}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]);
+    }
+}
+
+/// Parse a dotted-quad IPv4 address.
+fn parse_ipv4(s: &str) -> Option<[u8; 4]> {
+    let mut out = [0u8; 4];
+    let mut parts = s.trim().split('.');
+    for slot in out.iter_mut() {
+        *slot = parts.next()?.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None; // too many octets
+    }
+    Some(out)
 }
 
 fn cmd_mem() {

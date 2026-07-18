@@ -47,6 +47,15 @@ const USER_STACK_TOP: u64 = 0x0000_00F0_0000_0000;
 const USER_STACK_PAGES: u64 = 16;
 
 static EXIT_CODE: AtomicU64 = AtomicU64::new(0);
+/// The exit code of the most recent preemptible userspace thread to call `exit` (see
+/// [`crate::sched::thread::spawn_user`]). Lets a supervisor observe a thread's result even though
+/// the thread simply terminates rather than returning a value.
+static LAST_USER_EXIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// The exit code recorded by the most recently exited preemptible userspace thread.
+pub fn last_user_exit() -> u64 {
+    LAST_USER_EXIT.load(Ordering::SeqCst)
+}
 /// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
 /// to this many levels of ring-3-within-a-syscall.
 const MAX_NEST: usize = 8;
@@ -284,10 +293,17 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     let ret = match frame.rax {
         SYS_EXIT => {
             EXIT_CODE.store(frame.rdi, Ordering::SeqCst);
-            // Long-jump back to the innermost live `run_at` (this program's launcher).
-            let d = NEST_DEPTH.load(Ordering::SeqCst) - 1;
-            // SAFETY: depth >= 1 while a program runs, and kjmp(d) was populated by run_at.
-            unsafe { blos_longjmp(kjmp(d), 1) };
+            let depth = NEST_DEPTH.load(Ordering::SeqCst);
+            if depth > 0 {
+                // Synchronous (run_at) model: long-jump back to this program's launcher.
+                // SAFETY: depth >= 1 here, and kjmp(depth-1) was populated by run_at.
+                unsafe { blos_longjmp(kjmp(depth - 1), 1) };
+            } else {
+                // Preemptible userspace thread: record the code and terminate the thread. The
+                // scheduler switches to another thread and never returns to this one.
+                LAST_USER_EXIT.store(frame.rdi, Ordering::SeqCst);
+                crate::sched::thread::exit();
+            }
         }
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETPID => 1,
@@ -300,9 +316,9 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     frame.rax = ret;
 }
 
-/// Enter ring 3 at `entry` with stack `user_stack`. Never returns to the caller (the program
-/// leaves ring 3 only via a syscall).
-unsafe fn enter_ring3(entry: u64, user_stack: u64) -> ! {
+/// Enter ring 3 at `entry` with stack `user_stack` and the given RFLAGS. Never returns (the
+/// program leaves ring 3 only via a syscall or, if RFLAGS has IF set, a timer preemption).
+unsafe fn enter_ring3(entry: u64, user_stack: u64, rflags: u64) -> ! {
     let sel = gdt::selectors();
     let cs = sel.user_code.0 as u64;
     let ss = sel.user_data.0 as u64;
@@ -317,13 +333,23 @@ unsafe fn enter_ring3(entry: u64, user_stack: u64) -> ! {
         "iretq",
         ss = in(reg) ss,
         rsp = in(reg) user_stack,
-        // IF clear: this first-cut userspace is non-preemptible (the scheduler has no
-        // notion of user contexts yet); a program leaves ring 3 only through a syscall.
-        rflags = in(reg) 0x002u64,
+        rflags = in(reg) rflags,
         cs = in(reg) cs,
         entry = in(reg) entry,
         options(noreturn),
     );
+}
+
+/// Enter ring 3 **preemptibly** (interrupts enabled): the LAPIC timer can force a context
+/// switch out of this program mid-execution, and the scheduler resumes it later. Used by a
+/// userspace thread ([`crate::sched::thread::spawn_user`]); the scheduler has already installed
+/// this thread's CR3 and privilege (RSP0) stack before calling here. Never returns to the caller.
+///
+/// # Safety
+/// `entry`/`user_stack` must point into the current process's mapped, user-accessible pages.
+pub unsafe fn enter_user_preemptible(entry: u64, user_stack: u64) -> ! {
+    // RFLAGS: reserved bit 1 + IF (0x200) → interrupts enabled in ring 3.
+    enter_ring3(entry, user_stack, 0x202)
 }
 
 /// A loaded, ready-to-run user image.
@@ -347,8 +373,9 @@ pub fn run_at(entry: u64, stack_top: u64) -> u64 {
     // long-jumps back here. kjmp(depth) is a distinct buffer per nesting level.
     let jumped = unsafe { blos_setjmp(kjmp(depth)) };
     if jumped == 0 {
-        // SAFETY: entry/stack come from a validated ELF mapped user-accessible.
-        unsafe { enter_ring3(entry, stack_top) };
+        // SAFETY: entry/stack come from a validated ELF mapped user-accessible. IF clear (0x002)
+        // → this program runs non-preemptibly and leaves ring 3 only through a syscall.
+        unsafe { enter_ring3(entry, stack_top, 0x002) };
     }
     gdt::set_privilege_stack(prev_rsp0);
     NEST_DEPTH.fetch_sub(1, Ordering::SeqCst);
@@ -492,9 +519,12 @@ const MOV_RDI: [u8; 2] = [0x48, 0xBF];
 const MOV_RSI: [u8; 2] = [0x48, 0xBE];
 const MOV_RDX: [u8; 2] = [0x48, 0xBA];
 const MOV_R10: [u8; 2] = [0x49, 0xBA];
+const MOV_RCX: [u8; 2] = [0x48, 0xB9];
 const INT80: [u8; 2] = [0xCD, 0x80];
 const MOV_RDX_RAX: [u8; 3] = [0x48, 0x89, 0xC2]; // mov rdx, rax
 const MOV_RDI_RAX: [u8; 3] = [0x48, 0x89, 0xC7]; // mov rdi, rax
+const DEC_RCX: [u8; 3] = [0x48, 0xFF, 0xC9]; // dec rcx
+const JNZ_BACK5: [u8; 2] = [0x75, 0xFB]; // jnz -5 (back to the dec)
 
 /// Emit `movabs <reg>, imm64` (`opcode` is the register's 2-byte prefix) and return the offset
 /// of the 8-byte immediate, so an address can be patched in once the layout is known.
@@ -586,6 +616,30 @@ pub fn demo_readfile(vaddr: u64, path: &[u8]) -> Vec<u8> {
     code[buf_p2..buf_p2 + 8].copy_from_slice(&buf_addr.to_le_bytes());
     code.extend_from_slice(path);
     code.resize(code.len() + BUF_CAP as usize, 0); // zeroed read buffer, part of the segment
+    wrap_elf(vaddr, &code)
+}
+
+/// A program that spins a busy countdown loop of `iterations` in ring 3 — making **no**
+/// syscalls, so it can only leave ring 3 by being preempted — then prints `msg` and exits with
+/// `exit_code`. Used to prove preemptible userspace: a co-scheduled thread makes progress only if
+/// the timer forces this spinner off the CPU.
+pub fn demo_spin(vaddr: u64, iterations: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
+    let mut code = Vec::new();
+    emit_movabs(&mut code, MOV_RCX, iterations); // rcx = iterations
+    code.extend_from_slice(&DEC_RCX); // loop: dec rcx
+    code.extend_from_slice(&JNZ_BACK5); //       jnz loop
+    emit_movabs(&mut code, MOV_RAX, SYS_WRITE);
+    emit_movabs(&mut code, MOV_RDI, 1);
+    let msg_patch = emit_movabs(&mut code, MOV_RSI, 0);
+    emit_movabs(&mut code, MOV_RDX, msg.len() as u64);
+    code.extend_from_slice(&INT80);
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
+    emit_movabs(&mut code, MOV_RDI, exit_code as u64);
+    code.extend_from_slice(&INT80);
+
+    let msg_addr = vaddr + code.len() as u64;
+    code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
+    code.extend_from_slice(msg);
     wrap_elf(vaddr, &code)
 }
 

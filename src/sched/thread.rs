@@ -24,6 +24,9 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts;
+use x86_64::registers::control::{Cr3, Cr3Flags};
+use x86_64::structures::paging::PhysFrame;
+use x86_64::{PhysAddr, VirtAddr};
 
 const THREAD_STACK_SIZE: usize = 64 * 1024;
 const MAX_APIC: usize = 256;
@@ -55,6 +58,11 @@ pub const DEFAULT_WEIGHT: u32 = 100;
 fn rdtsc() -> u64 {
     // SAFETY: RDTSC only reads the cycle counter.
     unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// The physical address of the currently active top-level page table (CR3).
+fn current_cr3() -> u64 {
+    Cr3::read().0.start_address().as_u64()
 }
 
 core::arch::global_asm!(
@@ -182,6 +190,15 @@ struct Slot {
     weight: u32,
     /// Scheduling class (precedence over vruntime).
     class: SchedClass,
+    /// CR3 (top-level page table) to load when scheduling this thread — the kernel table for
+    /// kernel threads, a process's private table for a userspace thread.
+    cr3: u64,
+    /// Privilege stack (RSP0) to install for this thread, or 0. Nonzero only for userspace
+    /// threads: it is the kernel stack a ring-3 → ring-0 trap (syscall or timer) lands on.
+    kstack_top: u64,
+    /// For a userspace thread, its `(ring-3 entry, user stack)`; `None` for kernel threads. The
+    /// generic userspace trampoline reads this to know which program to drop into ring 3.
+    user: Option<(u64, u64)>,
 }
 
 impl Slot {
@@ -248,6 +265,9 @@ pub fn init_current() {
                 vruntime: 0,
                 weight: DEFAULT_WEIGHT,
                 class: SchedClass::Fair,
+                cr3: current_cr3(),
+                kstack_top: 0,
+                user: None,
             }],
             current: 0,
             last_tsc: rdtsc(),
@@ -267,7 +287,66 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
         vruntime,
         weight: weight.max(1),
         class,
+        // Kernel threads run in the kernel address space and never trap from ring 3.
+        cr3: current_cr3(),
+        kstack_top: 0,
+        user: None,
     });
+}
+
+/// The generic entry point for a userspace thread. It runs once, at the thread's first
+/// scheduling: the scheduler has already installed this thread's CR3 and privilege (RSP0) stack,
+/// so all that's left is to read the program's entry/stack from our slot and drop into ring 3
+/// **preemptibly**. From then on the timer can switch us out and back; `SYS_EXIT` ends the thread.
+extern "C" fn user_thread_entry() -> ! {
+    let info = interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_ref()
+            .and_then(|s| s.slots[s.current].user)
+    });
+    match info {
+        // SAFETY: entry/stack were validated when the process was loaded, and belong to the
+        // address space whose CR3 the scheduler installed for this thread.
+        Some((entry, user_stack)) => unsafe {
+            crate::user::enter_user_preemptible(entry, user_stack)
+        },
+        None => exit(),
+    }
+}
+
+/// Append a userspace thread: a kernel thread whose entry drops into ring 3 running the program
+/// at `entry`/`user_stack` under the address space rooted at `cr3`. Its own kernel stack is its
+/// privilege (RSP0) stack for syscalls and preemption.
+fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) {
+    let (rsp, stack) = new_stack(user_thread_entry);
+    let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
+    let vruntime = s.min_vruntime();
+    s.slots.push(Slot {
+        rsp,
+        _stack: Some(stack),
+        finished: false,
+        vruntime,
+        weight: DEFAULT_WEIGHT,
+        class: SchedClass::Fair,
+        cr3,
+        kstack_top,
+        user: Some((entry, user_stack)),
+    });
+}
+
+/// Spawn a preemptible **userspace** thread on the calling core: it runs the program at
+/// `entry`/`user_stack` in ring 3 under the page table rooted at `cr3`, time-sliced against every
+/// other thread. Userspace threads stay on the core they were spawned on (their RSP0 lives in
+/// that core's TSS). Prefer [`crate::process::Process::spawn`].
+pub fn spawn_user(cr3: u64, entry: u64, user_stack: u64) {
+    // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`).
+    interrupts::without_interrupts(|| {
+        if let Some(s) = this_sched().lock().as_mut() {
+            add_user_thread(s, cr3, entry, user_stack);
+        }
+    });
+    crate::apic::timer_rearm();
 }
 
 /// Turn on timer-driven preemption (global; cores with no scheduler yet are unaffected).
@@ -358,11 +437,11 @@ fn move_thread(from: usize, to: usize) -> bool {
         };
         let cur = from_s.current;
         let releasing = RELEASING[from].load(Ordering::Acquire);
-        let Some(j) =
-            from_s.slots.iter().enumerate().position(|(i, sl)| {
-                i != cur && i != releasing && !sl.finished && sl._stack.is_some()
-            })
-        else {
+        let Some(j) = from_s.slots.iter().enumerate().position(|(i, sl)| {
+            // Only kernel threads (kstack_top == 0) migrate: a userspace thread's RSP0 lives in
+            // its origin core's TSS, so it stays put.
+            i != cur && i != releasing && !sl.finished && sl._stack.is_some() && sl.kstack_top == 0
+        }) else {
             return false;
         };
         // Detach from the source (tombstone the slot) and attach to the target at a fair-share
@@ -371,6 +450,7 @@ fn move_thread(from: usize, to: usize) -> bool {
         let rsp = from_s.slots[j].rsp;
         let weight = from_s.slots[j].weight;
         let class = from_s.slots[j].class;
+        let cr3 = from_s.slots[j].cr3;
         from_s.slots[j].finished = true;
         let vruntime = to_s.min_vruntime();
         to_s.slots.push(Slot {
@@ -380,6 +460,9 @@ fn move_thread(from: usize, to: usize) -> bool {
             vruntime,
             weight,
             class,
+            cr3,
+            kstack_top: 0,
+            user: None,
         });
         true
     })
@@ -506,7 +589,13 @@ pub fn yield_now() {
                             }
                         }
                         s.current = nxt;
-                        Some((&mut s.slots[cur].rsp as *mut u64, s.slots[nxt].rsp, cur))
+                        Some((
+                            &mut s.slots[cur].rsp as *mut u64,
+                            s.slots[nxt].rsp,
+                            cur,
+                            s.slots[nxt].cr3,
+                            s.slots[nxt].kstack_top,
+                        ))
                     }
                     // `cur` is still the lowest-vruntime runnable thread — keep running it.
                     _ => None,
@@ -516,9 +605,23 @@ pub fn yield_now() {
         }
     };
 
-    if let Some((prev, next, cur)) = choice {
+    if let Some((prev, next, cur, next_cr3, next_kstack)) = choice {
         let core = apic::local::id() as usize;
         SWITCHES[core].fetch_add(1, Ordering::Relaxed);
+        // Install the incoming thread's privilege stack (RSP0) and address space (CR3) before
+        // switching. Both the outgoing and incoming *kernel* stacks are heap allocations mapped
+        // by every address space (shared kernel entries), so the CR3 load is safe to do here,
+        // before we run on the incoming stack. For kernel-only workloads next_kstack is 0 and
+        // next_cr3 equals the current CR3, so this is a no-op (no RSP0 write, no TLB flush).
+        if next_kstack != 0 {
+            crate::gdt::set_privilege_stack(VirtAddr::new(next_kstack));
+        }
+        if next_cr3 != current_cr3() {
+            let frame = PhysFrame::containing_address(PhysAddr::new(next_cr3));
+            // SAFETY: next_cr3 is a valid L4 table (the kernel table or a process table that
+            // clones all kernel entries), so kernel code/stacks/heap stay mapped across the load.
+            unsafe { Cr3::write(frame, Cr3Flags::empty()) };
+        }
         // Mark the outgoing slot as mid-save so a migrator on another core won't touch it
         // until its context is fully saved. The thread we switch *to* clears the marker.
         RELEASING[core].store(cur, Ordering::Release);

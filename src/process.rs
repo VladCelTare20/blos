@@ -76,6 +76,23 @@ pub struct Process {
 }
 
 impl Process {
+    /// Physical address of this process's top-level page table (its CR3 value).
+    pub fn cr3(&self) -> u64 {
+        self.address_space.l4_frame.start_address().as_u64()
+    }
+
+    /// The initial user stack pointer for this process.
+    pub fn stack_top(&self) -> u64 {
+        self.stack_top
+    }
+
+    /// Hand this process to the scheduler as a preemptible userspace thread on the calling core.
+    /// The process's page table + entry are captured; because the boot frame allocator never
+    /// frees, the address space stays valid even after this `Process` value is dropped.
+    pub fn spawn(self) {
+        crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top);
+    }
+
     /// Load an ELF into a fresh, isolated address space.
     pub fn load(
         elf: &[u8],

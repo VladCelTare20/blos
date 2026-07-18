@@ -5,7 +5,7 @@
 //! keyboard scancode stream and runs as an async task on the executor.
 
 use crate::task::keyboard::ScancodeStream;
-use crate::{allocator, interrupts, print, println, vga_buffer};
+use crate::{allocator, print, println, vga_buffer};
 use alloc::string::String;
 use futures_util::stream::StreamExt;
 use pc_keyboard::{layouts, DecodedKey, HandleControl, Keyboard, ScancodeSet1};
@@ -154,9 +154,6 @@ fn cmd_sched() {
     }
 }
 
-/// Completion counter for the `bench` command.
-static BENCH_DONE: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
 /// Read the timestamp counter — a real, core-count-independent wall-clock (unlike the
 /// per-core timer tick, whose global rate scales with the number of cores).
 #[inline]
@@ -166,30 +163,33 @@ fn rdtsc() -> u64 {
 }
 
 fn cmd_bench(args: &str) {
+    use crate::sched::wait_group::WaitGroup;
+    use alloc::sync::Arc;
     use core::sync::atomic::Ordering;
     let n: usize = args.trim().parse().unwrap_or(4000);
     let iters: u64 = 200_000;
 
-    BENCH_DONE.store(0, Ordering::SeqCst);
     let start = rdtsc();
+    let wg = Arc::new(WaitGroup::new(n));
 
-    // Compute-bound tasks; the runtime spreads them across every core.
+    // Compute-bound tasks; the runtime spreads them across every core. Each signals the
+    // wait-group as it finishes.
     for _ in 0..n {
+        let wg = wg.clone();
         crate::sched::runtime::spawn(async move {
             let mut acc: u64 = 0;
             for i in 0..iters {
                 acc = acc.wrapping_add(i).wrapping_mul(0x9E37_79B1);
             }
             core::hint::black_box(acc);
-            BENCH_DONE.fetch_add(1, Ordering::Relaxed);
+            wg.done();
         });
     }
 
-    // Reporter task: waits (cooperatively) for all tasks, then prints the elapsed ticks.
+    // Reporter task: sleeps until the last compute task wakes the wait-group (no busy
+    // polling), then prints the elapsed cycles.
     crate::sched::runtime::spawn(async move {
-        while BENCH_DONE.load(Ordering::SeqCst) < n {
-            crate::sched::runtime::yield_now().await;
-        }
+        wg.wait().await;
         let mcycles = rdtsc().wrapping_sub(start) / 1_000_000;
         let cores = crate::smp::CPUS_ONLINE.load(Ordering::SeqCst);
         println!("bench: {n} tasks x {iters} iters on {cores} cores = {mcycles} Mcycles");
@@ -200,9 +200,13 @@ fn cmd_bench(args: &str) {
 }
 
 fn cmd_uptime() {
-    use core::sync::atomic::Ordering;
-    let ticks = interrupts::TICKS.load(Ordering::Relaxed);
-    println!("uptime: {ticks} LAPIC timer ticks");
+    let secs = crate::apic::uptime_seconds();
+    let hz = crate::apic::tsc_hz();
+    println!(
+        "uptime: {secs} s  (TSC {} MHz, {} Hz scheduler tick/core)",
+        hz / 1_000_000,
+        1000
+    );
 }
 
 #[cfg(test)]

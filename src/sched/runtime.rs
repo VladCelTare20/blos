@@ -16,8 +16,15 @@ use core::future::Future;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::task::Poll;
 
-static INJECTOR: Injector = Injector::new();
+/// Lock-free ring capacity before the injector spills to its overflow deque.
+const INJECTOR_CAPACITY: usize = 1 << 14;
+
+static INJECTOR: OnceCell<Injector> = OnceCell::uninit();
 static STEALERS: OnceCell<Vec<Stealer>> = OnceCell::uninit();
+
+fn injector() -> &'static Injector {
+    INJECTOR.try_get().expect("runtime not initialized")
+}
 static PARKED: OnceCell<Vec<AtomicBool>> = OnceCell::uninit();
 /// `cpu_index -> apic_id`, for directing wake IPIs.
 static APIC_IDS: OnceCell<Vec<u8>> = OnceCell::uninit();
@@ -33,6 +40,7 @@ pub fn init(apic_ids: &[u8]) -> Vec<deque::Worker> {
         workers.push(worker);
         stealers.push(stealer);
     }
+    INJECTOR.init_once(|| Injector::with_capacity(INJECTOR_CAPACITY));
     STEALERS.init_once(|| stealers);
     PARKED.init_once(|| (0..n).map(|_| AtomicBool::new(false)).collect());
     APIC_IDS.init_once(|| apic_ids.to_vec());
@@ -105,11 +113,16 @@ pub fn schedule(task: Arc<Task>) {
 
 /// Push a task handle onto a run queue (the current core's deque, else the injector) and
 /// wake a parked core to pick it up.
+/// If a core's local deque already holds this many tasks, place new work on the injector
+/// instead so idle cores pick it up — proactive load spreading rather than piling on.
+const SPREAD_THRESHOLD: usize = 128;
+
 fn enqueue(task: Arc<Task>) {
     let handle = task::into_handle(task);
-    let pushed = percpu::current().is_some_and(|cpu| cpu.run_queue.push(handle));
+    let pushed = percpu::current()
+        .is_some_and(|cpu| cpu.run_queue.len() < SPREAD_THRESHOLD && cpu.run_queue.push(handle));
     if !pushed {
-        INJECTOR.push(handle);
+        injector().push(handle);
     }
     wake_one_idle();
 }
@@ -154,8 +167,10 @@ fn steal(_cpu_index: usize) -> Option<usize> {
         return None;
     }
     let cpu = percpu::this_cpu();
-    // Try up to `n` bandit-chosen victims, learning from each outcome.
-    for _ in 0..n {
+    // The self-tuning budget: try few victims when the machine is balanced, more when
+    // steals are paying off. Each attempt targets a bandit-chosen victim.
+    let budget = cpu.local.lock().tuner.victim_budget(n).max(1);
+    for _ in 0..budget {
         let victim = cpu.local.lock().bandit.choose_victim()?;
         let stolen = loop {
             match stealers[victim].steal() {
@@ -166,6 +181,7 @@ fn steal(_cpu_index: usize) -> Option<usize> {
         };
         let mut local = cpu.local.lock();
         local.bandit.record(victim, stolen.is_some());
+        local.tuner.record(stolen.is_some());
         if stolen.is_some() {
             local.stats.steals += 1;
             return stolen;
@@ -181,7 +197,7 @@ fn next_task(cpu_index: usize) -> Option<Arc<Task>> {
         .run_queue
         .pop()
         .or_else(|| steal(cpu_index))
-        .or_else(|| INJECTOR.pop())?;
+        .or_else(|| injector().pop())?;
     // SAFETY: every handle in a run queue came from `task::into_handle` exactly once.
     Some(unsafe { task::from_handle(handle) })
 }
@@ -224,7 +240,7 @@ pub fn stats() -> alloc::vec::Vec<(usize, u32, SchedStats)> {
 /// Whether this core could make progress (used for the race-free park re-check).
 /// Non-destructive — must never consume a task.
 fn has_work(cpu_index: usize) -> bool {
-    if !INJECTOR.is_empty() {
+    if !injector().is_empty() {
         return true;
     }
     if let Ok(stealers) = STEALERS.try_get() {
@@ -249,11 +265,18 @@ fn wake_one_idle() {
     }
 }
 
-/// Run this core's scheduler loop forever.
+/// Run this core's scheduler loop forever. The loop is thread 0 (the async executor) of a
+/// per-core preemptive thread scheduler: when there are no async tasks it yields to any
+/// runnable compute thread (spawned via [`super::thread::spawn`]), and only parks when the
+/// core is truly idle. The LAPIC timer preempts between threads, so CPU-bound threads are
+/// time-sliced while async work still makes progress.
 pub fn run(cpu_index: usize) -> ! {
+    super::thread::init_current();
+    super::thread::enable_preemption();
     loop {
         match next_task(cpu_index) {
             Some(task) => run_task(task, cpu_index),
+            None if super::thread::has_other_ready() => super::thread::yield_now(),
             None => park(cpu_index),
         }
     }

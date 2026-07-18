@@ -19,6 +19,7 @@ pub const PIC_2_OFFSET: u8 = PIC_1_OFFSET + 8;
 
 /// Virtual address at which the kernel heap begins.
 pub const HEAP_START: usize = 0x_4444_4444_0000;
-/// Kernel heap size in bytes. Sized for many cores' per-CPU stacks/tables plus the
-/// scheduler's task allocations.
-pub const HEAP_SIZE: usize = 4 * 1024 * 1024;
+/// Kernel heap size in bytes. Sized for many cores' per-CPU stacks/tables, preemptive
+/// thread stacks, and the scheduler's task allocations. (Cheap now the frame allocator
+/// is O(1).)
+pub const HEAP_SIZE: usize = 16 * 1024 * 1024;

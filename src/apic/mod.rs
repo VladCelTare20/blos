@@ -8,16 +8,79 @@ pub mod local;
 use crate::acpi::AcpiInfo;
 use crate::interrupts::{KEYBOARD_VECTOR, SPURIOUS_VECTOR, TIMER_VECTOR};
 use crate::memory;
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use x86_64::structures::paging::{FrameAllocator, OffsetPageTable, Size4KiB};
 
 /// Virtual addresses the LAPIC / IO-APIC MMIO pages are mapped to (device MMIO window).
 const LAPIC_VIRT: u64 = 0x0000_6000_0000_0000;
 const IOAPIC_VIRT: u64 = 0x0000_6000_0000_1000;
 
-/// LAPIC-timer initial count (divide-by-16). Uncalibrated but gives a steady tick.
-const TIMER_INITIAL_COUNT: u32 = 1_000_000;
+/// Target scheduler-tick / preemption frequency, per core.
+const SCHED_HZ: u32 = 1000;
+
+/// Calibrated LAPIC-timer initial count for one scheduler period (BSP-measured, shared by
+/// all cores since their timers share the bus clock). Falls back to a safe default.
+static CALIBRATED_COUNT: AtomicU32 = AtomicU32::new(1_000_000);
+/// Calibrated TSC frequency (ticks/second); 0 until calibrated. For wall-clock time.
+static TSC_HZ: AtomicU64 = AtomicU64::new(0);
+/// TSC value captured at calibration, used as the uptime origin.
+static BOOT_TSC: AtomicU64 = AtomicU64::new(0);
 
 pub use local::eoi;
+
+fn rdtsc() -> u64 {
+    // SAFETY: RDTSC only reads the cycle counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+
+/// TSC ticks per second (0 until calibrated) — the wall-clock reference for uptime.
+pub fn tsc_hz() -> u64 {
+    TSC_HZ.load(Ordering::Relaxed)
+}
+
+/// Seconds since calibration, from the calibrated TSC (0 if not yet calibrated).
+pub fn uptime_seconds() -> u64 {
+    let hz = TSC_HZ.load(Ordering::Relaxed);
+    if hz == 0 {
+        return 0;
+    }
+    rdtsc().wrapping_sub(BOOT_TSC.load(Ordering::Relaxed)) / hz
+}
+
+/// Calibrate the LAPIC timer and TSC against the PIT (channel 2, polled). BSP only, run
+/// before interrupts are enabled. Stores the per-period LAPIC count + the TSC frequency.
+fn calibrate() {
+    use x86_64::instructions::port::Port;
+    const PIT_HZ: u32 = 1_193_182;
+    const MS: u32 = 10;
+    let pit_count: u16 = ((PIT_HZ / 1000) * MS) as u16;
+
+    // SAFETY: standard PIT channel-2 one-shot programming, polled via port 0x61 bit 5.
+    let (lapic_ticks, tsc_ticks) = unsafe {
+        let mut port61: Port<u8> = Port::new(0x61);
+        let v = (port61.read() & 0xFC) | 0x01; // gate on, speaker off
+        port61.write(v);
+        Port::<u8>::new(0x43).write(0b1011_0000); // ch2, lo/hi, mode 0, binary
+        let mut ch2: Port<u8> = Port::new(0x42);
+        ch2.write((pit_count & 0xFF) as u8);
+        ch2.write((pit_count >> 8) as u8);
+        let v = port61.read() & 0xFE; // restart counter: toggle gate low then high
+        port61.write(v);
+        port61.write(v | 0x01);
+
+        local::start_calibration_countdown();
+        let tsc_start = rdtsc();
+        while port61.read() & 0x20 == 0 {} // wait for terminal count (OUT2 high)
+        let lapic_end = local::timer_current();
+        let tsc_end = rdtsc();
+        (u32::MAX - lapic_end, tsc_end - tsc_start)
+    };
+
+    let count = (lapic_ticks / MS) * (1000 / SCHED_HZ);
+    CALIBRATED_COUNT.store(count.max(1), Ordering::SeqCst);
+    TSC_HZ.store(tsc_ticks * (1000 / MS) as u64, Ordering::SeqCst);
+    BOOT_TSC.store(rdtsc(), Ordering::SeqCst);
+}
 
 /// Bring up the APIC on the bootstrap processor: map the MMIO pages, retire the 8259 PIC,
 /// enable the LAPIC, route the keyboard through the IO-APIC, and start the LAPIC timer.
@@ -31,6 +94,9 @@ pub fn init(
     memory::map_mmio(mapper, frame_allocator, acpi.io_apic_addr, IOAPIC_VIRT);
     local::set_base(LAPIC_VIRT);
     io_apic::set_base(IOAPIC_VIRT);
+    // Switch to x2APIC (MSR access) if the CPU supports it; otherwise stay on the mapped
+    // xAPIC page. Every later register access is routed by whichever mode this selects.
+    local::init_mode();
 
     // Remap the legacy PIC clear of the exception vectors, then fully mask it so only the
     // APIC delivers interrupts from here on.
@@ -43,11 +109,15 @@ pub fn init(
 
     local::enable(SPURIOUS_VECTOR);
     io_apic::set_irq(1, KEYBOARD_VECTOR, local::id() as u8);
-    local::start_timer(TIMER_VECTOR, TIMER_INITIAL_COUNT);
+    calibrate();
+    local::start_timer(TIMER_VECTOR, CALIBRATED_COUNT.load(Ordering::SeqCst));
 }
 
-/// Enable the LAPIC on an Application Processor and start its timer (Stage 1+).
+/// Enable the LAPIC on an Application Processor and start its timer using the
+/// BSP-calibrated count.
 pub fn init_ap() {
+    // x2APIC mode is per-core hardware state, so each AP must enable it on itself.
+    local::init_mode();
     local::enable(SPURIOUS_VECTOR);
-    local::start_timer(TIMER_VECTOR, TIMER_INITIAL_COUNT);
+    local::start_timer(TIMER_VECTOR, CALIBRATED_COUNT.load(Ordering::SeqCst));
 }

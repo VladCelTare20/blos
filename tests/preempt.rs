@@ -43,7 +43,9 @@ fn main(boot_info: &'static BootInfo) -> ! {
     x86_64::instructions::interrupts::enable();
 
     // Round-robin over [main, hog, worker], preempted by the LAPIC timer.
-    sched::thread::init(&[hog, worker]);
+    sched::thread::init_current();
+    sched::thread::spawn(hog);
+    sched::thread::spawn(worker);
     sched::thread::enable_preemption();
 
     let counter_start = COUNTER.load(Ordering::Relaxed);

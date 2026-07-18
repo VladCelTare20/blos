@@ -1,9 +1,21 @@
-//! Preemptible kernel threads.
+//! Preemptible kernel threads, one scheduler per core.
 //!
-//! A [`Thread`] owns a stack and a saved `rsp`. [`switch`] swaps callee-saved registers +
-//! `rsp` between two contexts — the classic cooperative context switch. [`yield_now`]
-//! round-robins between the initial context and all spawned threads; Stage 4.2 drives the
-//! same switch from the LAPIC timer to preempt non-yielding threads.
+//! Each core round-robins a set of threads, preempted by the LAPIC timer. The async
+//! work-stealing executor runs as thread 0 (the boot context); [`spawn`] adds CPU-bound
+//! threads that the timer time-slices against it — so a compute thread that never yields
+//! is still fairly scheduled while the async runtime keeps making progress.
+//!
+//! The context switch saves/restores callee-saved registers **and RFLAGS**, so each
+//! thread's interrupt-enable flag travels with it (a preempted thread resumes with
+//! interrupts on; a fresh thread starts preemptible). Scheduler state is per-APIC-ID, so
+//! cores never touch each other's threads.
+//!
+//! **Locking invariant:** a core's `SCHED` mutex is taken from both thread context and the
+//! timer IRQ (`on_timer_tick` → `yield_now`). Because it is a non-reentrant spinlock, every
+//! non-IRQ acquisition of the *calling core's* SCHED must hold interrupts off for the whole
+//! critical section — otherwise a tick landing mid-section re-enters `yield_now` and
+//! self-deadlocks the core. `yield_now` disables interrupts itself; the others use
+//! `without_interrupts`.
 
 use crate::apic;
 use alloc::boxed::Box;
@@ -11,40 +23,24 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, Ordering};
 use spin::Mutex;
+use x86_64::instructions::interrupts;
 
-const THREAD_STACK_SIZE: usize = 32 * 1024;
+const THREAD_STACK_SIZE: usize = 64 * 1024;
+const MAX_APIC: usize = 256;
+const RFLAGS_IF: u64 = 0x202; // reserved bit 1 + IF (bit 9)
 
-/// A kernel thread: its own stack plus the saved stack pointer to resume at.
-pub struct Thread {
-    _stack: Box<[u8]>,
-    rsp: u64,
-}
+/// Default scheduling weight (priority). Higher weight → larger CPU share.
+pub const DEFAULT_WEIGHT: u32 = 100;
 
-impl Thread {
-    /// Create a thread whose first run enters `entry` on a fresh stack, with interrupts
-    /// enabled (so it is itself preemptible).
-    pub fn new(entry: extern "C" fn() -> !) -> Thread {
-        const RFLAGS_IF: u64 = 0x202; // reserved bit 1 + IF (bit 9)
-        let stack = vec![0u8; THREAD_STACK_SIZE].into_boxed_slice();
-        let top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
-        // Initial frame consumed by the first `switch` into this thread (pop order):
-        // 6 zeroed callee-saved slots, then RFLAGS (popfq), then `entry` (the `ret` target).
-        // SAFETY: both writes land within the freshly allocated, aligned stack.
-        unsafe {
-            ((top - 8) as *mut u64).write(entry as *const () as u64);
-            ((top - 16) as *mut u64).write(RFLAGS_IF);
-        }
-        Thread {
-            _stack: stack,
-            rsp: top - 16 - 6 * 8,
-        }
-    }
+fn rdtsc() -> u64 {
+    // SAFETY: RDTSC only reads the cycle counter.
+    unsafe { core::arch::x86_64::_rdtsc() }
 }
 
 core::arch::global_asm!(
     ".global blos_context_switch",
     "blos_context_switch:", // rdi = *mut u64 (save prev rsp), rsi = next rsp
-    "  pushfq",             // save RFLAGS (incl. the interrupt-enable flag) with the context
+    "  pushfq",
     "  push rbx",
     "  push rbp",
     "  push r12",
@@ -59,7 +55,7 @@ core::arch::global_asm!(
     "  pop r12",
     "  pop rbp",
     "  pop rbx",
-    "  popfq", // restore the resumed context's RFLAGS (so its IF travels with it)
+    "  popfq",
     "  ret",
 );
 
@@ -70,47 +66,148 @@ extern "C" {
 /// Save the current context's `rsp` into `*prev` and resume `next`.
 ///
 /// # Safety
-/// `prev` must point at a live save slot and `next` must be a valid saved `rsp` produced
-/// by a prior switch or [`Thread::new`].
-pub unsafe fn switch(prev: *mut u64, next: u64) {
+/// `prev` must point at a live save slot and `next` a valid saved `rsp`.
+unsafe fn switch(prev: *mut u64, next: u64) {
     blos_context_switch(prev, next);
 }
 
-struct Contexts {
-    /// Saved `rsp` per context; index 0 is the bootstrap/initial context.
-    rsps: Vec<u64>,
-    current: usize,
-}
-
-const MAX_APIC: usize = 256;
-
-/// Per-core thread scheduler state, indexed by APIC ID — each core mutates only its own
-/// entry, so timer-driven preemption is sound even across cores (no shared `current`/stacks).
-static CONTEXTS: [Mutex<Option<Contexts>>; MAX_APIC] = [const { Mutex::new(None) }; MAX_APIC];
-
-/// This core's thread scheduler slot.
-fn this_ctx() -> &'static Mutex<Option<Contexts>> {
-    &CONTEXTS[apic::local::id() as usize]
-}
-
-/// Install a cooperative round-robin over the initial context plus `entries`, for the
-/// calling core.
-pub fn init(entries: &[extern "C" fn() -> !]) {
-    let mut rsps = vec![0u64]; // slot 0: the initial context (filled on first switch)
-    for &entry in entries {
-        let thread = Thread::new(entry);
-        rsps.push(thread.rsp);
-        core::mem::forget(thread); // leak the stack so it outlives the thread scheduler
+/// Build a fresh thread stack that enters `entry` (interrupts enabled). Returns the initial
+/// `rsp` and the owning stack allocation.
+fn new_stack(entry: extern "C" fn() -> !) -> (u64, Box<[u8]>) {
+    let stack = vec![0u8; THREAD_STACK_SIZE].into_boxed_slice();
+    let top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
+    // Frame the first switch pops (in order): 6 zeroed callee-saved, RFLAGS, then `entry`.
+    // SAFETY: both writes land inside the freshly allocated, aligned stack.
+    unsafe {
+        ((top - 8) as *mut u64).write(entry as *const () as u64);
+        ((top - 16) as *mut u64).write(RFLAGS_IF);
     }
-    *this_ctx().lock() = Some(Contexts { rsps, current: 0 });
+    (top - 16 - 6 * 8, stack)
 }
 
-/// Whether timer-driven preemption is active on this core.
+/// One schedulable context. Slot 0 is the boot context (no owned stack).
+struct Slot {
+    rsp: u64,
+    _stack: Option<Box<[u8]>>,
+    finished: bool,
+    /// Weighted accumulated runtime; the scheduler always runs the lowest (fair share).
+    vruntime: u64,
+    /// Scheduling weight (priority): higher → smaller vruntime charge → more CPU.
+    weight: u32,
+}
+
+struct Scheduler {
+    /// Push-only (finished slots become tombstones) so indices — and `current` — stay stable.
+    slots: Vec<Slot>,
+    current: usize,
+    /// TSC at the moment the current thread was scheduled — for real-runtime accounting.
+    last_tsc: u64,
+}
+
+impl Scheduler {
+    /// Lowest vruntime among runnable (non-finished) threads — the fair-share baseline for
+    /// a newly spawned thread so it neither starves others nor is starved.
+    fn min_vruntime(&self) -> u64 {
+        self.slots
+            .iter()
+            .filter(|s| !s.finished)
+            .map(|s| s.vruntime)
+            .min()
+            .unwrap_or(0)
+    }
+}
+
+static SCHED: [Mutex<Option<Scheduler>>; MAX_APIC] = [const { Mutex::new(None) }; MAX_APIC];
 static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
 
-/// Turn on timer-driven preemption (after [`init`]).
+fn this_sched() -> &'static Mutex<Option<Scheduler>> {
+    &SCHED[apic::local::id() as usize]
+}
+
+/// Register the calling context as this core's thread 0 (the async executor). Call once
+/// per core before spawning threads or enabling preemption.
+pub fn init_current() {
+    // Interrupts off around the lock: the timer IRQ also locks this core's SCHED (via
+    // `on_timer_tick` → `yield_now`), and preemption may already be enabled by another core.
+    interrupts::without_interrupts(|| {
+        *this_sched().lock() = Some(Scheduler {
+            slots: vec![Slot {
+                rsp: 0,
+                _stack: None,
+                finished: false,
+                vruntime: 0,
+                weight: DEFAULT_WEIGHT,
+            }],
+            current: 0,
+            last_tsc: rdtsc(),
+        });
+    });
+}
+
+/// Append a thread to a scheduler with the given weight, placing its vruntime at the
+/// runnable minimum so it starts fair.
+fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32) {
+    let (rsp, stack) = new_stack(entry);
+    let vruntime = s.min_vruntime();
+    s.slots.push(Slot {
+        rsp,
+        _stack: Some(stack),
+        finished: false,
+        vruntime,
+        weight: weight.max(1),
+    });
+}
+
+/// Turn on timer-driven preemption (global; cores with no scheduler yet are unaffected).
 pub fn enable_preemption() {
     PREEMPT_ENABLED.store(true, Ordering::SeqCst);
+}
+
+/// Spawn a preemptible thread on the calling core with default priority.
+pub fn spawn(entry: extern "C" fn() -> !) {
+    spawn_prio(entry, DEFAULT_WEIGHT);
+}
+
+/// Spawn a preemptible thread on the calling core with an explicit weight (priority):
+/// higher weight ⇒ larger CPU share.
+pub fn spawn_prio(entry: extern "C" fn() -> !, weight: u32) {
+    // Interrupts off: the timer IRQ locks this same SCHED, so a tick landing mid-critical-
+    // section would re-enter `yield_now` and self-deadlock the non-reentrant mutex.
+    interrupts::without_interrupts(|| {
+        let mut guard = this_sched().lock();
+        if let Some(s) = guard.as_mut() {
+            add_thread(s, entry, weight);
+        }
+    });
+}
+
+/// Spawn a preemptible thread on the core with APIC ID `apic_id` (to spread compute work
+/// across cores). The target core picks it up on its next timer tick / idle check.
+pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
+    // Interrupts off so that if `apic_id` is the calling core, its own timer IRQ can't
+    // re-enter `yield_now` while we hold the lock (harmless for a remote core).
+    interrupts::without_interrupts(|| {
+        let mut guard = SCHED[apic_id as usize].lock();
+        if let Some(s) = guard.as_mut() {
+            add_thread(s, entry, DEFAULT_WEIGHT);
+        }
+    });
+}
+
+/// Whether this core has a runnable thread other than the current one — the async idle
+/// loop uses this to decide whether to yield to a compute thread or park.
+pub fn has_other_ready() -> bool {
+    // Interrupts off: this runs in the idle loop with interrupts enabled, and the timer IRQ
+    // locks the same SCHED — without this guard a tick in the lock window self-deadlocks.
+    interrupts::without_interrupts(|| {
+        let guard = this_sched().lock();
+        guard.as_ref().is_some_and(|s| {
+            s.slots
+                .iter()
+                .enumerate()
+                .any(|(i, slot)| i != s.current && !slot.finished)
+        })
+    })
 }
 
 /// Called from the LAPIC timer handler: if preemption is on, reschedule.
@@ -120,32 +217,58 @@ pub fn on_timer_tick() {
     }
 }
 
-/// Yield to the next context in the round-robin. Interrupt-safe: the CONTEXTS access and
-/// the switch run with interrupts disabled, and the switch itself carries each context's
-/// interrupt-enable flag (via `pushfq`/`popfq`), so the resumed context runs with its own
-/// IF — a freshly created thread starts preemptible.
+/// Switch to the next runnable thread on this core (round-robin), if any. Interrupt-safe;
+/// the switch carries each context's IF.
 pub fn yield_now() {
-    use x86_64::instructions::interrupts;
-
     let was_enabled = interrupts::are_enabled();
     interrupts::disable();
 
     let choice = {
-        let mut guard = this_ctx().lock();
+        let mut guard = this_sched().lock();
         match guard.as_mut() {
-            Some(ctx) if ctx.rsps.len() >= 2 => {
-                let cur = ctx.current;
-                let nxt = (cur + 1) % ctx.rsps.len();
-                ctx.current = nxt;
-                Some((&mut ctx.rsps[cur] as *mut u64, ctx.rsps[nxt]))
+            Some(s) => {
+                let n = s.slots.len();
+                let cur = s.current;
+                // Charge the outgoing thread by the REAL time (TSC cycles) it just ran,
+                // scaled by 1/weight so higher priority accrues vruntime slower. Charging
+                // real time (not per-call) means a tight idle-yield loop costs ~nothing.
+                let now = rdtsc();
+                let delta = now.wrapping_sub(s.last_tsc);
+                s.last_tsc = now;
+                let charge =
+                    delta.saturating_mul(DEFAULT_WEIGHT as u64) / s.slots[cur].weight as u64;
+                s.slots[cur].vruntime = s.slots[cur].vruntime.wrapping_add(charge);
+                // Run the runnable thread with the lowest vruntime (weighted fair share).
+                let mut nxt = None;
+                let mut best = u64::MAX;
+                for i in 0..n {
+                    if !s.slots[i].finished && (nxt.is_none() || s.slots[i].vruntime < best) {
+                        best = s.slots[i].vruntime;
+                        nxt = Some(i);
+                    }
+                }
+                match nxt {
+                    Some(nxt) if nxt != cur => {
+                        // Reclaim finished threads' stacks (never the current or next one).
+                        for i in 0..n {
+                            if i != cur && i != nxt && s.slots[i].finished {
+                                s.slots[i]._stack = None;
+                            }
+                        }
+                        s.current = nxt;
+                        Some((&mut s.slots[cur].rsp as *mut u64, s.slots[nxt].rsp))
+                    }
+                    // `cur` is still the lowest-vruntime runnable thread — keep running it.
+                    _ => None,
+                }
             }
-            _ => None,
+            None => None,
         }
     };
 
     if let Some((prev, next)) = choice {
-        // SAFETY: single switcher per core; `prev` points into the static Contexts (stable
-        // after init) and `next` is a valid saved rsp. The switch restores `next`'s RFLAGS.
+        // SAFETY: `prev` is written before we run `next` (so before any realloc from a
+        // spawn on the resumed thread); slots are push-only so `cur`/`next` stay valid.
         unsafe { switch(prev, next) };
     }
 
@@ -154,9 +277,22 @@ pub fn yield_now() {
     }
 }
 
+/// Terminate the current thread. Never returns.
+pub fn exit() -> ! {
+    // Interrupts off around the lock (see `has_other_ready`); `yield_now` then re-checks.
+    interrupts::without_interrupts(|| {
+        let mut guard = this_sched().lock();
+        if let Some(s) = guard.as_mut() {
+            s.slots[s.current].finished = true;
+        }
+    });
+    yield_now(); // switch to another runnable thread (thread 0 is never finished)
+    crate::hlt_loop(); // fallback: nothing else to run
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{init, yield_now};
+    use super::{has_other_ready, init_current, spawn, yield_now};
     use core::sync::atomic::{AtomicUsize, Ordering};
 
     static A_RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -176,15 +312,63 @@ mod tests {
     }
 
     #[test_case]
-    fn two_threads_context_switch_cooperatively() {
-        init(&[thread_a, thread_b]);
-        // Each yield rotates initial -> A -> B -> initial, so both threads must advance.
+    fn threads_switch_cooperatively() {
+        init_current();
+        assert!(!has_other_ready());
+        spawn(thread_a);
+        spawn(thread_b);
+        assert!(has_other_ready());
+        // Fair scheduling gives both threads roughly equal turns, so both must advance.
         for _ in 0..1000 {
             yield_now();
         }
-        let a = A_RUNS.load(Ordering::SeqCst);
-        let b = B_RUNS.load(Ordering::SeqCst);
-        assert!(a > 100, "thread A ran only {a} times");
-        assert!(b > 100, "thread B ran only {b} times");
+        assert!(A_RUNS.load(Ordering::SeqCst) > 100);
+        assert!(B_RUNS.load(Ordering::SeqCst) > 100);
+    }
+
+    static HI_RUNS: AtomicUsize = AtomicUsize::new(0);
+    static LO_RUNS: AtomicUsize = AtomicUsize::new(0);
+
+    extern "C" fn hi_thread() -> ! {
+        loop {
+            for _ in 0..2000 {
+                core::hint::spin_loop();
+            }
+            HI_RUNS.fetch_add(1, Ordering::SeqCst);
+            super::yield_now();
+        }
+    }
+    extern "C" fn lo_thread() -> ! {
+        loop {
+            for _ in 0..2000 {
+                core::hint::spin_loop();
+            }
+            LO_RUNS.fetch_add(1, Ordering::SeqCst);
+            super::yield_now();
+        }
+    }
+
+    #[test_case]
+    fn higher_weight_thread_gets_more_cpu() {
+        init_current();
+        super::spawn_prio(hi_thread, 300);
+        super::spawn_prio(lo_thread, 100);
+        // Drive the scheduler doing the SAME per-turn work as the workers. A driver that
+        // yields for free would accrue ~no vruntime and monopolize the CPU (correct fair
+        // share for a no-CPU thread, but it would starve the workers under test), so it
+        // must be an equal participant for the weight ratio to be observable.
+        for _ in 0..6000 {
+            for _ in 0..2000 {
+                core::hint::spin_loop();
+            }
+            yield_now();
+        }
+        let hi = HI_RUNS.load(Ordering::SeqCst);
+        let lo = LO_RUNS.load(Ordering::SeqCst);
+        assert!(
+            hi > lo,
+            "higher-weight thread ({hi}) should run more than lower ({lo})"
+        );
+        assert!(lo > 50, "lower-weight thread should still get CPU ({lo})");
     }
 }

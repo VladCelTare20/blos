@@ -409,6 +409,31 @@ fn sys_listdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 
     n
 }
 
+/// Run the program at `path` with argument line `args` to completion and return its exit code
+/// (`None` if it couldn't be loaded). Kernel-callable (e.g. from the in-kernel shell): the child
+/// runs as a preemptible process and the caller cooperatively waits. The caller must be a
+/// scheduler thread with preemption enabled (so the child gets CPU); it blocks until the child
+/// exits.
+pub fn run_program(path: &str, args: &str) -> Option<u64> {
+    let elf = crate::fs::read(path).ok()?;
+    let proc =
+        crate::memory::with_global(|_m, fa, phys| crate::process::Process::load(&elf, fa, phys))??;
+    // Spawn + record args atomically w.r.t. this core, so the child can't run (and read its
+    // args, or exit) before its bookkeeping is in place.
+    let pid = x86_64::instructions::interrupts::without_interrupts(|| {
+        let pid = proc.spawn();
+        PID_ARGS.lock().insert(pid, args.as_bytes().to_vec());
+        pid_slot(pid).store(RUNNING, Ordering::SeqCst);
+        pid
+    });
+    loop {
+        if let Some(code) = process_exit_code(pid) {
+            return Some(code);
+        }
+        crate::sched::thread::yield_now();
+    }
+}
+
 /// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing
 /// newline); returns its length.
 fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {

@@ -141,7 +141,24 @@ impl Shell {
             "fsload" => cmd_fsload(),
             "exec" => self.cmd_exec(args),
             "panic" => panic!("panic requested from shell"),
-            other => println!("unknown command: '{}' (try 'help')", other),
+            // Anything else: run it as a userspace program from /bin (or an absolute path),
+            // passing the whole line as its arguments.
+            other => self.cmd_run(other, line),
+        }
+    }
+
+    /// Run `command` as a userspace program (a bare name is looked up in `/bin`), passing `line`
+    /// as its argument string. Blocks until it exits.
+    fn cmd_run(&self, command: &str, line: &str) {
+        let path = if command.starts_with('/') {
+            String::from(command)
+        } else {
+            alloc::format!("/bin/{command}")
+        };
+        match crate::user::run_program(&path, line) {
+            Some(code) if code != 0 => println!("[exit {code}]"),
+            Some(_) => {}
+            None => println!("unknown command: '{command}' (try 'help')"),
         }
     }
 
@@ -388,6 +405,7 @@ fn cmd_help() {
     println!("           mkdir <d>   write <f> <text>   rm <path>   sync   fsload");
     println!("  net:     ifconfig   ping [ip]   dhcp   nslookup <host>");
     println!("  user:    exec [path]   (run an ELF in ring 3; default /bin/hello)");
+    println!("           <name> [args...]   run a program from /bin, e.g. `hello`");
 }
 
 fn cmd_dhcp() {

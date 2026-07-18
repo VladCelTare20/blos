@@ -5,7 +5,7 @@
 extern crate alloc;
 
 use blos::task::{executor::Executor, Task};
-use blos::{allocator, hlt_loop, memory, println, serial_println};
+use blos::{acpi, allocator, hlt_loop, memory, println, serial_println};
 use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
@@ -35,6 +35,17 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     let mut frame_allocator =
         unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap initialization failed");
+
+    match acpi::discover(boot_info.physical_memory_offset) {
+        Some(info) => boot_log!(
+            "ACPI: {} CPU(s), LAPIC {:#x}, IOAPIC {:#x} (gsi base {})",
+            info.cpu_apic_ids.len(),
+            info.local_apic_addr,
+            info.io_apic_addr,
+            info.io_apic_gsi_base
+        ),
+        None => boot_log!("ACPI: discovery FAILED"),
+    }
 
     boot_log!("BlOS: kernel initialized");
     println!("ready.");

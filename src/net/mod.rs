@@ -8,6 +8,7 @@
 pub mod e1000;
 
 use crate::pci;
+use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use e1000::E1000;
 use spin::Mutex;
@@ -33,6 +34,23 @@ pub const OUR_IP: Ipv4Addr = [10, 0, 2, 15];
 pub const GATEWAY_IP: Ipv4Addr = [10, 0, 2, 2];
 
 static NIC: Mutex<Option<E1000>> = Mutex::new(None);
+
+/// A software receive queue. Frames arrive here from two sources: drained from the NIC, and
+/// *looped back* by [`transmit`] when a frame is addressed to our own MAC. The queue is what makes
+/// concurrent endpoints on one host possible: [`poll_reply`] scans it and removes only the frame
+/// it wants, leaving the rest for other consumers (so a client and a server on this host don't
+/// steal each other's segments). Bounded — the oldest frame is dropped when full.
+static RX_QUEUE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
+const MAX_RX_QUEUE: usize = 64;
+
+/// Enqueue a received frame, dropping the oldest if the queue is full.
+fn push_rx(frame: Vec<u8>) {
+    let mut q = RX_QUEUE.lock();
+    if q.len() >= MAX_RX_QUEUE {
+        q.pop_front();
+    }
+    q.push_back(frame);
+}
 
 /// Bring up the NIC if an e1000 is present. Returns whether one was found.
 pub fn init(
@@ -60,8 +78,14 @@ pub fn link_up() -> bool {
     NIC.lock().as_ref().is_some_and(|n| n.link_up())
 }
 
-/// Transmit a raw Ethernet frame.
+/// Transmit a raw Ethernet frame. A frame addressed to our own MAC is looped back into the
+/// receive queue instead of hitting the wire — a real loopback path, so this host can connect to
+/// itself (e.g. a userspace client to a userspace server).
 pub fn transmit(frame: &[u8]) {
+    if mac().is_some_and(|m| frame.get(0..6) == Some(&m[..])) {
+        push_rx(frame.to_vec());
+        return;
+    }
     if let Some(n) = NIC.lock().as_mut() {
         n.transmit(frame);
     }
@@ -242,8 +266,10 @@ pub(crate) fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-/// Poll `receive()` for up to `timeout_ms`, re-sending `probe` every ~200 ms, applying `f` to
-/// each received frame and returning the first `Some` result. Shared by the higher protocols.
+/// Poll for a frame matching `f` for up to `timeout_ms`, re-sending `probe` every ~200 ms. Each
+/// iteration drains the NIC into the shared [`RX_QUEUE`], then scans the queue and removes only
+/// the first frame `f` accepts, returning its result — non-matching frames stay queued for other
+/// consumers. Shared by every higher protocol.
 pub(crate) fn poll_reply<T>(
     probe: &[u8],
     timeout_ms: u64,
@@ -257,19 +283,36 @@ pub(crate) fn poll_reply<T>(
             transmit(probe);
             next_probe = rdtsc() + hz / 5;
         }
-        if let Some(frame) = receive() {
-            if let Some(v) = f(&frame) {
-                return Some(v);
+        // Move any freshly received frames into the shared queue.
+        while let Some(frame) = receive() {
+            push_rx(frame);
+        }
+        // Scan the queue, taking only the first frame that matches.
+        let mut q = RX_QUEUE.lock();
+        let mut hit = None;
+        for i in 0..q.len() {
+            if let Some(v) = f(&q[i]) {
+                hit = Some((i, v));
+                break;
             }
         }
+        if let Some((i, v)) = hit {
+            q.remove(i);
+            return Some(v);
+        }
+        drop(q);
         core::hint::spin_loop();
     }
     None
 }
 
-/// Resolve `target_ip`'s MAC via ARP (bounded wait).
+/// Resolve `target_ip`'s MAC via ARP (bounded wait). Our own address short-circuits to our own
+/// MAC so a connection to ourselves loops back (see [`transmit`]) rather than ARPing the wire.
 pub fn arp_resolve(target_ip: Ipv4Addr) -> Option<MacAddr> {
     let src = mac()?;
+    if target_ip == OUR_IP {
+        return Some(src);
+    }
     let probe = arp_request(src, OUR_IP, target_ip);
     poll_reply(&probe, 2000, |frame| parse_arp_reply(frame, target_ip))
 }

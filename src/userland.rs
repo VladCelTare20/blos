@@ -22,6 +22,8 @@ pub static PING: &[u8] = include_bytes!(env!("USERLAND_PING"));
 pub static NSLOOKUP: &[u8] = include_bytes!(env!("USERLAND_NSLOOKUP"));
 /// The `fetch` program: a TCP/HTTP client.
 pub static FETCH: &[u8] = include_bytes!(env!("USERLAND_FETCH"));
+/// The `httpd` program: a userspace HTTP server.
+pub static HTTPD: &[u8] = include_bytes!(env!("USERLAND_HTTPD"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -35,6 +37,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/ping", PING),
     ("/bin/nslookup", NSLOOKUP),
     ("/bin/fetch", FETCH),
+    ("/bin/httpd", HTTPD),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

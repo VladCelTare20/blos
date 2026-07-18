@@ -49,6 +49,10 @@ path = "src/bin/nslookup.rs"
 name = "fetch"
 path = "src/bin/fetch.rs"
 
+[[bin]]
+name = "httpd"
+path = "src/bin/httpd.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

@@ -92,12 +92,26 @@ pub fn parse_segment(frame: &[u8], dst_port: u16, from_ip: Ipv4Addr) -> Option<S
     })
 }
 
-/// An established TCP connection.
+/// Parse an IPv4/TCP segment addressed to `dst_port` from *any* source, returning the source IP
+/// alongside the segment — used by a listening server to accept a connection from an unknown
+/// client.
+pub fn parse_segment_from(frame: &[u8], dst_port: u16) -> Option<(Ipv4Addr, Segment)> {
+    if frame.len() < 14 + 20 || u16::from_be_bytes([frame[12], frame[13]]) != ETHERTYPE_IPV4 {
+        return None;
+    }
+    let src: Ipv4Addr = frame[14 + 12..14 + 16].try_into().ok()?;
+    let seg = parse_segment(frame, dst_port, src)?;
+    Some((src, seg))
+}
+
+/// An established TCP connection (client or server side). Identified by its local + remote ports;
+/// one segment is outstanding at a time and every received segment is acknowledged.
 pub struct TcpConnection {
     remote_ip: Ipv4Addr,
     remote_mac: MacAddr,
     remote_port: u16,
     local_mac: MacAddr,
+    local_port: u16,
     snd_nxt: u32,
     rcv_nxt: u32,
 }
@@ -109,11 +123,12 @@ impl TcpConnection {
         arp_resolve(if on_link { dst } else { GATEWAY_IP })
     }
 
-    fn xmit(&self, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+    /// Build an Ethernet frame carrying a TCP segment from this connection's endpoints.
+    fn frame(&self, seq: u32, ack: u32, flags: u8, payload: &[u8]) -> Vec<u8> {
         let seg = build_segment(
             OUR_IP,
             self.remote_ip,
-            LOCAL_PORT,
+            self.local_port,
             self.remote_port,
             seq,
             ack,
@@ -122,11 +137,14 @@ impl TcpConnection {
             payload,
         );
         let ip = ipv4(OUR_IP, self.remote_ip, PROTO_TCP, &seg);
-        let frame = ethernet(self.remote_mac, self.local_mac, ETHERTYPE_IPV4, &ip);
-        super::transmit(&frame);
+        ethernet(self.remote_mac, self.local_mac, ETHERTYPE_IPV4, &ip)
     }
 
-    /// Open a connection to `remote_ip:remote_port` (three-way handshake).
+    fn xmit(&self, seq: u32, ack: u32, flags: u8, payload: &[u8]) {
+        super::transmit(&self.frame(seq, ack, flags, payload));
+    }
+
+    /// Open a connection to `remote_ip:remote_port` (active open, three-way handshake).
     pub fn connect(remote_ip: Ipv4Addr, remote_port: u16) -> Option<TcpConnection> {
         let local_mac = mac()?;
         let remote_mac = Self::next_hop(remote_ip)?;
@@ -136,32 +154,55 @@ impl TcpConnection {
             remote_mac,
             remote_port,
             local_mac,
+            local_port: LOCAL_PORT,
             snd_nxt: iss,
             rcv_nxt: 0,
         };
 
-        // SYN, then wait for SYN-ACK acknowledging our ISS+1.
-        let syn = build_segment(
-            OUR_IP,
-            remote_ip,
-            LOCAL_PORT,
-            remote_port,
-            iss,
-            0,
-            SYN,
-            0xFFFF,
-            &[],
-        );
-        let syn_ip = ipv4(OUR_IP, remote_ip, PROTO_TCP, &syn);
-        let syn_frame = ethernet(remote_mac, local_mac, ETHERTYPE_IPV4, &syn_ip);
+        // SYN, then wait for SYN-ACK acknowledging our ISS+1 (retransmitting the SYN).
+        let syn_frame = conn.frame(iss, 0, SYN, &[]);
+        let lp = conn.local_port;
         let synack = poll_reply(&syn_frame, 3000, |f| {
-            let s = parse_segment(f, LOCAL_PORT, remote_ip)?;
+            let s = parse_segment(f, lp, remote_ip)?;
             (s.flags & (SYN | ACK) == (SYN | ACK) && s.ack == iss.wrapping_add(1)).then_some(s)
         })?;
 
         conn.snd_nxt = iss.wrapping_add(1);
         conn.rcv_nxt = synack.seq.wrapping_add(1);
         conn.xmit(conn.snd_nxt, conn.rcv_nxt, ACK, &[]);
+        Some(conn)
+    }
+
+    /// Accept a connection on `local_port` (passive open): wait for a SYN, answer with SYN-ACK,
+    /// and wait for the client's ACK. Returns the established connection, or `None` on timeout.
+    pub fn accept(local_port: u16, timeout_ms: u64) -> Option<TcpConnection> {
+        let local_mac = mac()?;
+        // Wait for a SYN (not SYN-ACK) addressed to our listening port, from any client.
+        let (client_ip, syn) = poll_reply(&[], timeout_ms, |f| {
+            let (src, s) = parse_segment_from(f, local_port)?;
+            (s.flags & SYN != 0 && s.flags & ACK == 0).then_some((src, s))
+        })?;
+        let remote_mac = Self::next_hop(client_ip)?;
+        let iss = super::rdtsc() as u32;
+        let mut conn = TcpConnection {
+            remote_ip: client_ip,
+            remote_mac,
+            remote_port: syn.src_port,
+            local_mac,
+            local_port,
+            snd_nxt: iss,
+            rcv_nxt: syn.seq.wrapping_add(1),
+        };
+
+        // SYN-ACK, retransmitted until the client's ACK (of our ISS+1) arrives.
+        let synack_frame = conn.frame(iss, conn.rcv_nxt, SYN | ACK, &[]);
+        let iss1 = iss.wrapping_add(1);
+        let (lp, cip) = (local_port, client_ip);
+        poll_reply(&synack_frame, timeout_ms, |f| {
+            let s = parse_segment(f, lp, cip)?;
+            (s.flags & ACK != 0 && s.flags & SYN == 0 && s.ack == iss1).then_some(())
+        })?;
+        conn.snd_nxt = iss1;
         Some(conn)
     }
 
@@ -175,7 +216,7 @@ impl TcpConnection {
     /// out-of-order segments are skipped until in-order data (or a FIN) arrives; on a FIN the
     /// connection advances past it and returns `None`.
     pub fn recv(&mut self, timeout_ms: u64) -> Option<Vec<u8>> {
-        let (port, ip, want_seq) = (LOCAL_PORT, self.remote_ip, self.rcv_nxt);
+        let (port, ip, want_seq) = (self.local_port, self.remote_ip, self.rcv_nxt);
         let seg = poll_reply(&[], timeout_ms, |f| {
             let s = parse_segment(f, port, ip)?;
             // Keep polling past pure ACKs / stale segments; stop on in-order data or a FIN.
@@ -197,8 +238,7 @@ impl TcpConnection {
     pub fn close(&mut self) {
         self.xmit(self.snd_nxt, self.rcv_nxt, FIN | ACK, &[]);
         self.snd_nxt = self.snd_nxt.wrapping_add(1);
-        let port = LOCAL_PORT;
-        let ip = self.remote_ip;
+        let (port, ip) = (self.local_port, self.remote_ip);
         if let Some(seg) = poll_reply(&[], 2000, |f| {
             let s = parse_segment(f, port, ip)?;
             (s.flags & FIN != 0).then_some(s)

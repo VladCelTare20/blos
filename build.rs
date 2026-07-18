@@ -8,7 +8,7 @@ use std::process::Command;
 
 /// Programs to build and embed; each is `userland/src/bin/<name>.rs`.
 const PROGRAMS: &[&str] = &[
-    "hello", "sh", "mkfile", "echo", "cat", "ls", "write", "ping", "nslookup", "fetch",
+    "hello", "sh", "mkfile", "echo", "cat", "ls", "write", "ping", "nslookup", "fetch", "httpd",
 ];
 
 fn main() {

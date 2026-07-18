@@ -29,6 +29,7 @@ pub const SYS_TCP_CONNECT: u64 = 15;
 pub const SYS_TCP_SEND: u64 = 16;
 pub const SYS_TCP_RECV: u64 = 17;
 pub const SYS_TCP_CLOSE: u64 = 18;
+pub const SYS_TCP_ACCEPT: u64 = 19;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
@@ -239,6 +240,24 @@ impl TcpStream {
 impl Drop for TcpStream {
     fn drop(&mut self) {
         syscall(SYS_TCP_CLOSE, self.handle, 0, 0, 0);
+    }
+}
+
+/// A TCP listener bound to a port. `accept` blocks for an incoming connection.
+pub struct TcpListener {
+    port: u16,
+}
+
+impl TcpListener {
+    /// Bind a listener to `port` (a server accepts connections on it).
+    pub fn bind(port: u16) -> TcpListener {
+        TcpListener { port }
+    }
+
+    /// Accept the next incoming connection, waiting up to `timeout_ms`; `None` on timeout.
+    pub fn accept(&self, timeout_ms: u64) -> Option<TcpStream> {
+        let h = syscall(SYS_TCP_ACCEPT, self.port as u64, timeout_ms, 0, 0);
+        (h != u64::MAX).then_some(TcpStream { handle: h })
     }
 }
 

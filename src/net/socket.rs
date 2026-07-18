@@ -25,6 +25,16 @@ pub fn connect(ip: Ipv4Addr, port: u16) -> Option<usize> {
     Some(slot)
 }
 
+/// Accept a connection on `port` (passive open), returning a socket handle for the established
+/// connection, or `None` on timeout / if the table is full.
+pub fn accept(port: u16, timeout_ms: u64) -> Option<usize> {
+    let conn = TcpConnection::accept(port, timeout_ms)?;
+    let mut table = SOCKETS.lock();
+    let slot = table.iter().position(Option::is_none)?;
+    table[slot] = Some(conn);
+    Some(slot)
+}
+
 /// Send `data` on socket `handle`; returns bytes accepted, or `None` for an unknown handle.
 pub fn send(handle: usize, data: &[u8]) -> Option<usize> {
     // Take the connection out for the duration of the I/O so the table lock isn't held across it.

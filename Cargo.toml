@@ -184,6 +184,14 @@ harness = false
 name = "user_net"
 harness = false
 
+[[test]]
+name = "tcp_server"
+harness = false
+
+[[test]]
+name = "user_httpd"
+harness = false
+
 [package.metadata.bootimage]
 # `+x2apic` exposes x2APIC so the LAPIC uses its MSR interface (with the xAPIC MMIO path as
 # the automatic fallback on CPUs that lack it).

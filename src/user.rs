@@ -42,6 +42,7 @@ pub const SYS_TCP_CONNECT: u64 = 15;
 pub const SYS_TCP_SEND: u64 = 16;
 pub const SYS_TCP_RECV: u64 = 17;
 pub const SYS_TCP_CLOSE: u64 = 18;
+pub const SYS_TCP_ACCEPT: u64 = 19;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -490,6 +491,12 @@ fn sys_tcp_connect(ip: u64, port: u64) -> u64 {
     crate::net::socket::connect(u32_to_ip(ip), port as u16).map_or(u64::MAX, |h| h as u64)
 }
 
+/// `tcp_accept(port, timeout_ms)` → a socket handle for an accepted connection, or `u64::MAX` on
+/// timeout.
+fn sys_tcp_accept(port: u64, timeout_ms: u64) -> u64 {
+    crate::net::socket::accept(port as u16, timeout_ms).map_or(u64::MAX, |h| h as u64)
+}
+
 /// `tcp_send(handle, buf, len)` → bytes sent, or `u64::MAX` for a bad handle.
 fn sys_tcp_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
     let Some(data) = user_bytes(buf_ptr, buf_len) else {
@@ -559,6 +566,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             crate::net::socket::close(frame.rdi as usize);
             0
         }
+        SYS_TCP_ACCEPT => sys_tcp_accept(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

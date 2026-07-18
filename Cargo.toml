@@ -64,6 +64,10 @@ harness = false
 name = "preempt"
 harness = false
 
+[[test]]
+name = "coexist"
+harness = false
+
 [package.metadata.bootimage]
 test-args = [
     "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",

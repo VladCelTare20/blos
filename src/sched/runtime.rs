@@ -257,11 +257,18 @@ fn wake_one_idle() {
     }
 }
 
-/// Run this core's scheduler loop forever.
+/// Run this core's scheduler loop forever. The loop is thread 0 (the async executor) of a
+/// per-core preemptive thread scheduler: when there are no async tasks it yields to any
+/// runnable compute thread (spawned via [`super::thread::spawn`]), and only parks when the
+/// core is truly idle. The LAPIC timer preempts between threads, so CPU-bound threads are
+/// time-sliced while async work still makes progress.
 pub fn run(cpu_index: usize) -> ! {
+    super::thread::init_current();
+    super::thread::enable_preemption();
     loop {
         match next_task(cpu_index) {
             Some(task) => run_task(task, cpu_index),
+            None if super::thread::has_other_ready() => super::thread::yield_now(),
             None => park(cpu_index),
         }
     }

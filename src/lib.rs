@@ -40,10 +40,14 @@ pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
     hlt_loop()
 }
 
-/// One-time kernel subsystem initialization: load the GDT/TSS, then the IDT.
+/// One-time kernel subsystem initialization: GDT/TSS, IDT, PIC, and interrupts on.
 pub fn init() {
     gdt::init();
     interrupts::init_idt();
+    // SAFETY: the PICs are remapped to the offsets the IDT handlers are registered at
+    // (see interrupts.rs); initializing before enabling interrupts is the correct order.
+    unsafe { interrupts::PICS.lock().initialize() };
+    x86_64::instructions::interrupts::enable();
 }
 
 /// Park the CPU efficiently, waking only for interrupts. Never returns.

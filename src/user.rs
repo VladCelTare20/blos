@@ -269,10 +269,131 @@ core::arch::global_asm!(
     "  jmp [rdi + 56]",
 );
 
+// Ring-3 selectors, fixed by the GDT layout in `gdt.rs` (user_data at index 3, user_code at
+// index 4), both with RPL 3. The `syscall_entry_fast` stub hard-codes them into the trap frame it
+// builds; `syscall_init` asserts they still match `gdt::selectors()`.
+const USER_CS: u64 = 0x23; // user_code: (4 << 3) | 3
+const USER_SS: u64 = 0x1b; // user_data: (3 << 3) | 3
+
+// Byte offsets into the packed TSS the stub reaches through GS after `swapgs` (which loads GS.base
+// with this core's TSS base — see `gdt::init`). RSP0 is the kernel privilege stack; RSP1 is unused
+// (we never enter ring 1), so the stub borrows it as scratch for the user RSP.
+const TSS_RSP0_OFF: u32 = 4;
+const TSS_RSP1_OFF: u32 = 12;
+
+core::arch::global_asm!(
+    // `syscall` fast-path entry. On entry (ring 3 → ring 0 via the `syscall` instruction):
+    //   rcx = user return RIP, r11 = user RFLAGS, rax = number, rdi/rsi/rdx/r10 = args,
+    //   IF cleared by SFMASK (so this runs non-preemptibly), and RSP is still the *user* stack —
+    //   `syscall` performs no stack switch. rcx and r11 are the only scratch registers.
+    // We find this core's kernel stack (the TSS's RSP0) by pointing GS at the TSS base stashed in
+    // KERNEL_GS_BASE (`swapgs`), switch to it, build the exact same TrapFrame the int 0x80 stub
+    // does, restore GS, call the shared dispatcher, then return to ring 3 with sysretq. Reading
+    // RSP0 live from the TSS means this works whether or not the per-cpu (GS) block is installed,
+    // and always uses the current thread's / nested run's kernel stack.
+    ".global syscall_entry_fast",
+    "syscall_entry_fast:",
+    "  swapgs",                        // GS.base = this core's TSS base
+    "  mov gs:[{rsp1}], rsp",          // stash user rsp in the unused TSS RSP1 slot
+    "  mov rsp, gs:[{rsp0}]",          // switch to the kernel stack (TSS RSP0)
+    // CPU-frame tail of TrapFrame (ss, rsp, rflags, cs, rip), pushed high→low. cs/ss are only for
+    // layout — the dispatcher ignores them and sysret takes CS/SS from STAR.
+    "  push {uss}",
+    "  push qword ptr gs:[{rsp1}]",    // user rsp
+    "  push r11",                      // user rflags
+    "  push {ucs}",
+    "  push rcx",                      // user return rip
+    "  swapgs",                        // restore GS.base (kernel per-cpu, or 0 if uninstalled)
+    // 15 GP registers, TrapFrame order (rax at the top … r15 at rsp):
+    "  push rax",
+    "  push rdi",
+    "  push rsi",
+    "  push rdx",
+    "  push rcx",
+    "  push r8",
+    "  push r9",
+    "  push r10",
+    "  push r11",
+    "  push rbx",
+    "  push rbp",
+    "  push r12",
+    "  push r13",
+    "  push r14",
+    "  push r15",
+    "  mov rdi, rsp", // &TrapFrame
+    "  call syscall_dispatch",
+    "  pop r15",
+    "  pop r14",
+    "  pop r13",
+    "  pop r12",
+    "  pop rbp",
+    "  pop rbx",
+    "  pop r11",
+    "  pop r10",
+    "  pop r9",
+    "  pop r8",
+    "  pop rcx",
+    "  pop rdx",
+    "  pop rsi",
+    "  pop rdi",
+    "  pop rax", // return value the dispatcher wrote
+    // rsp now points at the saved rip; restore rip→rcx, rflags→r11, and the user rsp for sysretq.
+    "  pop rcx",    // user rip
+    "  add rsp, 8", // skip cs
+    "  pop r11",    // user rflags
+    "  pop rsp",    // user rsp
+    "  sysretq",
+    rsp0 = const TSS_RSP0_OFF,
+    rsp1 = const TSS_RSP1_OFF,
+    ucs = const USER_CS,
+    uss = const USER_SS,
+);
+
 extern "C" {
     fn syscall_entry();
+    fn syscall_entry_fast();
     fn blos_setjmp(buf: *mut u64) -> u64;
     fn blos_longjmp(buf: *mut u64, val: u64) -> !;
+}
+
+/// Enable the `syscall`/`sysret` fast path on the calling core. `syscall` is far cheaper than the
+/// `int 0x80` trap: it takes no IDT lookup and no automatic stack switch, jumping straight to
+/// `LSTAR` with the user RIP/RFLAGS in rcx/r11. We program:
+/// - **STAR** with the kernel/user segment selectors (our GDT lays user_data before user_code
+///   exactly as sysret requires);
+/// - **LSTAR** with the entry stub;
+/// - **SFMASK** to clear IF (syscalls run non-preemptibly, matching the int 0x80 gate), plus DF /
+///   TF / AC / NT for a clean kernel entry;
+/// - **EFER.SCE** to turn the instructions on.
+///
+/// Must run on every core (the MSRs are per-logical-CPU). Idempotent.
+pub fn syscall_init() {
+    use x86_64::registers::model_specific::{Efer, EferFlags, LStar, SFMask, Star};
+    use x86_64::registers::rflags::RFlags;
+
+    let sel = gdt::selectors();
+    assert_eq!(sel.user_code.0 as u64, USER_CS, "user CS selector mismatch");
+    assert_eq!(sel.user_data.0 as u64, USER_SS, "user SS selector mismatch");
+    Star::write(
+        sel.user_code,
+        sel.user_data,
+        sel.kernel_code,
+        sel.kernel_data,
+    )
+    .expect("STAR segment selectors are laid out for syscall/sysret");
+    LStar::write(VirtAddr::new(syscall_entry_fast as *const () as u64));
+    SFMask::write(
+        RFlags::INTERRUPT_FLAG
+            | RFlags::DIRECTION_FLAG
+            | RFlags::TRAP_FLAG
+            | RFlags::ALIGNMENT_CHECK
+            | RFlags::NESTED_TASK,
+    );
+    // SAFETY: SCE only enables the syscall/sysret instructions; STAR/LSTAR/SFMASK are set above,
+    // and the read-modify-write preserves LME/LMA/NXE. Idempotent.
+    unsafe {
+        Efer::update(|f| f.insert(EferFlags::SYSTEM_CALL_EXTENSIONS));
+    }
 }
 
 /// Address of the `int 0x80` syscall entry stub, for installing the IDT gate.

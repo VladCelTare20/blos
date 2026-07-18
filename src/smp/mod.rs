@@ -116,6 +116,7 @@ fn sym(s: &u8) -> u64 {
 extern "C" fn ap_entry(cpu_index: u64) -> ! {
     crate::gdt::init_ap();
     crate::interrupts::init_idt();
+    crate::user::syscall_init(); // enable the syscall/sysret fast path on this AP too
     crate::percpu::install(cpu_index as usize);
     apic::init_ap();
     x86_64::instructions::interrupts::enable();

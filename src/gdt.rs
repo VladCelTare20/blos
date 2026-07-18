@@ -137,6 +137,17 @@ pub fn init() {
         CS::set_reg(GDT.1.kernel_code);
         load_tss(GDT.1.tss_selector);
     }
+    stash_tss_base_for_syscall();
+}
+
+/// Point KERNEL_GS_BASE at this core's TSS base so the `syscall` fast path can reach RSP0 (the
+/// kernel stack) through GS after a `swapgs` — see `crate::user::syscall_entry_fast`. KERNEL_GS_BASE
+/// is otherwise unused (BlOS keeps the active GS = the per-cpu block in both rings and never swaps
+/// elsewhere), so the syscall stub's balanced swapgs pair leaves it untouched. Call after
+/// `load_tss` on every core.
+fn stash_tss_base_for_syscall() {
+    use x86_64::registers::model_specific::KernelGsBase;
+    KernelGsBase::write(VirtAddr::new(current_tss_base()));
 }
 
 /// Build and load a fresh, heap-allocated GDT + TSS (with its own double-fault IST stack)
@@ -178,4 +189,5 @@ pub fn init_ap() {
         ES::set_reg(SegmentSelector(0));
         load_tss(tss_selector);
     }
+    stash_tss_base_for_syscall();
 }

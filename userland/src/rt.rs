@@ -34,16 +34,20 @@ pub const SYS_TCP_ACCEPT: u64 = 19;
 #[inline]
 fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     let ret;
-    // SAFETY: `int 0x80` traps to the kernel, which preserves all registers but `rax`. The
-    // interrupt frame is pushed on the kernel stack, so the user stack is untouched.
+    // SAFETY: the `syscall` instruction traps to the kernel's LSTAR entry, which switches to a
+    // kernel stack (the user stack, and its red zone, are untouched), preserves every register but
+    // rax across the call, and returns via sysret. `syscall` itself clobbers rcx (return rip) and
+    // r11 (rflags); the 4th argument goes in r10 (not rcx) for exactly that reason.
     unsafe {
         asm!(
-            "int 0x80",
+            "syscall",
             inlateout("rax") n => ret,
             in("rdi") a,
             in("rsi") b,
             in("rdx") c,
             in("r10") d,
+            lateout("rcx") _,
+            lateout("r11") _,
             options(nostack, preserves_flags),
         );
     }

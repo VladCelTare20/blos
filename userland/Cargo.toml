@@ -57,6 +57,10 @@ path = "src/bin/httpd.rs"
 name = "nettest"
 path = "src/bin/nettest.rs"
 
+[[bin]]
+name = "sysct"
+path = "src/bin/sysct.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

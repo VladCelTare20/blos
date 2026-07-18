@@ -71,6 +71,7 @@ pub fn init() {
     enable_no_execute();
     gdt::init();
     interrupts::init_idt();
+    user::syscall_init();
 }
 
 /// Enable EFER.NXE on this core so the page tables' no-execute (NX) bit is honoured — the basis

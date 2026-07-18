@@ -68,8 +68,21 @@ pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
 /// Load the CPU tables (GDT/TSS + IDT). Interrupts are enabled later, after the APIC is
 /// brought up (see [`apic::init`]).
 pub fn init() {
+    enable_no_execute();
     gdt::init();
     interrupts::init_idt();
+}
+
+/// Enable EFER.NXE on this core so the page tables' no-execute (NX) bit is honoured — the basis
+/// for W^X (writable user pages are mapped non-executable). Application processors enable it in
+/// their trampoline; this covers the bootstrap processor.
+fn enable_no_execute() {
+    use x86_64::registers::model_specific::{Efer, EferFlags};
+    // SAFETY: only sets NXE; existing entries have bit 63 clear, so nothing becomes non-executable
+    // unexpectedly. Idempotent.
+    unsafe {
+        Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE));
+    }
 }
 
 /// Park the CPU efficiently, waking only for interrupts. Never returns.

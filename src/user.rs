@@ -519,32 +519,42 @@ fn sys_tcp_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64
     n
 }
 
+/// Exit code recorded for a userspace program that the kernel terminated because of a fault
+/// (e.g. a W^X violation or a bad memory access) — 128 + SIGSEGV, by convention.
+pub const FAULT_EXIT_CODE: u64 = 139;
+
+/// Terminate the currently running userspace program with exit `code` and never return. In the
+/// synchronous (`run_at`) model it long-jumps back to the launcher; a preemptible thread records
+/// its result (globally, per-core, per-pid) and asks the scheduler to drop it.
+fn terminate(code: u64) -> ! {
+    EXIT_CODE.store(code, Ordering::SeqCst);
+    let depth = NEST_DEPTH.load(Ordering::SeqCst);
+    if depth > 0 {
+        // SAFETY: depth >= 1 here, and kjmp(depth-1) was populated by run_at.
+        unsafe { blos_longjmp(kjmp(depth - 1), 1) };
+    }
+    LAST_USER_EXIT.store(code, Ordering::SeqCst);
+    LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
+    let pid = crate::sched::thread::current_user_pid();
+    if pid != 0 {
+        pid_slot(pid).store(code, Ordering::SeqCst);
+        PID_ARGS.lock().remove(&pid);
+    }
+    crate::sched::thread::exit();
+}
+
+/// Kill the current userspace program because it faulted (a page fault taken in ring 3 — a W^X
+/// violation, a wild pointer, …). Called from the page-fault handler; the process dies with
+/// [`FAULT_EXIT_CODE`] instead of taking the kernel down with it. Never returns.
+pub fn on_user_fault() -> ! {
+    terminate(FAULT_EXIT_CODE)
+}
+
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     let ret = match frame.rax {
-        SYS_EXIT => {
-            EXIT_CODE.store(frame.rdi, Ordering::SeqCst);
-            let depth = NEST_DEPTH.load(Ordering::SeqCst);
-            if depth > 0 {
-                // Synchronous (run_at) model: long-jump back to this program's launcher.
-                // SAFETY: depth >= 1 here, and kjmp(depth-1) was populated by run_at.
-                unsafe { blos_longjmp(kjmp(depth - 1), 1) };
-            } else {
-                // Preemptible userspace thread: record the code (globally, per-core, and per-pid
-                // so a waiting parent sees it) and terminate the thread. The scheduler switches
-                // to another thread and never returns to this one.
-                LAST_USER_EXIT.store(frame.rdi, Ordering::SeqCst);
-                LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize]
-                    .store(frame.rdi, Ordering::SeqCst);
-                let pid = crate::sched::thread::current_user_pid();
-                if pid != 0 {
-                    pid_slot(pid).store(frame.rdi, Ordering::SeqCst);
-                    PID_ARGS.lock().remove(&pid);
-                }
-                crate::sched::thread::exit();
-            }
-        }
+        SYS_EXIT => terminate(frame.rdi),
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
         SYS_GETPID => 1,
         SYS_GETTIME => crate::time::now_unix(),
@@ -652,15 +662,16 @@ pub fn run(image: &UserImage) -> u64 {
 
 /// Map `pages` fresh, zeroed, user-accessible pages starting at `base` (page-aligned), executable
 /// and writable. `phys_offset` reaches the frames to zero them.
+/// Map `pages` fresh, zeroed, user-accessible pages at `base` with the given protection `flags`
+/// (which must include PRESENT | USER_ACCESSIBLE). Pages already mapped are left as-is.
 fn map_user_range(
     mapper: &mut OffsetPageTable,
     fa: &mut impl FrameAllocator<Size4KiB>,
     phys_offset: u64,
     base: u64,
     pages: u64,
+    flags: PageTableFlags,
 ) {
-    let flags =
-        PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
     for i in 0..pages {
         let addr = base + i * 0x1000;
         let page: Page<Size4KiB> = Page::containing_address(VirtAddr::new(addr));
@@ -719,14 +730,25 @@ pub fn load_elf(
         if ph + 56 > elf.len() || rd_u32(elf, ph) != 1 {
             continue; // only PT_LOAD (type 1)
         }
+        let pflags = rd_u32(elf, ph + 4);
         let offset = rd_u64(elf, ph + 8) as usize;
         let vaddr = rd_u64(elf, ph + 16);
         let filesz = rd_u64(elf, ph + 32) as usize;
         let memsz = rd_u64(elf, ph + 40);
 
+        // W^X: honour the segment's flags — writable only if PF_W (0x2), executable only if PF_X
+        // (0x1). A writable segment is therefore mapped non-executable, and code non-writable.
+        let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
+        if pflags & 0x2 != 0 {
+            flags |= PageTableFlags::WRITABLE;
+        }
+        if pflags & 0x1 == 0 {
+            flags |= PageTableFlags::NO_EXECUTE;
+        }
+
         let page_base = vaddr & !0xFFF;
         let pages = (vaddr + memsz).div_ceil(0x1000) - page_base / 0x1000;
-        map_user_range(mapper, fa, phys_offset, page_base, pages);
+        map_user_range(mapper, fa, phys_offset, page_base, pages, flags);
         // Copy the file-backed part page-by-page *through the physical map*: the target pages
         // live in `mapper`'s address space, which may not be the current CR3 (a process is
         // mapped before its CR3 is loaded), so writing via `vaddr` directly would fault.
@@ -750,9 +772,20 @@ pub fn load_elf(
         }
     }
 
-    // A user stack just below USER_STACK_TOP.
+    // A user stack just below USER_STACK_TOP — writable and non-executable (W^X).
     let stack_base = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
-    map_user_range(mapper, fa, phys_offset, stack_base, USER_STACK_PAGES);
+    let stack_flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    map_user_range(
+        mapper,
+        fa,
+        phys_offset,
+        stack_base,
+        USER_STACK_PAGES,
+        stack_flags,
+    );
     Some(UserImage {
         entry,
         stack_top: USER_STACK_TOP - 16, // 16-byte aligned, a little headroom
@@ -797,10 +830,23 @@ fn emit_movabs(code: &mut Vec<u8>, opcode: [u8; 2], imm: u64) -> usize {
     at
 }
 
-/// Wrap raw machine `code` in a minimal static ELF64: a 64-byte header + one R+W+X `PT_LOAD`
-/// segment at file offset 0x1000, mapped and entered at `vaddr`. Writable so a program's buffers
-/// (e.g. a `readfile` destination laid out after the code) can be filled by the kernel.
-fn wrap_elf(vaddr: u64, code: &[u8]) -> Vec<u8> {
+/// Append a 56-byte `PT_LOAD` program header.
+fn push_phdr(elf: &mut Vec<u8>, pflags: u32, offset: u64, vaddr: u64, filesz: u64, memsz: u64) {
+    elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
+    elf.extend_from_slice(&pflags.to_le_bytes());
+    elf.extend_from_slice(&offset.to_le_bytes());
+    elf.extend_from_slice(&vaddr.to_le_bytes()); // p_vaddr
+    elf.extend_from_slice(&vaddr.to_le_bytes()); // p_paddr
+    elf.extend_from_slice(&filesz.to_le_bytes());
+    elf.extend_from_slice(&memsz.to_le_bytes());
+    elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
+}
+
+/// Wrap raw machine `code` in a minimal static ELF64: a header, program headers, and the code at
+/// file offset 0x1000 mapped and entered at `vaddr` as **R+X** (never writable). If `bss` is
+/// `Some((addr, size))`, a second **R+W** (never executable) zeroed segment is added there for the
+/// program's mutable buffers — so the layout is W^X, matching what a real toolchain produces.
+fn wrap_elf(vaddr: u64, code: &[u8], bss: Option<(u64, u64)>) -> Vec<u8> {
     let mut elf = Vec::new();
     elf.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]); // magic, 64-bit, LE, SysV
     elf.extend_from_slice(&[0; 8]); // padding
@@ -813,19 +859,22 @@ fn wrap_elf(vaddr: u64, code: &[u8]) -> Vec<u8> {
     elf.extend_from_slice(&0u32.to_le_bytes()); // e_flags
     elf.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
     elf.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
-    elf.extend_from_slice(&1u16.to_le_bytes()); // e_phnum
+    let phnum: u16 = if bss.is_some() { 2 } else { 1 };
+    elf.extend_from_slice(&phnum.to_le_bytes()); // e_phnum
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
     elf.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
-                                                // Program header (PT_LOAD, R+W+X).
-    elf.extend_from_slice(&1u32.to_le_bytes()); // p_type = PT_LOAD
-    elf.extend_from_slice(&7u32.to_le_bytes()); // p_flags = R+W+X
-    elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_offset
-    elf.extend_from_slice(&vaddr.to_le_bytes()); // p_vaddr
-    elf.extend_from_slice(&vaddr.to_le_bytes()); // p_paddr
-    elf.extend_from_slice(&(code.len() as u64).to_le_bytes()); // p_filesz
-    elf.extend_from_slice(&(code.len() as u64).to_le_bytes()); // p_memsz
-    elf.extend_from_slice(&0x1000u64.to_le_bytes()); // p_align
+    push_phdr(
+        &mut elf,
+        5,
+        0x1000,
+        vaddr,
+        code.len() as u64,
+        code.len() as u64,
+    ); // R+X code
+    if let Some((bss_vaddr, bss_size)) = bss {
+        push_phdr(&mut elf, 6, 0, bss_vaddr, 0, bss_size); // R+W zeroed data (filesz 0)
+    }
     elf.resize(0x1000, 0); // pad to the program's file offset
     elf.extend_from_slice(code);
     elf
@@ -848,22 +897,37 @@ pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
     let msg_addr = vaddr + code.len() as u64; // message sits right after the code
     code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
     code.extend_from_slice(msg);
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, None)
+}
+
+/// A program that tries to write a byte to its own code — a W^X violation. If W^X is enforced the
+/// write page-faults and the kernel kills the process ([`FAULT_EXIT_CODE`]); if it were not, the
+/// program would fall through and exit 0.
+pub fn demo_wx_write(vaddr: u64) -> Vec<u8> {
+    let mut code = Vec::new();
+    emit_movabs(&mut code, MOV_RAX, vaddr); // rax = our own (read-only, executable) code address
+    code.extend_from_slice(&[0xC6, 0x00, 0x00]); // mov byte [rax], 0  → write into code
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT); // only reached if the write did NOT fault
+    emit_movabs(&mut code, MOV_RDI, 0);
+    code.extend_from_slice(&INT80);
+    wrap_elf(vaddr, &code, None)
 }
 
 /// A program that reads `path` from the filesystem into a buffer via `SYS_READFILE`, prints it
 /// with `SYS_WRITE`, and exits 0 — a userspace program using a kernel service.
 pub fn demo_readfile(vaddr: u64, path: &[u8]) -> Vec<u8> {
     const BUF_CAP: u64 = 1024;
+    // The read buffer lives in a separate writable (W^X) segment, clear of the read-only code.
+    let buf_addr = vaddr + 0x10000;
     let mut code = Vec::new();
     emit_movabs(&mut code, MOV_RAX, SYS_READFILE);
     let path_p = emit_movabs(&mut code, MOV_RDI, 0); // path ptr
     emit_movabs(&mut code, MOV_RSI, path.len() as u64); // path len
-    let buf_p1 = emit_movabs(&mut code, MOV_RDX, 0); // buf ptr
+    emit_movabs(&mut code, MOV_RDX, buf_addr); // buf ptr (writable segment)
     emit_movabs(&mut code, MOV_R10, BUF_CAP); // buf cap
     code.extend_from_slice(&INT80); // rax = bytes read
     code.extend_from_slice(&MOV_RDX_RAX); // rdx = length for write
-    let buf_p2 = emit_movabs(&mut code, MOV_RSI, 0); // buf ptr
+    emit_movabs(&mut code, MOV_RSI, buf_addr); // buf ptr
     emit_movabs(&mut code, MOV_RAX, SYS_WRITE);
     emit_movabs(&mut code, MOV_RDI, 1);
     code.extend_from_slice(&INT80);
@@ -872,13 +936,9 @@ pub fn demo_readfile(vaddr: u64, path: &[u8]) -> Vec<u8> {
     code.extend_from_slice(&INT80);
 
     let path_addr = vaddr + code.len() as u64;
-    let buf_addr = path_addr + path.len() as u64;
     code[path_p..path_p + 8].copy_from_slice(&path_addr.to_le_bytes());
-    code[buf_p1..buf_p1 + 8].copy_from_slice(&buf_addr.to_le_bytes());
-    code[buf_p2..buf_p2 + 8].copy_from_slice(&buf_addr.to_le_bytes());
     code.extend_from_slice(path);
-    code.resize(code.len() + BUF_CAP as usize, 0); // zeroed read buffer, part of the segment
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, Some((buf_addr, BUF_CAP)))
 }
 
 /// A program that spins a busy countdown loop of `iterations` in ring 3 — making **no**
@@ -902,7 +962,7 @@ pub fn demo_spin(vaddr: u64, iterations: u64, exit_code: u8, msg: &[u8]) -> Vec<
     let msg_addr = vaddr + code.len() as u64;
     code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
     code.extend_from_slice(msg);
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, None)
 }
 
 /// A program that spins `iterations` in ring 3, then reads which CPU it is running on
@@ -918,7 +978,7 @@ pub fn demo_spin_getcpu(vaddr: u64, iterations: u64) -> Vec<u8> {
     code.extend_from_slice(&MOV_RDI_RAX); // exit code = cpu id
     emit_movabs(&mut code, MOV_RAX, SYS_EXIT);
     code.extend_from_slice(&INT80);
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, None)
 }
 
 /// A program that launches two child programs **concurrently** (`SYS_SPAWN_ASYNC`), waits for
@@ -959,7 +1019,7 @@ pub fn demo_spawn_wait(vaddr: u64, path_a: &[u8], path_b: &[u8]) -> Vec<u8> {
     code[pb..pb + 8].copy_from_slice(&b_addr.to_le_bytes());
     code.extend_from_slice(path_a);
     code.extend_from_slice(path_b);
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, None)
 }
 
 /// A program that `spawn`s the program at `child_path` and exits with the child's exit code —
@@ -977,13 +1037,15 @@ pub fn demo_spawn(vaddr: u64, child_path: &[u8]) -> Vec<u8> {
     let path_addr = vaddr + code.len() as u64;
     code[path_p..path_p + 8].copy_from_slice(&path_addr.to_le_bytes());
     code.extend_from_slice(child_path);
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, None)
 }
 
 /// A program that writes `data` to `path` (`SYS_WRITEFILE`), reads it back (`SYS_READFILE`),
 /// prints what it read, and exits 0 — a userspace filesystem round trip.
 pub fn demo_writeread(vaddr: u64, path: &[u8], data: &[u8]) -> Vec<u8> {
     const BUF_CAP: u64 = 1024;
+    // The read-back buffer lives in a separate writable (W^X) segment.
+    let buf_addr = vaddr + 0x10000;
     let mut code = Vec::new();
     // writefile(path, path_len, data, data_len)
     emit_movabs(&mut code, MOV_RAX, SYS_WRITEFILE);
@@ -996,11 +1058,11 @@ pub fn demo_writeread(vaddr: u64, path: &[u8], data: &[u8]) -> Vec<u8> {
     emit_movabs(&mut code, MOV_RAX, SYS_READFILE);
     let path_p2 = emit_movabs(&mut code, MOV_RDI, 0);
     emit_movabs(&mut code, MOV_RSI, path.len() as u64);
-    let buf_p1 = emit_movabs(&mut code, MOV_RDX, 0);
+    emit_movabs(&mut code, MOV_RDX, buf_addr);
     emit_movabs(&mut code, MOV_R10, BUF_CAP);
     code.extend_from_slice(&INT80);
     code.extend_from_slice(&MOV_RDX_RAX); // rdx = bytes read
-    let buf_p2 = emit_movabs(&mut code, MOV_RSI, 0);
+    emit_movabs(&mut code, MOV_RSI, buf_addr);
     emit_movabs(&mut code, MOV_RAX, SYS_WRITE);
     emit_movabs(&mut code, MOV_RDI, 1);
     code.extend_from_slice(&INT80);
@@ -1010,14 +1072,10 @@ pub fn demo_writeread(vaddr: u64, path: &[u8], data: &[u8]) -> Vec<u8> {
 
     let path_addr = vaddr + code.len() as u64;
     let data_addr = path_addr + path.len() as u64;
-    let buf_addr = data_addr + data.len() as u64;
     code[path_p1..path_p1 + 8].copy_from_slice(&path_addr.to_le_bytes());
     code[path_p2..path_p2 + 8].copy_from_slice(&path_addr.to_le_bytes());
     code[data_p..data_p + 8].copy_from_slice(&data_addr.to_le_bytes());
-    code[buf_p1..buf_p1 + 8].copy_from_slice(&buf_addr.to_le_bytes());
-    code[buf_p2..buf_p2 + 8].copy_from_slice(&buf_addr.to_le_bytes());
     code.extend_from_slice(path);
     code.extend_from_slice(data);
-    code.resize(code.len() + BUF_CAP as usize, 0);
-    wrap_elf(vaddr, &code)
+    wrap_elf(vaddr, &code, Some((buf_addr, BUF_CAP)))
 }

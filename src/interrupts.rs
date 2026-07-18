@@ -98,6 +98,11 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     use x86_64::registers::control::Cr2;
+    // A fault taken while running in ring 3 (a userspace bug: W^X violation, wild pointer, …)
+    // kills that process rather than the kernel. Faults in ring 0 are real kernel bugs → panic.
+    if error_code.contains(PageFaultErrorCode::USER_MODE) {
+        crate::user::on_user_fault();
+    }
     panic!(
         "EXCEPTION: PAGE FAULT at {:#x} (code {:?})\n{:#?}",
         Cr2::read_raw(),

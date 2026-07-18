@@ -109,6 +109,7 @@ fn execute(line: &str) {
         "mem" => cmd_mem(),
         "uptime" => cmd_uptime(),
         "cores" => cmd_cores(),
+        "sched" => cmd_sched(),
         "bench" => cmd_bench(args),
         "panic" => panic!("panic requested from shell"),
         other => println!("unknown command: '{}' (try 'help')", other),
@@ -123,6 +124,7 @@ fn cmd_help() {
     println!("  mem     show heap usage");
     println!("  uptime  show timer ticks since boot");
     println!("  cores   show the number of online CPU cores");
+    println!("  sched   show per-core scheduler stats (tasks/steals/parks/load)");
     println!("  bench   [n]  run n compute tasks across all cores and time them");
     println!("  panic   trigger a kernel panic (demonstrates the panic handler)");
 }
@@ -139,6 +141,17 @@ fn cmd_cores() {
     use core::sync::atomic::Ordering;
     let online = crate::smp::CPUS_ONLINE.load(Ordering::SeqCst);
     println!("{online} CPU core(s) online, running the work-stealing runtime");
+}
+
+fn cmd_sched() {
+    println!("per-core scheduler stats (learned work-stealing):");
+    for (i, apic_id, s) in crate::sched::runtime::stats() {
+        let load = s.load / crate::sched::policy::SCALE;
+        println!(
+            "  core {i} (apic {apic_id}): {} run, {} steals, {} parks, load~{load}",
+            s.tasks_run, s.steals, s.parks
+        );
+    }
 }
 
 /// Completion counter for the `bench` command.

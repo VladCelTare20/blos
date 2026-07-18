@@ -26,9 +26,10 @@ fn main(boot_info: &'static BootInfo) -> ! {
     apic::init(&acpi, &mut mapper, &mut frame_allocator);
     x86_64::instructions::interrupts::enable();
 
+    let num_cpus = acpi.cpu_apic_ids.len();
     let workers = blos::sched::runtime::init(&acpi.cpu_apic_ids);
     for ((index, &apic_id), worker) in acpi.cpu_apic_ids.iter().enumerate().zip(workers) {
-        percpu::allocate(index, apic_id as u32, worker);
+        percpu::allocate(index, apic_id as u32, worker, num_cpus);
     }
     let bsp = apic::local::id();
     let bsp_index = acpi

@@ -6,6 +6,7 @@
 
 use super::deque::{self, Steal, Stealer};
 use super::injector::Injector;
+use super::policy::{self, SchedStats};
 use super::task::{self, Task, IDLE, NOTIFIED, RUNNING, RUNNING_NOTIFIED};
 use crate::{apic, interrupts, percpu};
 use alloc::sync::Arc;
@@ -134,21 +135,39 @@ fn run_task(task: Arc<Task>, cpu_index: usize) {
             }
         }
     }
+
+    // Update this core's counters + load estimate.
+    let cpu = percpu::this_cpu();
+    let depth = cpu.run_queue.len() as u64 * policy::SCALE;
+    let mut local = cpu.local.lock();
+    local.stats.tasks_run += 1;
+    local.stats.load = policy::ewma_update(local.stats.load, depth, 3);
 }
 
 /// Try to steal one handle from another core (round-robin victim order; Stage 3 makes this
 /// a learned choice).
-fn steal(cpu_index: usize) -> Option<usize> {
+fn steal(_cpu_index: usize) -> Option<usize> {
     let stealers = STEALERS.try_get().ok()?;
     let n = stealers.len();
-    for offset in 1..n {
-        let victim = (cpu_index + offset) % n;
-        loop {
+    if n < 2 {
+        return None;
+    }
+    let cpu = percpu::this_cpu();
+    // Try up to `n` bandit-chosen victims, learning from each outcome.
+    for _ in 0..n {
+        let victim = cpu.local.lock().bandit.choose_victim()?;
+        let stolen = loop {
             match stealers[victim].steal() {
-                Steal::Success(handle) => return Some(handle),
+                Steal::Success(handle) => break Some(handle),
                 Steal::Retry => continue,
-                Steal::Empty => break,
+                Steal::Empty => break None,
             }
+        };
+        let mut local = cpu.local.lock();
+        local.bandit.record(victim, stolen.is_some());
+        if stolen.is_some() {
+            local.stats.steals += 1;
+            return stolen;
         }
     }
     None
@@ -179,10 +198,24 @@ fn park(cpu_index: usize) {
         irq::enable();
         return;
     }
+    percpu::this_cpu().local.lock().stats.parks += 1;
     // Atomically enable interrupts and halt; a wake IPI that raced our park is pending and
     // fires immediately, so we never sleep through available work.
     irq::enable_and_hlt();
     parked[cpu_index].store(false, Ordering::SeqCst);
+}
+
+/// Snapshot every core's scheduler counters `(cpu_index, apic_id, stats)` for `sched`.
+pub fn stats() -> alloc::vec::Vec<(usize, u32, SchedStats)> {
+    let mut out = alloc::vec::Vec::new();
+    if let Ok(stealers) = STEALERS.try_get() {
+        for i in 0..stealers.len() {
+            if let Some(cpu) = percpu::get(i) {
+                out.push((i, cpu.apic_id, cpu.local.lock().stats));
+            }
+        }
+    }
+    out
 }
 
 /// Whether this core could make progress (used for the race-free park re-check).

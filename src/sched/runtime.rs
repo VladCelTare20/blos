@@ -29,6 +29,29 @@ static PARKED: OnceCell<Vec<AtomicBool>> = OnceCell::uninit();
 /// `cpu_index -> apic_id`, for directing wake IPIs.
 static APIC_IDS: OnceCell<Vec<u8>> = OnceCell::uninit();
 
+/// Per-core liveness heartbeat, bumped every scheduler-loop iteration. A monitor that sees a
+/// non-parked core's heartbeat frozen has found a wedged core (a parked core legitimately
+/// freezes it until woken). Indexed by `cpu_index`.
+static HEARTBEAT: [core::sync::atomic::AtomicU64; percpu::MAX_CPUS] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; percpu::MAX_CPUS];
+
+/// This core's liveness heartbeat (see [`HEARTBEAT`]).
+pub fn heartbeat(cpu_index: usize) -> u64 {
+    HEARTBEAT
+        .get(cpu_index)
+        .map_or(0, |h| h.load(Ordering::Relaxed))
+}
+
+/// Whether core `cpu_index` is currently parked (idle). A frozen heartbeat on a parked core
+/// is expected; on a non-parked core it means the core is wedged.
+pub fn is_parked(cpu_index: usize) -> bool {
+    PARKED
+        .try_get()
+        .ok()
+        .and_then(|p| p.get(cpu_index))
+        .is_some_and(|f| f.load(Ordering::Relaxed))
+}
+
 /// Initialize the runtime for `apic_ids.len()` cores. Returns one [`deque::Worker`] per
 /// core (to be stored in that core's PerCpu block); the matching stealers are kept here.
 /// Also detects the machine topology (`numa_affinities` from the ACPI SRAT, may be empty) so
@@ -329,8 +352,12 @@ pub fn run(cpu_index: usize) -> ! {
     super::thread::init_current();
     super::thread::enable_preemption();
     loop {
-        // Between iterations the executor holds no RCU references — a quiescent state. (A
-        // read section runs preemption-disabled, so it always completes before we get here.)
+        // Liveness heartbeat for the watchdog + a quiescent state for RCU (the executor holds
+        // no RCU references between iterations — read sections run preemption-disabled, so
+        // they always complete before we get here).
+        if let Some(h) = HEARTBEAT.get(cpu_index) {
+            h.fetch_add(1, Ordering::Relaxed);
+        }
         rcu::quiescent_state(cpu_index);
         match next_task(cpu_index) {
             Some(task) => run_task(task, cpu_index),

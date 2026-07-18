@@ -183,6 +183,21 @@ impl Scheduler {
 static SCHED: [Mutex<Option<Scheduler>>; MAX_APIC] = [const { Mutex::new(None) }; MAX_APIC];
 static PREEMPT_ENABLED: AtomicBool = AtomicBool::new(false);
 
+/// Per-core observability: total context switches and how many of those were timer-forced
+/// preemptions (vs. cooperative yields). Indexed by APIC id.
+static SWITCHES: [core::sync::atomic::AtomicU64; MAX_APIC] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
+static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
+
+/// This core's `(context_switches, preemptions)` counters — backs the `sched` shell command.
+pub fn thread_stats(apic_id: u8) -> (u64, u64) {
+    (
+        SWITCHES[apic_id as usize].load(Ordering::Relaxed),
+        PREEMPTIONS[apic_id as usize].load(Ordering::Relaxed),
+    )
+}
+
 fn this_sched() -> &'static Mutex<Option<Scheduler>> {
     &SCHED[apic::local::id() as usize]
 }
@@ -334,6 +349,7 @@ pub fn on_timer_tick() {
     }
     if has_other_ready() {
         crate::apic::timer_rearm();
+        PREEMPTIONS[apic::local::id() as usize].fetch_add(1, Ordering::Relaxed);
         yield_now();
     }
 }
@@ -393,6 +409,7 @@ pub fn yield_now() {
     };
 
     if let Some((prev, next)) = choice {
+        SWITCHES[apic::local::id() as usize].fetch_add(1, Ordering::Relaxed);
         // SAFETY: `prev` is written before we run `next` (so before any realloc from a
         // spawn on the resumed thread); slots are push-only so `cur`/`next` stay valid.
         unsafe { switch(prev, next) };
@@ -570,6 +587,22 @@ mod tests {
             "nearer deadline should run first (early={}, late={})",
             EARLY_POS.load(Ordering::SeqCst),
             LATE_POS.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test_case]
+    fn context_switches_are_counted() {
+        let apic = crate::apic::local::id() as u8;
+        let (before, _) = super::thread_stats(apic);
+        init_current();
+        spawn(thread_a);
+        for _ in 0..100 {
+            yield_now();
+        }
+        let (after, _) = super::thread_stats(apic);
+        assert!(
+            after > before,
+            "context switches not counted ({before} → {after})"
         );
     }
 }

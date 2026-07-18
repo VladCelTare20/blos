@@ -111,6 +111,7 @@ fn execute(line: &str) {
         "cores" => cmd_cores(),
         "sched" => cmd_sched(),
         "topology" => cmd_topology(),
+        "watchdog" => cmd_watchdog(),
         "bench" => cmd_bench(args),
         "panic" => panic!("panic requested from shell"),
         other => println!("unknown command: '{}' (try 'help')", other),
@@ -127,6 +128,7 @@ fn cmd_help() {
     println!("  cores   show the number of online CPU cores");
     println!("  sched   show per-core scheduler stats (tasks/steals/parks/load)");
     println!("  topology  show detected CPU topology (SMT/LLC/NUMA + steal order)");
+    println!("  watchdog  sample per-core liveness (advancing / parked / stalled)");
     println!("  bench   [n]  run n compute tasks across all cores and time them");
     println!("  panic   trigger a kernel panic (demonstrates the panic handler)");
 }
@@ -149,10 +151,36 @@ fn cmd_sched() {
     println!("per-core scheduler stats (learned work-stealing):");
     for (i, apic_id, s) in crate::sched::runtime::stats() {
         let load = s.load / crate::sched::policy::SCALE;
+        let (switches, preempts) = crate::sched::thread::thread_stats(apic_id as u8);
         println!(
-            "  core {i} (apic {apic_id}): {} run, {} steals, {} parks, load~{load}",
+            "  core {i} (apic {apic_id}): {} run, {} steals, {} parks, load~{load}, \
+             {switches} switches ({preempts} preempt)",
             s.tasks_run, s.steals, s.parks
         );
+    }
+}
+
+fn cmd_watchdog() {
+    use core::sync::atomic::Ordering;
+    let n = crate::smp::CPUS_ONLINE.load(Ordering::SeqCst);
+    // Sample each core's heartbeat, wait a fixed TSC interval, then sample again.
+    let before: alloc::vec::Vec<u64> = (0..n).map(crate::sched::runtime::heartbeat).collect();
+    let start = rdtsc();
+    let interval = crate::apic::tsc_hz() / 20; // ~50 ms
+    while rdtsc().wrapping_sub(start) < interval {
+        core::hint::spin_loop();
+    }
+    println!("watchdog: per-core liveness over ~50ms");
+    for (i, &b) in before.iter().enumerate() {
+        let delta = crate::sched::runtime::heartbeat(i).wrapping_sub(b);
+        let status = if delta > 0 {
+            "advancing"
+        } else if crate::sched::runtime::is_parked(i) {
+            "parked (idle)"
+        } else {
+            "STALLED"
+        };
+        println!("  core {i}: +{delta} loops  [{status}]");
     }
 }
 

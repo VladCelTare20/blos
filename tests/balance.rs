@@ -78,6 +78,13 @@ fn main(boot_info: &'static BootInfo) -> ! {
         core::hint::spin_loop();
     }
 
+    // Liveness: the executor cores bumped their heartbeats while running the workload.
+    let max_beats = (0..num_cpus)
+        .map(sched::runtime::heartbeat)
+        .max()
+        .unwrap_or(0);
+    assert!(max_beats > 0, "no core reported a liveness heartbeat");
+
     let cores = CORES_SEEN.load(Ordering::Relaxed);
     let distinct = cores.count_ones();
     serial_println!();

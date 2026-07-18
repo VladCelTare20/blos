@@ -20,10 +20,15 @@ never assumed.
 - **Memory management** — reads the bootloader memory map, an `OffsetPageTable` over
   physical memory, a bootinfo-backed frame allocator, and a `linked_list_allocator`
   kernel heap (`Box`/`Vec`/`String` all work).
-- **Concurrency** — a cooperative `async`/`await` executor with real `Waker` support that
-  parks the CPU (race-free `hlt`) when idle.
+- **Real SMP ("Hydra")** — boots *every* CPU core (ACPI/MADT discovery, Local+IO APIC,
+  AP trampoline via INIT-SIPI-SIPI) and runs a per-core **work-stealing** runtime over
+  async tasks (lock-free Chase-Lev deques + a shared injector). A **learned balancer** —
+  fixed-point EWMA load + an ε-greedy multi-armed bandit — steers which cores to steal
+  from. **Preemptive kernel threads** (context switch + LAPIC-timer preemption) time-slice
+  even non-yielding work.
 - **Async keyboard** — the IRQ only enqueues scancodes; an async task decodes them.
-- **Interactive shell** — `help`, `echo`, `clear`, `mem`, `uptime`, `panic`.
+- **Interactive shell** — `help`, `echo`, `clear`, `mem`, `uptime`, `cores`, `sched`,
+  `bench`, `panic`.
 - **Customizable** — colors, PIC offsets, and heap size live in one `config` module;
   Cargo features toggle the shell and serial logging.
 
@@ -76,11 +81,18 @@ src/
   serial.rs      16550 UART + serial_println!
   gdt.rs         GDT + TSS with the double-fault IST stack
   interrupts.rs  IDT, exception handlers, PIC, timer + keyboard IRQs
-  memory.rs      paging (OffsetPageTable) + bootinfo frame allocator
+  memory.rs      paging (OffsetPageTable) + bootinfo frame allocator + MMIO/identity maps
   allocator.rs   kernel heap (linked_list_allocator global allocator)
   shell.rs       interactive shell (line editing + commands)
-  task/          async: Task/TaskId, the executor, and the keyboard stream
-tests/           basic_boot, heap_allocation, stack_overflow (in-QEMU integration tests)
+  acpi.rs        RSDP/MADT discovery (CPUs, LAPIC, IO-APIC)
+  apic/          Local APIC + IO-APIC (replaces the 8259 PIC); LAPIC timer + IPIs
+  percpu.rs      per-CPU state via the GS base
+  smp/           AP bring-up: real-mode->long-mode trampoline + INIT-SIPI-SIPI
+  sched/         Hydra runtime: deque, injector, task state machine, runtime,
+                 learned policy (EWMA + bandit), preemptive threads
+  task/          async: Task/TaskId, single-core executor, keyboard stream
+tests/           basic_boot, heap_allocation, stack_overflow, smp, scheduler, preempt
+docs/            design spec + implementation plan (docs/superpowers/)
 ```
 
 ## Customization

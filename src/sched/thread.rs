@@ -284,6 +284,20 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     }
 }
 
+/// Number of runnable (non-finished) threads on the core with APIC id `apic_id`, or
+/// `usize::MAX` if it has no scheduler yet (so it is never chosen as "least loaded"). Used
+/// for placement load-balancing.
+pub fn runnable_count(apic_id: u8) -> usize {
+    interrupts::without_interrupts(|| {
+        SCHED[apic_id as usize]
+            .lock()
+            .as_ref()
+            .map_or(usize::MAX, |s| {
+                s.slots.iter().filter(|sl| !sl.finished).count()
+            })
+    })
+}
+
 /// Whether this core has a runnable thread other than the current one — the async idle
 /// loop uses this to decide whether to yield to a compute thread or park.
 pub fn has_other_ready() -> bool {

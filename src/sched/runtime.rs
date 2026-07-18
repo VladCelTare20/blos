@@ -52,6 +52,23 @@ pub fn init(apic_ids: &[u8], numa_affinities: &[(u32, u32)]) -> Vec<deque::Worke
     workers
 }
 
+/// Spawn a compute thread on the **least-loaded** core (fewest runnable threads) — active,
+/// push-based load balancing done at placement time. This spreads CPU-bound threads across
+/// idle cores without the hazards of migrating a thread mid-context-switch. Falls back to the
+/// local core before the runtime knows the topology.
+pub fn spawn_thread_balanced(entry: extern "C" fn() -> !) {
+    let Ok(apic_ids) = APIC_IDS.try_get() else {
+        super::thread::spawn(entry);
+        return;
+    };
+    let target = apic_ids
+        .iter()
+        .copied()
+        .min_by_key(|&a| super::thread::runnable_count(a))
+        .unwrap_or_else(|| apic::local::id() as u8);
+    super::thread::spawn_on(target, entry);
+}
+
 /// Spawn a future as a new task on the runtime.
 pub fn spawn(future: impl Future<Output = ()> + Send + 'static) {
     schedule(Task::new(future));

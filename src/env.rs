@@ -16,6 +16,32 @@ lazy_static! {
     static ref CWD: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
     /// Each process's environment variables (name → value), by pid.
     static ref ENV: Mutex<BTreeMap<u64, BTreeMap<String, String>>> = Mutex::new(BTreeMap::new());
+    /// Each process's user id, by pid. A pid with no entry is root (uid 0).
+    static ref UID: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+}
+
+/// Run `f` with the uid map locked and interrupts off.
+fn with_uid<R>(f: impl FnOnce(&mut BTreeMap<u64, u32>) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| f(&mut UID.lock()))
+}
+
+/// Process `pid`'s user id (0 = root, the default).
+pub fn get_uid(pid: u64) -> u32 {
+    with_uid(|u| u.get(&pid).copied().unwrap_or(0))
+}
+
+/// Set process `pid`'s user id to `uid`. Only **root** (current uid 0) may change it (a `login`
+/// program authenticates as root and then drops to the user's uid); a non-root process may only
+/// re-assert its own uid. Returns whether it was allowed — so a program can never escalate.
+pub fn set_uid(pid: u64, uid: u32) -> bool {
+    let current = get_uid(pid);
+    if current != 0 && uid != current {
+        return false;
+    }
+    with_uid(|u| {
+        u.insert(pid, uid);
+    });
+    true
 }
 
 /// Run `f` with the cwd map locked and interrupts off (see the module note).
@@ -98,14 +124,21 @@ pub fn inherit(parent: u64, child: u64) {
             e.insert(child, vars);
         }
     });
+    let uid = get_uid(parent);
+    with_uid(|u| {
+        u.insert(child, uid);
+    });
 }
 
-/// Drop process `pid`'s environment (cwd + variables) — called on exit.
+/// Drop process `pid`'s environment (cwd + variables + uid) — called on exit.
 pub fn exit_process(pid: u64) {
     with_cwd(|c| {
         c.remove(&pid);
     });
     with_env(|e| {
         e.remove(&pid);
+    });
+    with_uid(|u| {
+        u.remove(&pid);
     });
 }

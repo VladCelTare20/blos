@@ -54,6 +54,8 @@ pub const SYS_READKEY: u64 = 39;
 pub const SYS_SCREEN_BLIT: u64 = 40;
 pub const SYS_SCREEN_CURSOR: u64 = 41;
 pub const SYS_SCREEN_DIMS: u64 = 42;
+pub const SYS_GETUID: u64 = 43;
+pub const SYS_SETUID: u64 = 44;
 
 // Navigation-key codes returned by [`read_key`] (above the Unicode range, so they never collide
 // with a typed character). Must match `blos::task::keyboard`.
@@ -496,6 +498,16 @@ pub fn screen_cursor(row: usize, col: usize) {
 pub fn screen_dims() -> (usize, usize) {
     let d = syscall(SYS_SCREEN_DIMS, 0, 0, 0, 0);
     ((d >> 32) as usize, (d & 0xFFFF_FFFF) as usize)
+}
+
+/// This process's user id (0 = root).
+pub fn getuid() -> u32 {
+    syscall(SYS_GETUID, 0, 0, 0, 0) as u32
+}
+
+/// Change this process's user id; returns whether it was permitted (only root may change it).
+pub fn setuid(uid: u32) -> bool {
+    syscall(SYS_SETUID, uid as u64, 0, 0, 0) != u64::MAX
 }
 
 /// Read a line of console input into `buf` (without the trailing newline); returns its length.

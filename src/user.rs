@@ -68,6 +68,8 @@ pub const SYS_READKEY: u64 = 39;
 pub const SYS_SCREEN_BLIT: u64 = 40;
 pub const SYS_SCREEN_CURSOR: u64 = 41;
 pub const SYS_SCREEN_DIMS: u64 = 42;
+pub const SYS_GETUID: u64 = 43;
+pub const SYS_SETUID: u64 = 44;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -1091,6 +1093,22 @@ fn sys_screen_dims() -> u64 {
     (crate::vga_buffer::SCREEN_ROWS as u64) << 32 | crate::vga_buffer::SCREEN_COLS as u64
 }
 
+/// `getuid()` → the calling process's user id (0 = root).
+fn sys_getuid() -> u64 {
+    crate::env::get_uid(crate::sched::thread::current_user_pid()) as u64
+}
+
+/// `setuid(uid)` → change the calling process's user id. Returns 0 on success, or `u64::MAX` if
+/// not permitted (only root may change it; see [`crate::env::set_uid`]).
+fn sys_setuid(uid: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    if crate::env::set_uid(pid, uid as u32) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
 /// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing
 /// newline); returns its length.
 fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {
@@ -1250,6 +1268,8 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_SCREEN_BLIT => sys_screen_blit(frame.rdi, frame.rsi),
         SYS_SCREEN_CURSOR => sys_screen_cursor(frame.rdi, frame.rsi),
         SYS_SCREEN_DIMS => sys_screen_dims(),
+        SYS_GETUID => sys_getuid(),
+        SYS_SETUID => sys_setuid(frame.rdi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

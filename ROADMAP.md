@@ -128,4 +128,8 @@ make it real, fast, and stable.**
   - *Text editor* (`tests/edit.rs`): `/bin/edit` — a full-screen editor with cursor navigation,
     scrolling, insert/delete, and an Esc save/quit menu. Backed by `SYS_SCREEN_BLIT`/`_CURSOR`/
     `_DIMS` (a minimal random-access VGA API alongside the scrolling console).
-  - *Remaining M6:* users/login; a minimal init/service manager.
+  - *Multi-user login* (`tests/login.rs`): per-process uid (`src/env.rs`); `SYS_GETUID`/`SYS_SETUID`
+    (setuid is root-gated, so a process can never escalate). `/bin/login` authenticates against
+    `/etc/passwd` (`name:sha256hex:uid:home`) — SHA-256'd password — then **forks**, drops to the
+    user's uid, sets `USER`/`HOME`/cwd, and runs their shell; `/bin/whoami` maps the uid back to a
+    name; `/bin/init` keeps the login prompt running. **M6 complete.**

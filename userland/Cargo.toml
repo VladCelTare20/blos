@@ -163,3 +163,15 @@ path = "src/bin/cp.rs"
 [[bin]]
 name = "edit"
 path = "src/bin/edit.rs"
+
+[[bin]]
+name = "whoami"
+path = "src/bin/whoami.rs"
+
+[[bin]]
+name = "login"
+path = "src/bin/login.rs"
+
+[[bin]]
+name = "init"
+path = "src/bin/init.rs"

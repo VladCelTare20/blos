@@ -74,6 +74,12 @@ pub static UNIQ: &[u8] = include_bytes!(env!("USERLAND_UNIQ"));
 pub static CP: &[u8] = include_bytes!(env!("USERLAND_CP"));
 /// The `edit` program: a full-screen text editor.
 pub static EDIT: &[u8] = include_bytes!(env!("USERLAND_EDIT"));
+/// The `whoami` program: prints the current user's name.
+pub static WHOAMI: &[u8] = include_bytes!(env!("USERLAND_WHOAMI"));
+/// The `login` program: authenticates a user and starts their shell.
+pub static LOGIN: &[u8] = include_bytes!(env!("USERLAND_LOGIN"));
+/// The `init` program: the first user process; keeps the login prompt running.
+pub static INIT: &[u8] = include_bytes!(env!("USERLAND_INIT"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -113,6 +119,9 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/uniq", UNIQ),
     ("/bin/cp", CP),
     ("/bin/edit", EDIT),
+    ("/bin/whoami", WHOAMI),
+    ("/bin/login", LOGIN),
+    ("/bin/init", INIT),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

@@ -31,7 +31,7 @@ fn main(boot_info: &'static BootInfo) -> ! {
     // Build and load a tiny userspace program.
     let elf = user::demo_program(LOAD_VADDR, EXIT_CODE, b"[ring3] hello from userspace!\n");
     let image =
-        user::load_elf(&elf, &mut mapper, &mut frame_allocator, phys_offset).expect("load_elf");
+        user::load_elf(&elf, &mut mapper, &mut frame_allocator, phys_offset, "").expect("load_elf");
     assert_eq!(image.entry, LOAD_VADDR, "entry point");
 
     serial_println!();
@@ -51,7 +51,7 @@ fn main(boot_info: &'static BootInfo) -> ! {
     fs::write("/bin/hello", &user::demo_hello()).expect("write /bin/hello");
 
     let bytes = fs::read("/bin/hello").expect("read /bin/hello");
-    let image2 = memory::with_global(|m, fa, off| user::load_elf(&bytes, m, fa, off))
+    let image2 = memory::with_global(|m, fa, off| user::load_elf(&bytes, m, fa, off, ""))
         .expect("global memory manager installed")
         .expect("valid ELF");
     serial_println!();

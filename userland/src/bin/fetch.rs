@@ -6,8 +6,7 @@
 use rt::{args, entry, lookup, println, write, TcpStream};
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 128];
-    let Some(target) = args(&mut abuf).nth(1) else {
+    let Some(target) = args().nth(1) else {
         println!("usage: fetch <ip|host>");
         return 1;
     };

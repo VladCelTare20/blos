@@ -5,8 +5,7 @@
 use rt::{args, entry, println, write_file};
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 256];
-    let mut it = args(&mut abuf);
+    let mut it = args();
     it.next(); // skip argv[0]
     let (Some(path), Some(text)) = (it.next(), it.next()) else {
         println!("usage: write <path> <text>");

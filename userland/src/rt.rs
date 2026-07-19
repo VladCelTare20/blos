@@ -1,9 +1,10 @@
 //! The BlOS user runtime (`rt`): the thin layer every userspace program links against —
 //! syscall wrappers, program entry, formatted console I/O, and the panic handler.
 //!
-//! The syscall ABI matches the kernel (`int 0x80`, number in `rax`, arguments in
+//! The syscall ABI matches the kernel (the `syscall` instruction; number in `rax`, arguments in
 //! `rdi/rsi/rdx/r10`, result in `rax`). The kernel's entry stub preserves every register except
-//! `rax`, so the inline-asm wrappers only need to name the ones they use.
+//! `rax`, so the inline-asm wrappers only need to name the ones they use. A program's `argc`/`argv`
+//! arrive on its stack (SysV layout), captured by `_start` — see the [`entry`] macro and [`args`].
 #![no_std]
 
 use core::arch::asm;
@@ -21,7 +22,7 @@ pub const SYS_GETCPU: u64 = 7;
 pub const SYS_SPAWN_ASYNC: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
-pub const SYS_ARGS: u64 = 11;
+// 11 retired: arguments now arrive on the stack (SysV argc/argv), read via `args()`.
 pub const SYS_LISTDIR: u64 = 12;
 pub const SYS_PING: u64 = 13;
 pub const SYS_DNS: u64 = 14;
@@ -134,17 +135,52 @@ pub fn spawn_args(path: &str, args: &str) -> u64 {
     )
 }
 
-/// Copy this process's raw argument line into `buf`; returns its length.
-pub fn read_args(buf: &mut [u8]) -> usize {
-    syscall(SYS_ARGS, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) as usize
+// The process's argument vector, captured by `_start` from the SysV stack the kernel set up (see
+// the `entry!` macro). Stored as raw pointers because they point into our own stack, live for the
+// whole program.
+static ARGC: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+static ARGV: core::sync::atomic::AtomicPtr<*const u8> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// Record this process's `argc`/`argv`. Called once by `_start`; not for general use.
+#[doc(hidden)]
+pub fn __set_args(argc: usize, argv: *const *const u8) {
+    ARGC.store(argc, core::sync::atomic::Ordering::Relaxed);
+    ARGV.store(argv as *mut _, core::sync::atomic::Ordering::Relaxed);
 }
 
-/// This process's arguments as whitespace-separated words (`argv`), read into the scratch `buf`.
-/// `argv[0]` is the program name.
-pub fn args(buf: &mut [u8]) -> core::str::SplitAsciiWhitespace<'_> {
-    let n = read_args(buf);
-    let s = core::str::from_utf8(&buf[..n]).unwrap_or("");
-    s.split_ascii_whitespace()
+/// The number of command-line arguments (`argv.len()`); `argv[0]` is the program name.
+pub fn argc() -> usize {
+    ARGC.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// The `i`-th command-line argument as a string, or `None` if out of range.
+pub fn arg(i: usize) -> Option<&'static str> {
+    if i >= argc() {
+        return None;
+    }
+    let argv = ARGV.load(core::sync::atomic::Ordering::Relaxed) as *const *const u8;
+    if argv.is_null() {
+        return None;
+    }
+    // SAFETY: argv[i] is a NUL-terminated string the kernel placed on our stack; it stays valid
+    // and readable for the whole program.
+    unsafe {
+        let p = *argv.add(i);
+        if p.is_null() {
+            return None;
+        }
+        let mut len = 0;
+        while *p.add(len) != 0 {
+            len += 1;
+        }
+        core::str::from_utf8(core::slice::from_raw_parts(p, len)).ok()
+    }
+}
+
+/// This process's arguments (`argv`) as an iterator of strings; `argv[0]` is the program name.
+pub fn args() -> impl Iterator<Item = &'static str> {
+    (0..argc()).filter_map(arg)
 }
 
 /// List directory `path` into `buf` as newline-separated entry names (a trailing `/` marks
@@ -293,13 +329,27 @@ macro_rules! println {
     ($($arg:tt)*) => {{ $crate::_print(format_args!($($arg)*)); $crate::print("\n"); }};
 }
 
-/// Define a program's entry point. `_start` calls `main`, then exits 0 (or with the code `main`
-/// returns via `Into<u64>`).
+/// Define a program's entry point. The kernel enters at `_start` with the SysV initial stack in
+/// place — `[rsp]` = `argc`, `[rsp+8]` = `&argv[0]` — so `_start` is naked: it hands those to the
+/// runtime (for [`args`]), then calls `main` and exits with its code (`()` → 0).
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         #[no_mangle]
+        #[unsafe(naked)]
         pub extern "C" fn _start() -> ! {
+            core::arch::naked_asm!(
+                "mov rdi, [rsp]",     // argc
+                "lea rsi, [rsp + 8]", // &argv[0]
+                "and rsp, -16",       // 16-byte-align the stack for the call (SysV ABI)
+                "call {shim}",
+                "ud2",
+                shim = sym __blos_start_shim,
+            )
+        }
+        /// Trampoline off the naked `_start`: capture argv, run `main`, exit with its code.
+        extern "C" fn __blos_start_shim(argc: usize, argv: *const *const u8) -> ! {
+            $crate::__set_args(argc, argv);
             let code: u64 = $crate::Exit::into_code($main());
             $crate::exit(code)
         }

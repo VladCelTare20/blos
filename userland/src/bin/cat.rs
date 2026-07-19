@@ -5,8 +5,7 @@
 use rt::{args, entry, println, read_file, write};
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 256];
-    let Some(path) = args(&mut abuf).nth(1) else {
+    let Some(path) = args().nth(1) else {
         println!("usage: cat <file>");
         return 1;
     };

@@ -34,7 +34,9 @@ pub const SYS_GETCPU: u64 = 7;
 pub const SYS_SPAWN_ASYNC: u64 = 8;
 pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
-pub const SYS_ARGS: u64 = 11;
+/// Retired: a process now reads its arguments from its stack (SysV `argc`/`argv`), not a syscall.
+/// The number stays reserved so the rest of the ABI keeps its values.
+pub const _SYS_ARGS_RETIRED: u64 = 11;
 pub const SYS_LISTDIR: u64 = 12;
 pub const SYS_PING: u64 = 13;
 pub const SYS_DNS: u64 = 14;
@@ -204,13 +206,13 @@ pub fn reap_dead() {
 /// launches from kernel context.
 pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
     let elf = crate::fs::read(path).ok()?;
-    let proc =
-        crate::memory::with_global(|_m, fa, phys| crate::process::Process::load(&elf, fa, phys))??;
-    // Register the orphan + record its args atomically w.r.t. this core so the child cannot run
-    // (and exit, and be reclaimed) before its bookkeeping is in place.
+    let proc = crate::memory::with_global(|_m, fa, phys| {
+        crate::process::Process::load_with_args(&elf, args, fa, phys)
+    })??;
+    // Register the orphan atomically w.r.t. this core so the child cannot run (and exit, and be
+    // reclaimed) before its bookkeeping is in place. Its args already live on its stack.
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
-        PID_ARGS.lock().insert(pid, args.as_bytes().to_vec());
         proc_register(pid, true); // fire-and-forget: the reaper drops the entry, no waiter collects
         crate::sched::thread::mark_orphan(pid);
         pid
@@ -560,8 +562,9 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let Ok(elf) = crate::fs::read(path) else {
         return u64::MAX;
     };
+    // `argv[0]` = the path (this nested-spawn form carries no extra arguments).
     let loaded = crate::memory::with_global(|_mapper, fa, phys| {
-        crate::process::Process::load(&elf, fa, phys)
+        crate::process::Process::load_with_args(&elf, path, fa, phys)
     });
     let Some(Some(child)) = loaded else {
         return u64::MAX;
@@ -576,12 +579,6 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     code
 }
 
-lazy_static! {
-    /// The command-line arguments of each live process, by pid. A child reads its own via
-    /// [`SYS_ARGS`]; the entry is dropped when the process exits.
-    static ref PID_ARGS: Mutex<BTreeMap<u64, Vec<u8>>> = Mutex::new(BTreeMap::new());
-}
-
 /// `spawn_async(path, path_len, args, args_len)` → load the program at `path` into its own address
 /// space and hand it to the scheduler as a **concurrent** preemptible process, returning its pid
 /// (0 on error). `args` is the whitespace-separated argument line the child reads via `SYS_ARGS`
@@ -593,7 +590,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     };
     // Snapshot the args (or default to the path) before spawning, while still in the parent's
     // address space where the pointer is valid.
-    let args: Vec<u8> = if args_len == 0 {
+    let args_bytes: Vec<u8> = if args_len == 0 {
         path.as_bytes().to_vec()
     } else {
         match user_bytes(args_ptr, args_len) {
@@ -601,39 +598,24 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
             None => return 0,
         }
     };
+    let args = core::str::from_utf8(&args_bytes).unwrap_or(path);
     let Ok(elf) = crate::fs::read(path) else {
         return 0;
     };
     let loaded = crate::memory::with_global(|_mapper, fa, phys| {
-        crate::process::Process::load(&elf, fa, phys)
+        crate::process::Process::load_with_args(&elf, args, fa, phys)
     });
     let Some(Some(child)) = loaded else {
         return 0;
     };
     let pid = child.spawn();
-    // Record args + mark the child live *before returning to the caller* — safe because this core
+    // Register + mark the child orphan *before returning to the caller* — safe because this core
     // runs the syscall with interrupts masked, so the child (queued here) cannot run or exit yet.
-    // The parent collects the result with `wait`, but nothing frees the child's address space, so
-    // register it as an orphan for the reaper to reclaim once it exits.
-    PID_ARGS.lock().insert(pid, args);
+    // Its args already live on its own stack (SysV argc/argv). The parent collects the result with
+    // `wait`, but nothing frees the child's address space, so the reaper reclaims it on exit.
     proc_register(pid, false); // the parent collects the result with `wait`
     crate::sched::thread::mark_orphan(pid);
     pid
-}
-
-/// `args(buf, buf_cap)` → copy the calling process's argument line into `buf`; returns its length.
-fn sys_args(buf_ptr: u64, buf_cap: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
-    let args = PID_ARGS.lock();
-    let Some(data) = args.get(&pid) else {
-        return 0;
-    };
-    let n = core::cmp::min(data.len() as u64, buf_cap);
-    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
-        return 0;
-    };
-    dst.copy_from_slice(&data[..n as usize]);
-    n
 }
 
 /// `listdir(path, path_len, buf, buf_cap)` → write the directory's entries into `buf` as
@@ -669,14 +651,14 @@ fn sys_listdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 
 /// exits.
 pub fn run_program(path: &str, args: &str) -> Option<u64> {
     let elf = crate::fs::read(path).ok()?;
-    let proc =
-        crate::memory::with_global(|_m, fa, phys| crate::process::Process::load(&elf, fa, phys))??;
+    let proc = crate::memory::with_global(|_m, fa, phys| {
+        crate::process::Process::load_with_args(&elf, args, fa, phys)
+    })??;
     let cr3 = proc.cr3();
-    // Spawn + record args atomically w.r.t. this core, so the child can't run (and read its
-    // args, or exit) before its bookkeeping is in place.
+    // Spawn + register atomically w.r.t. this core, so the child can't run (or exit) before its
+    // bookkeeping is in place. Its args already live on its stack (SysV argc/argv).
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
-        PID_ARGS.lock().insert(pid, args.as_bytes().to_vec());
         proc_register(pid, false); // we wait for and collect this child below
         pid
     });
@@ -797,10 +779,9 @@ fn terminate(code: u64) -> ! {
     LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
     let pid = crate::sched::thread::current_user_pid();
     if pid != 0 {
-        // Reclaim the process's kernel-side resources: its open sockets and its argument record.
+        // Reclaim the process's kernel-side resources: its open sockets and its exit record.
         crate::net::socket::close_owned_by(pid);
         proc_set_exit(pid, code);
-        PID_ARGS.lock().remove(&pid);
     }
     crate::sched::thread::exit();
 }
@@ -827,7 +808,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_SPAWN_ASYNC => sys_spawn_async(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WAIT => sys_wait(frame.rdi),
         SYS_READLINE => sys_readline(frame.rdi, frame.rsi),
-        SYS_ARGS => sys_args(frame.rdi, frame.rsi),
+        // SYS_ARGS retired: a process reads its argv from its stack (SysV argc/argv), not a syscall.
         SYS_LISTDIR => sys_listdir(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_PING => sys_ping(frame.rdi),
         SYS_DNS => sys_dns(frame.rdi, frame.rsi),
@@ -968,13 +949,15 @@ fn rd_u64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
-/// Load a static ELF64 executable into user memory and set up a user stack. Returns the image,
-/// or `None` if the ELF is malformed / not an x86-64 executable.
+/// Load a static ELF64 executable into user memory and set up a user stack carrying `args` as the
+/// SysV `argc`/`argv` (whitespace-separated; `argv[0]` is the first word). Returns the image, or
+/// `None` if the ELF is malformed / not an x86-64 executable.
 pub fn load_elf(
     elf: &[u8],
     mapper: &mut OffsetPageTable,
     fa: &mut impl FrameAllocator<Size4KiB>,
     phys_offset: u64,
+    args: &str,
 ) -> Option<UserImage> {
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 || elf[5] != 1 {
         return None; // not ELF, not 64-bit, or not little-endian
@@ -1048,10 +1031,74 @@ pub fn load_elf(
         USER_STACK_PAGES,
         stack_flags,
     );
-    Some(UserImage {
-        entry,
-        stack_top: USER_STACK_TOP - 16, // 16-byte aligned, a little headroom
-    })
+    // Lay out argc/argv on the freshly mapped stack; the returned rsp is where `_start` reads them.
+    let stack_top = build_arg_stack(mapper, phys_offset, args);
+    Some(UserImage { entry, stack_top })
+}
+
+/// Lay out the SysV initial process stack at the top of the (already-mapped) user stack — `argc`,
+/// the `argv[]` pointers + a NULL terminator, an empty `envp` (NULL), a minimal auxv (`AT_NULL`),
+/// then the argument strings — and return the initial rsp: the 16-byte-aligned address of `argc`,
+/// exactly where a program's `_start` finds its arguments. `args` is the whitespace-separated
+/// command line; `argv[0]` is its first word (the program name).
+fn build_arg_stack(mapper: &mut OffsetPageTable, phys_offset: u64, args: &str) -> u64 {
+    let tokens: Vec<&str> = args.split_whitespace().collect();
+    let argc = tokens.len();
+
+    // Pack the argument strings ending at the stack top; remember each one's user address.
+    let total: u64 = tokens.iter().map(|t| t.len() as u64 + 1).sum();
+    let str_base = (USER_STACK_TOP - total) & !0xF;
+    let mut strs: Vec<u8> = Vec::with_capacity(total as usize);
+    let mut ptrs: Vec<u64> = Vec::with_capacity(argc);
+    for t in &tokens {
+        ptrs.push(str_base + strs.len() as u64);
+        strs.extend_from_slice(t.as_bytes());
+        strs.push(0);
+    }
+
+    // The pointer block below the strings: argc, argv[] + NULL, envp NULL, auxv AT_NULL (type,val).
+    let words = 1 + (argc + 1) + 1 + 2;
+    let rsp = (str_base - words as u64 * 8) & !0xF; // argc address, 16-aligned per the SysV ABI
+    let mut block: Vec<u64> = Vec::with_capacity(words);
+    block.push(argc as u64);
+    block.extend_from_slice(&ptrs);
+    block.push(0); // argv terminator
+    block.push(0); // envp terminator
+    block.push(0); // auxv AT_NULL type
+    block.push(0); // auxv AT_NULL value
+
+    // SAFETY: reinterpret the u64 words as bytes to copy them; the layout is exactly what the ABI
+    // expects little-endian in memory.
+    let block_bytes =
+        unsafe { core::slice::from_raw_parts(block.as_ptr() as *const u8, block.len() * 8) };
+    copy_to_user(mapper, phys_offset, rsp, block_bytes);
+    copy_to_user(mapper, phys_offset, str_base, &strs);
+    rsp
+}
+
+/// Copy `src` into the process's address space at user address `vaddr`, page by page through the
+/// physical map — the target pages belong to `mapper`, which may not be the active CR3, so a direct
+/// write through `vaddr` could fault. The range must be mapped writable (it lies in the user stack).
+fn copy_to_user(mapper: &mut OffsetPageTable, phys_offset: u64, vaddr: u64, src: &[u8]) {
+    let mut copied = 0usize;
+    while copied < src.len() {
+        let va = vaddr + copied as u64;
+        let page_off = (va & 0xFFF) as usize;
+        let n = core::cmp::min(src.len() - copied, 0x1000 - page_off);
+        let phys = mapper
+            .translate_addr(VirtAddr::new(va))
+            .expect("user arg-stack page not mapped");
+        // SAFETY: `phys` backs this just-mapped writable user page; the physical map reaches it
+        // regardless of the active address space.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                src[copied..].as_ptr(),
+                (phys_offset + phys.as_u64()) as *mut u8,
+                n,
+            );
+        }
+        copied += n;
+    }
 }
 
 /// The built-in demo: a static ELF at [`DEMO_LOAD_ADDR`] that greets from ring 3 and exits 0.

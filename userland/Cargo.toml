@@ -61,6 +61,10 @@ path = "src/bin/nettest.rs"
 name = "sysct"
 path = "src/bin/sysct.rs"
 
+[[bin]]
+name = "argvtest"
+path = "src/bin/argvtest.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

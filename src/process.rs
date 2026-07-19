@@ -165,15 +165,27 @@ impl Process {
         crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top)
     }
 
-    /// Load an ELF into a fresh, isolated address space.
+    /// Load an ELF into a fresh, isolated address space, with no command-line arguments (`argc`
+    /// is 0). For programs launched with arguments, use [`Process::load_with_args`].
     pub fn load(
         elf: &[u8],
         fa: &mut impl FrameAllocator<Size4KiB>,
         phys_offset: u64,
     ) -> Option<Process> {
+        Self::load_with_args(elf, "", fa, phys_offset)
+    }
+
+    /// Load an ELF into a fresh, isolated address space and place `args` (a whitespace-separated
+    /// command line; `argv[0]` is its first word) on the new stack as SysV `argc`/`argv`.
+    pub fn load_with_args(
+        elf: &[u8],
+        args: &str,
+        fa: &mut impl FrameAllocator<Size4KiB>,
+        phys_offset: u64,
+    ) -> Option<Process> {
         let mut address_space = AddressSpace::new(fa, phys_offset)?;
-        let UserImage { entry, stack_top } =
-            address_space.with_mapper(|mapper| user::load_elf(elf, mapper, fa, phys_offset))?;
+        let UserImage { entry, stack_top } = address_space
+            .with_mapper(|mapper| user::load_elf(elf, mapper, fa, phys_offset, args))?;
         Some(Process {
             pid: NEXT_PID.fetch_add(1, Ordering::Relaxed),
             address_space,

@@ -5,8 +5,7 @@
 use rt::{args, entry, println, resolve};
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 128];
-    let Some(host) = args(&mut abuf).nth(1) else {
+    let Some(host) = args().nth(1) else {
         println!("usage: nslookup <host>");
         return 1;
     };

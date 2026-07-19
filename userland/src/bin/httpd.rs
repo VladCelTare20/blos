@@ -10,11 +10,7 @@ const RESPONSE: &[u8] =
     b"HTTP/1.0 200 OK\r\nContent-Type: text/plain\r\n\r\nHello from the BlOS userspace httpd!\n";
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 64];
-    let port: u16 = args(&mut abuf)
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(8080);
+    let port: u16 = args().nth(1).and_then(|s| s.parse().ok()).unwrap_or(8080);
     let listener = TcpListener::bind(port);
     println!("httpd: listening on port {port}");
     loop {

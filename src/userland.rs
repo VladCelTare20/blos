@@ -28,6 +28,8 @@ pub static HTTPD: &[u8] = include_bytes!(env!("USERLAND_HTTPD"));
 pub static NETTEST: &[u8] = include_bytes!(env!("USERLAND_NETTEST"));
 /// Exercises the `syscall`/`sysret` fast path (see `tests/fast_syscall.rs`).
 pub static SYSCT: &[u8] = include_bytes!(env!("USERLAND_SYSCT"));
+/// Verifies SysV `argc`/`argv` on the stack (see `tests/argv.rs`).
+pub static ARGVTEST: &[u8] = include_bytes!(env!("USERLAND_ARGVTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -44,6 +46,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/httpd", HTTPD),
     ("/bin/nettest", NETTEST),
     ("/bin/sysct", SYSCT),
+    ("/bin/argvtest", ARGVTEST),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

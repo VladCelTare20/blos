@@ -5,8 +5,7 @@
 use rt::{args, entry, lookup, ping, println};
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 128];
-    let Some(target) = args(&mut abuf).nth(1) else {
+    let Some(target) = args().nth(1) else {
         println!("usage: ping <ip|host>");
         return 1;
     };

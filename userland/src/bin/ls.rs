@@ -5,8 +5,7 @@
 use rt::{args, entry, list_dir, println, write};
 
 fn main() -> u64 {
-    let mut abuf = [0u8; 256];
-    let path = args(&mut abuf).nth(1).unwrap_or("/");
+    let path = args().nth(1).unwrap_or("/");
     let mut lbuf = [0u8; 8192];
     let n = list_dir(path, &mut lbuf);
     if n == u64::MAX {

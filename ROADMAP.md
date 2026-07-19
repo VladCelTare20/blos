@@ -78,4 +78,9 @@ make it real, fast, and stable.**
 - **M2 — pipes + real shell: DONE.** `pipe()` (a ref-counted byte FIFO with
   EOF-on-close), and `/bin/sh` now runs `|` pipelines with `< > >>` redirection
   and `sh -c`. `cat` became a stdin filter. (`tests/pipe.rs`, `tests/shell_pipe.rs`)
-- **Next: M3 — dynamic programs (run ELFs from disk/net + persist installs).**
+- **M3 — dynamic install/run: network install DONE.** `serve`/`get` transfer a
+  file over TCP length-prefixed + MTU-chunked (byte-exact, robust to the minimal
+  TCP's lack of flow control); BlOS downloads a real 11 KB ELF over the network
+  and runs it. (`tests/netinstall.rs`) *Remaining M3: persist installs across
+  reboot (blockfs auto-load).*
+- **Next: finish M3 persistence, then M4 — package manager (`pkg`).**

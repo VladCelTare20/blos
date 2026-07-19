@@ -36,6 +36,10 @@ pub static FORKTEST: &[u8] = include_bytes!(env!("USERLAND_FORKTEST"));
 pub static FDTEST: &[u8] = include_bytes!(env!("USERLAND_FDTEST"));
 /// Exercises pipes across `fork` (see `tests/pipe.rs`).
 pub static PIPETEST: &[u8] = include_bytes!(env!("USERLAND_PIPETEST"));
+/// Serves a file over TCP (the install-over-network server; see `tests/netinstall.rs`).
+pub static SERVE: &[u8] = include_bytes!(env!("USERLAND_SERVE"));
+/// Downloads a file over TCP (the install-over-network client).
+pub static GET: &[u8] = include_bytes!(env!("USERLAND_GET"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -56,6 +60,8 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/forktest", FORKTEST),
     ("/bin/fdtest", FDTEST),
     ("/bin/pipetest", PIPETEST),
+    ("/bin/serve", SERVE),
+    ("/bin/get", GET),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

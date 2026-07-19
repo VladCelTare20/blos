@@ -70,6 +70,7 @@ pub const SYS_SCREEN_CURSOR: u64 = 41;
 pub const SYS_SCREEN_DIMS: u64 = 42;
 pub const SYS_GETUID: u64 = 43;
 pub const SYS_SETUID: u64 = 44;
+pub const SYS_SECCOMP: u64 = 45;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -1122,6 +1123,20 @@ fn sys_setuid(uid: u64) -> u64 {
     }
 }
 
+/// `seccomp(mask)` → irreversibly restrict the calling process (and every child it later forks) to
+/// the syscalls whose bit is set in `mask`; bit *n* permits syscall *n*. `SYS_EXIT` is always
+/// permitted. After this returns, calling any other syscall terminates the process
+/// ([`SECCOMP_EXIT_CODE`]). Returns 0 on success, or `u64::MAX` if a filter was already installed
+/// (a sandbox can only be narrowed by a fresh child, never widened).
+fn sys_seccomp(mask: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    if crate::env::set_filter(pid, mask) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
 /// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing
 /// newline); returns its length.
 fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {
@@ -1201,6 +1216,11 @@ fn sys_tcp_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64
 /// (e.g. a W^X violation or a bad memory access) — 128 + SIGSEGV, by convention.
 pub const FAULT_EXIT_CODE: u64 = 139;
 
+/// Exit code recorded for a program the kernel killed for calling a syscall its installed filter
+/// forbids — 128 + SIGSYS, by convention. A denied syscall never returns to the program; the
+/// process dies, so it can never continue past a call its sandbox disallowed.
+pub const SECCOMP_EXIT_CODE: u64 = 159;
+
 /// Terminate the currently running userspace program with exit `code` and never return. In the
 /// synchronous (`run_at`) model it long-jumps back to the launcher; a preemptible thread records
 /// its result (globally, per-core, per-pid) and asks the scheduler to drop it.
@@ -1234,6 +1254,16 @@ pub fn on_user_fault() -> ! {
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
 #[no_mangle]
 extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
+    // Syscall filtering (seccomp-style): if any process has a filter installed, enforce this
+    // process's allow-mask before dispatching. A forbidden syscall kills the process outright — it
+    // never returns, so a sandboxed program cannot proceed past a call its filter denies. The
+    // `any_filter` gate keeps the unfiltered hot path to a single atomic load.
+    if crate::env::any_filter() {
+        let pid = crate::sched::thread::current_user_pid();
+        if pid != 0 && !crate::env::syscall_allowed(pid, frame.rax) {
+            terminate(SECCOMP_EXIT_CODE);
+        }
+    }
     let ret = match frame.rax {
         SYS_EXIT => terminate(frame.rdi),
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
@@ -1283,6 +1313,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_SCREEN_DIMS => sys_screen_dims(),
         SYS_GETUID => sys_getuid(),
         SYS_SETUID => sys_setuid(frame.rdi),
+        SYS_SECCOMP => sys_seccomp(frame.rdi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

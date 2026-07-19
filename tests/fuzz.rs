@@ -41,7 +41,11 @@ fn main(boot_info: &'static BootInfo) -> ! {
         percpu::allocate(index, apic_id as u32, worker, num_cpus);
     }
     let bsp = apic::local::id() as u8;
-    let bsp_index = acpi.cpu_apic_ids.iter().position(|&a| a == bsp).unwrap_or(0);
+    let bsp_index = acpi
+        .cpu_apic_ids
+        .iter()
+        .position(|&a| a == bsp)
+        .unwrap_or(0);
     percpu::install(bsp_index);
     smp::boot_aps(&acpi, &mut mapper, &mut fa, phys_offset);
     sched::thread::init_current();

@@ -8,6 +8,7 @@
 use crate::fs;
 use alloc::collections::BTreeMap;
 use alloc::string::{String, ToString};
+use core::sync::atomic::{AtomicBool, Ordering};
 use lazy_static::lazy_static;
 use spin::Mutex;
 
@@ -18,6 +19,61 @@ lazy_static! {
     static ref ENV: Mutex<BTreeMap<u64, BTreeMap<String, String>>> = Mutex::new(BTreeMap::new());
     /// Each process's user id, by pid. A pid with no entry is root (uid 0).
     static ref UID: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+    /// Each process's **syscall allow-mask**, by pid: bit *n* set ⇒ syscall *n* is permitted. A pid
+    /// with no entry is unfiltered (every syscall allowed). Installed irreversibly via `seccomp`,
+    /// inherited by children — a sandbox a process voluntarily locks itself (and its descendants)
+    /// into, and can only ever narrow. See [`set_filter`]/[`syscall_allowed`].
+    static ref FILTER: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+}
+
+/// True once *any* process has installed a syscall filter. The syscall hot path checks this single
+/// relaxed atomic and, while it is false (the overwhelmingly common case), skips the per-pid filter
+/// lookup entirely — so filtering costs unfiltered workloads nothing but one load. It never resets:
+/// a filter's guarantee must hold for the life of every process that inherited it.
+static ANY_FILTER: AtomicBool = AtomicBool::new(false);
+
+/// Run `f` with the syscall-filter map locked and interrupts off (see the module note).
+fn with_filter<R>(f: impl FnOnce(&mut BTreeMap<u64, u64>) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| f(&mut FILTER.lock()))
+}
+
+/// Whether *any* process anywhere has a syscall filter installed — the cheap gate the dispatcher
+/// reads before doing per-process filter work.
+pub fn any_filter() -> bool {
+    ANY_FILTER.load(Ordering::Relaxed)
+}
+
+/// Whether process `pid` has already locked in a syscall filter (filters are one-way).
+pub fn is_filtered(pid: u64) -> bool {
+    with_filter(|m| m.contains_key(&pid))
+}
+
+/// Install an irreversible syscall allow-`mask` for `pid`. Bit *n* permits syscall *n*; `SYS_EXIT`
+/// (bit 0) is forced on so a sandboxed process can always still terminate. Fails (returns false,
+/// changing nothing) if a filter is already installed — a filter can only ever be *narrowed* by a
+/// fresh child, never widened or replaced in place.
+pub fn set_filter(pid: u64, mask: u64) -> bool {
+    let installed = with_filter(|m| {
+        if m.contains_key(&pid) {
+            return false;
+        }
+        m.insert(pid, mask | 1); // bit 0 = SYS_EXIT, always permitted
+        true
+    });
+    if installed {
+        ANY_FILTER.store(true, Ordering::Relaxed);
+    }
+    installed
+}
+
+/// Whether process `pid` may invoke syscall number `nr`. An unfiltered process may call anything; a
+/// filtered one may call only the syscalls whose bit is set (and `nr >= 64`, beyond the mask, is
+/// always denied under a filter).
+pub fn syscall_allowed(pid: u64, nr: u64) -> bool {
+    with_filter(|m| match m.get(&pid) {
+        None => true,
+        Some(&mask) => nr < 64 && (mask >> nr) & 1 == 1,
+    })
 }
 
 /// Run `f` with the uid map locked and interrupts off.
@@ -128,9 +184,15 @@ pub fn inherit(parent: u64, child: u64) {
     with_uid(|u| {
         u.insert(child, uid);
     });
+    // A child inherits its parent's syscall filter — a sandbox cannot be escaped by forking.
+    with_filter(|m| {
+        if let Some(&mask) = m.get(&parent) {
+            m.insert(child, mask);
+        }
+    });
 }
 
-/// Drop process `pid`'s environment (cwd + variables + uid) — called on exit.
+/// Drop process `pid`'s environment (cwd + variables + uid + syscall filter) — called on exit.
 pub fn exit_process(pid: u64) {
     with_cwd(|c| {
         c.remove(&pid);
@@ -140,5 +202,8 @@ pub fn exit_process(pid: u64) {
     });
     with_uid(|u| {
         u.remove(&pid);
+    });
+    with_filter(|m| {
+        m.remove(&pid);
     });
 }

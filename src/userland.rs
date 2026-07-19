@@ -82,6 +82,8 @@ pub static LOGIN: &[u8] = include_bytes!(env!("USERLAND_LOGIN"));
 pub static INIT: &[u8] = include_bytes!(env!("USERLAND_INIT"));
 /// `/bin/fuzz` — a syscall fuzzer / kernel-robustness self-test.
 pub static FUZZ: &[u8] = include_bytes!(env!("USERLAND_FUZZ"));
+/// `/bin/sectest` — exercises the seccomp-style syscall filter.
+pub static SECTEST: &[u8] = include_bytes!(env!("USERLAND_SECTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -125,6 +127,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/login", LOGIN),
     ("/bin/init", INIT),
     ("/bin/fuzz", FUZZ),
+    ("/bin/sectest", SECTEST),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

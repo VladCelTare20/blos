@@ -12,7 +12,7 @@ const PROGRAMS: &[&str] = &[
     "nettest", "sysct", "argvtest", "forktest", "fdtest", "pipetest", "serve", "get", "sync",
     "repod", "pkg", "cwdtest", "stat", "mv", "fileops", "env", "envtest", //
     "wc", "grep", "head", "tail", "sort", "uniq", "cp", "edit", //
-    "whoami", "login", "init", "fuzz",
+    "whoami", "login", "init", "fuzz", "sectest",
 ];
 
 fn main() {

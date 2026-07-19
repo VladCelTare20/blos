@@ -56,6 +56,11 @@ pub const SYS_SCREEN_CURSOR: u64 = 41;
 pub const SYS_SCREEN_DIMS: u64 = 42;
 pub const SYS_GETUID: u64 = 43;
 pub const SYS_SETUID: u64 = 44;
+pub const SYS_SECCOMP: u64 = 45;
+
+/// Exit code the kernel records for a process it killed for calling a filtered-out syscall
+/// (128 + SIGSYS). Matches `blos::user::SECCOMP_EXIT_CODE`.
+pub const SECCOMP_EXIT_CODE: u64 = 159;
 
 // Navigation-key codes returned by [`read_key`] (above the Unicode range, so they never collide
 // with a typed character). Must match `blos::task::keyboard`.
@@ -522,6 +527,15 @@ pub fn getuid() -> u32 {
 /// Change this process's user id; returns whether it was permitted (only root may change it).
 pub fn setuid(uid: u32) -> bool {
     syscall(SYS_SETUID, uid as u64, 0, 0, 0) != u64::MAX
+}
+
+/// Irreversibly restrict this process (and any child it later forks) to the syscalls whose bit is
+/// set in `mask` — bit *n* permits syscall number *n*. `exit` is always permitted. After this call,
+/// invoking any other syscall makes the kernel terminate the process ([`SECCOMP_EXIT_CODE`]). Build
+/// the mask from the `SYS_*` constants, e.g. `(1 << SYS_WRITE) | (1 << SYS_EXIT)`. Returns whether
+/// the filter was installed (it fails if one was already installed — filters only narrow).
+pub fn seccomp(mask: u64) -> bool {
+    syscall(SYS_SECCOMP, mask, 0, 0, 0) != u64::MAX
 }
 
 /// Read a line of console input into `buf` (without the trailing newline); returns its length.

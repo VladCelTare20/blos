@@ -30,6 +30,8 @@ pub static NETTEST: &[u8] = include_bytes!(env!("USERLAND_NETTEST"));
 pub static SYSCT: &[u8] = include_bytes!(env!("USERLAND_SYSCT"));
 /// Verifies SysV `argc`/`argv` on the stack (see `tests/argv.rs`).
 pub static ARGVTEST: &[u8] = include_bytes!(env!("USERLAND_ARGVTEST"));
+/// Exercises copy-on-write `fork` (see `tests/fork.rs`).
+pub static FORKTEST: &[u8] = include_bytes!(env!("USERLAND_FORKTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -47,6 +49,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/nettest", NETTEST),
     ("/bin/sysct", SYSCT),
     ("/bin/argvtest", ARGVTEST),
+    ("/bin/forktest", FORKTEST),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

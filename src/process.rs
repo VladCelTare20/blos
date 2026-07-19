@@ -10,13 +10,54 @@
 //! reclaims a dead process's private frames to the allocator's free list.
 
 use crate::user::{self, UserImage};
+use alloc::collections::BTreeMap;
 use core::sync::atomic::{AtomicU64, Ordering};
+use lazy_static::lazy_static;
+use spin::Mutex;
 use x86_64::registers::control::{Cr3, Cr3Flags};
 use x86_64::structures::paging::{
     FrameAllocator, FrameDeallocator, OffsetPageTable, PageTable, PageTableFlags, PhysFrame,
     Size4KiB,
 };
 use x86_64::{PhysAddr, VirtAddr};
+
+/// Page-table flag bit (available to the OS) marking a **copy-on-write** page: present + readable
+/// but writes trap so the fault handler can duplicate it (see [`cow_fault`]). Set by `fork` on
+/// every writable user page it shares between parent and child.
+const COW: PageTableFlags = PageTableFlags::BIT_9;
+
+lazy_static! {
+    /// Share counts for physical frames mapped by more than one address space (copy-on-write fork).
+    /// A frame *absent* from the map has an implicit count of 1 — the common, unshared case — so
+    /// only genuinely shared frames (count ≥ 2) cost an entry. Keyed by frame number (phys >> 12).
+    static ref FRAME_REFS: Mutex<BTreeMap<u64, u32>> = Mutex::new(BTreeMap::new());
+}
+
+/// Record that one more address space now maps `frame` (called by `fork` when sharing a page).
+fn frame_ref_inc(frame: PhysFrame) {
+    let n = frame.start_address().as_u64() >> 12;
+    *FRAME_REFS.lock().entry(n).or_insert(1) += 1;
+}
+
+/// Drop one reference to `frame`; free it via `fa` only when the last reference goes away. A frame
+/// with an implicit count of 1 (not in the map) is freed immediately; a shared frame is just
+/// decremented (and leaves the map once it falls back to a single owner).
+///
+/// # Safety
+/// `frame` must be a user data frame this address space maps and is releasing.
+unsafe fn frame_unref(frame: PhysFrame, fa: &mut impl FrameDeallocator<Size4KiB>) {
+    let n = frame.start_address().as_u64() >> 12;
+    let mut refs = FRAME_REFS.lock();
+    match refs.get_mut(&n) {
+        None => fa.deallocate_frame(frame), // implicit count 1 → this was the last reference
+        Some(c) => {
+            *c -= 1;
+            if *c <= 1 {
+                refs.remove(&n); // back to a single owner (which still holds the frame)
+            }
+        }
+    }
+}
 
 /// Recursively free a page table at `level` (3 = L3 … 1 = L1) and everything it *privately* points
 /// to — child tables, and at level 1 the mapped page frames — then the table frame itself.
@@ -39,12 +80,124 @@ unsafe fn free_table(
                 if level > 1 {
                     free_table(child, level - 1, phys_offset, fa);
                 } else {
-                    fa.deallocate_frame(child); // a mapped user page
+                    // A mapped user page: drop a reference (frees it only if unshared — a
+                    // copy-on-write page shared with a forked relative stays alive for the other).
+                    frame_unref(child, fa);
                 }
             }
         }
     }
     fa.deallocate_frame(frame); // the table itself
+}
+
+/// Copy-on-write clone of a page-table subtree at `level` (3 = L3 … 1 = L1): the child gets fresh
+/// table frames, but the leaf data frames are *shared* with the parent — their refcount is bumped
+/// and, if writable, they are turned read-only + `COW` in **both** parent and child so the next
+/// write (in either) traps. Returns the child subtree's root table frame, or `None` on OOM.
+///
+/// # Safety
+/// `parent_frame` is a live table private to the parent's user region, reachable via the phys map.
+unsafe fn clone_subtree_cow(
+    parent_frame: PhysFrame,
+    level: u8,
+    fa: &mut impl FrameAllocator<Size4KiB>,
+    phys_offset: u64,
+) -> Option<PhysFrame> {
+    let child_frame = fa.allocate_frame()?;
+    let parent = &mut *((phys_offset + parent_frame.start_address().as_u64()) as *mut PageTable);
+    let child = &mut *((phys_offset + child_frame.start_address().as_u64()) as *mut PageTable);
+    child.zero();
+    for i in 0..512 {
+        let flags = parent[i].flags();
+        if !flags.contains(PageTableFlags::PRESENT) || flags.contains(PageTableFlags::HUGE_PAGE) {
+            continue;
+        }
+        let Ok(frame) = parent[i].frame() else {
+            continue;
+        };
+        if level > 1 {
+            let sub = clone_subtree_cow(frame, level - 1, fa, phys_offset)?;
+            child[i].set_addr(sub.start_address(), flags);
+        } else {
+            // Leaf data page: share the frame between parent and child.
+            frame_ref_inc(frame);
+            if flags.contains(PageTableFlags::WRITABLE) {
+                let cow = (flags - PageTableFlags::WRITABLE) | COW;
+                parent[i].set_addr(frame.start_address(), cow); // parent COWs on its next write
+                child[i].set_addr(frame.start_address(), cow);
+            } else {
+                child[i].set_addr(frame.start_address(), flags); // shared read-only (e.g. code)
+            }
+        }
+    }
+    Some(child_frame)
+}
+
+/// Handle a copy-on-write page fault: if `cr2` lies on a present, read-only page marked `COW` in
+/// the active address space, give the faulting process a private, writable copy of it and report
+/// `true` (the faulting instruction should be retried). Any other fault returns `false` (not COW).
+pub fn cow_fault(cr2: VirtAddr) -> bool {
+    let (l4_frame, _) = Cr3::read();
+    let idx = [
+        usize::from(cr2.p4_index()),
+        usize::from(cr2.p3_index()),
+        usize::from(cr2.p2_index()),
+        usize::from(cr2.p1_index()),
+    ];
+    crate::memory::with_global(|_m, fa, phys_offset| {
+        // Walk the active tables L4 → L3 → L2 to the L1 table holding cr2's entry.
+        let mut frame = l4_frame;
+        for &i in &idx[..3] {
+            // SAFETY: each frame is a live table in the active address space, via the phys map.
+            let table =
+                unsafe { &*((phys_offset + frame.start_address().as_u64()) as *const PageTable) };
+            let e = &table[i];
+            if !e.flags().contains(PageTableFlags::PRESENT)
+                || e.flags().contains(PageTableFlags::HUGE_PAGE)
+            {
+                return false;
+            }
+            let Ok(f) = e.frame() else {
+                return false;
+            };
+            frame = f;
+        }
+        // SAFETY: `frame` is cr2's live L1 table, reachable via the phys map; we hold the global
+        // memory lock so no other mapper touches it.
+        let l1 =
+            unsafe { &mut *((phys_offset + frame.start_address().as_u64()) as *mut PageTable) };
+        let pte = &mut l1[idx[3]];
+        let flags = pte.flags();
+        if !flags.contains(PageTableFlags::PRESENT)
+            || !flags.contains(COW)
+            || flags.contains(PageTableFlags::WRITABLE)
+        {
+            return false; // present read-only-and-COW is the only case we copy
+        }
+        let Ok(old) = pte.frame() else {
+            return false;
+        };
+        let Some(new) = fa.allocate_frame() else {
+            return false; // out of memory: fall through to a real fault (process dies)
+        };
+        // SAFETY: both frames are reachable via the phys map; copy the shared page's contents.
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                (phys_offset + old.start_address().as_u64()) as *const u8,
+                (phys_offset + new.start_address().as_u64()) as *mut u8,
+                4096,
+            );
+        }
+        pte.set_addr(
+            new.start_address(),
+            (flags - COW) | PageTableFlags::WRITABLE,
+        );
+        // SAFETY: this address space no longer references `old` (the PTE now points at `new`).
+        unsafe { frame_unref(old, fa) };
+        x86_64::instructions::tlb::flush(cr2);
+        true
+    })
+    .unwrap_or(false)
 }
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
@@ -82,6 +235,11 @@ impl AddressSpace {
         })
     }
 
+    /// This address space's CR3 value (its L4 frame's physical address).
+    pub fn cr3(&self) -> u64 {
+        self.l4_frame.start_address().as_u64()
+    }
+
     /// Reconstruct an address space from a raw CR3 value (its L4 frame's physical address), to
     /// free it once its owning process has exited.
     pub fn from_cr3(cr3: u64, phys_offset: u64) -> AddressSpace {
@@ -89,6 +247,37 @@ impl AddressSpace {
             l4_frame: PhysFrame::containing_address(PhysAddr::new(cr3)),
             phys_offset,
         }
+    }
+
+    /// Duplicate this address space **copy-on-write** for `fork`: the child gets its own page
+    /// tables but *shares* every user data frame with the parent, mapped read-only. The first write
+    /// to a shared page (in either process) traps and [`cow_fault`] gives the writer a private copy.
+    /// Writable pages are turned read-only + `COW` in both parent and child — so the caller must
+    /// flush the TLB afterwards (the parent is the active address space). Returns the child, or
+    /// `None` on allocation failure.
+    pub fn fork_cow(
+        &mut self,
+        fa: &mut impl FrameAllocator<Size4KiB>,
+        phys_offset: u64,
+    ) -> Option<AddressSpace> {
+        let child = AddressSpace::new(fa, phys_offset)?;
+        // SAFETY: both L4 frames are live tables reachable through the physical map.
+        let parent_l4 = unsafe {
+            &*((phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable)
+        };
+        let uentry = &parent_l4[user::USER_L4_INDEX];
+        if uentry.flags().contains(PageTableFlags::PRESENT) {
+            if let Ok(parent_l3) = uentry.frame() {
+                // SAFETY: cloning the private user subtree; parent/child tables reachable via phys map.
+                let child_l3 = unsafe { clone_subtree_cow(parent_l3, 3, fa, phys_offset)? };
+                let child_l4 = unsafe {
+                    &mut *((phys_offset + child.l4_frame.start_address().as_u64())
+                        as *mut PageTable)
+                };
+                child_l4[user::USER_L4_INDEX].set_addr(child_l3.start_address(), uentry.flags());
+            }
+        }
+        Some(child)
     }
 
     /// Free every frame this address space privately owns — the user region's page-table subtree

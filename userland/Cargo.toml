@@ -65,6 +65,10 @@ path = "src/bin/sysct.rs"
 name = "argvtest"
 path = "src/bin/argvtest.rs"
 
+[[bin]]
+name = "forktest"
+path = "src/bin/forktest.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

@@ -45,6 +45,7 @@ pub const SYS_TCP_SEND: u64 = 16;
 pub const SYS_TCP_RECV: u64 = 17;
 pub const SYS_TCP_CLOSE: u64 = 18;
 pub const SYS_TCP_ACCEPT: u64 = 19;
+pub const SYS_FORK: u64 = 20;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -267,6 +268,69 @@ pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
     });
     Some(pid)
 }
+
+lazy_static! {
+    /// The saved register state for each `fork`ed child that has not yet started, by pid. Populated
+    /// by [`sys_fork`] before the child can run; [`take_fork_frame`] hands it to the child's first
+    /// scheduling, which resumes it (see [`resume_fork`]) instead of entering a fresh program.
+    static ref FORK_FRAMES: Mutex<BTreeMap<u64, TrapFrame>> = Mutex::new(BTreeMap::new());
+}
+
+/// Take the saved fork trap frame for `pid`, if this thread is a freshly `fork`ed child.
+pub fn take_fork_frame(pid: u64) -> Option<ForkFrame> {
+    FORK_FRAMES.lock().remove(&pid).map(ForkFrame)
+}
+
+/// Opaque handle to a forked child's saved registers (so [`crate::sched::thread`] can pass it from
+/// [`take_fork_frame`] to [`resume_fork`] without naming the private [`TrapFrame`]).
+pub struct ForkFrame(TrapFrame);
+
+/// Resume a `fork`ed child at its parent's exact register state (with `rax` = 0). Never returns —
+/// it iretqs into ring 3 at the instruction after the parent's `fork` call.
+pub fn resume_fork(frame: ForkFrame) -> ! {
+    // `f` lives on this kernel stack; `resume_user` points rsp at it and iretqs from it.
+    let f = frame.0;
+    // SAFETY: `f` is a full, valid trap frame (a copy of the parent's syscall frame with rax=0);
+    // resume_user restores it and returns to ring 3 under the child's (already installed) CR3.
+    unsafe { resume_user(&f) }
+}
+
+/// `fork()` → duplicate the calling process. Returns the child's pid to the parent and 0 to the
+/// child. The child gets a copy-on-write clone of the parent's address space (pages are shared
+/// read-only until either side writes) and resumes at the same point with its own pid namespace.
+fn sys_fork(frame: &TrapFrame) -> u64 {
+    let parent_cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
+    // Copy-on-write clone of the parent's address space.
+    let child_cr3 = crate::memory::with_global(|_m, fa, phys| {
+        crate::process::AddressSpace::from_cr3(parent_cr3, phys)
+            .fork_cow(fa, phys)
+            .map(|child| child.cr3())
+    });
+    let Some(Some(child_cr3)) = child_cr3 else {
+        return u64::MAX;
+    };
+    // `fork_cow` turned the parent's writable pages read-only+COW; flush so its next write faults
+    // and copies, instead of hitting the stale writable TLB entry.
+    x86_64::instructions::tlb::flush_all();
+
+    // The child resumes with the parent's registers, but fork returns 0 in the child.
+    let mut child_frame = *frame;
+    child_frame.rax = 0;
+    // Spawn the child + record its frame/bookkeeping before it can run (interrupts masked, so the
+    // queued thread can't start until this syscall returns). The child is an orphan the parent
+    // collects with `wait`, exactly like SYS_SPAWN_ASYNC.
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
+        FORK_FRAMES.lock().insert(pid, child_frame);
+        proc_register(pid, false);
+        crate::sched::thread::mark_orphan(pid);
+        pid
+    })
+}
+
 /// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
 /// to this many levels of ring-3-within-a-syscall.
 const MAX_NEST: usize = 8;
@@ -301,6 +365,7 @@ fn nest_stack_top(d: usize) -> VirtAddr {
 /// registers we save/restore, then the CPU's interrupt frame. Field order matches the push
 /// order in `syscall_entry`.
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct TrapFrame {
     r15: u64,
     r14: u64,
@@ -347,6 +412,28 @@ core::arch::global_asm!(
     "  push r15",
     "  mov rdi, rsp", // &TrapFrame
     "  call syscall_dispatch",
+    "  pop r15",
+    "  pop r14",
+    "  pop r13",
+    "  pop r12",
+    "  pop rbp",
+    "  pop rbx",
+    "  pop r11",
+    "  pop r10",
+    "  pop r9",
+    "  pop r8",
+    "  pop rcx",
+    "  pop rdx",
+    "  pop rsi",
+    "  pop rdi",
+    "  pop rax",
+    "  iretq",
+    // resume_user(frame: *const TrapFrame) -> !: point rsp at a full trap frame, restore every GP
+    // register from it, and iretq into ring 3. Used to launch a `fork`ed child at exactly the
+    // parent's saved register state (with rax already set to 0).
+    ".global resume_user",
+    "resume_user:",
+    "  mov rsp, rdi", // rsp = &TrapFrame (r15 slot at the bottom)
     "  pop r15",
     "  pop r14",
     "  pop r13",
@@ -475,6 +562,7 @@ core::arch::global_asm!(
 extern "C" {
     fn syscall_entry();
     fn syscall_entry_fast();
+    fn resume_user(frame: *const TrapFrame) -> !;
     fn blos_setjmp(buf: *mut u64) -> u64;
     fn blos_longjmp(buf: *mut u64, val: u64) -> !;
 }
@@ -859,6 +947,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             0
         }
         SYS_TCP_ACCEPT => sys_tcp_accept(frame.rdi, frame.rsi),
+        SYS_FORK => sys_fork(frame),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

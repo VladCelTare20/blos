@@ -98,16 +98,24 @@ extern "x86-interrupt" fn page_fault_handler(
     error_code: PageFaultErrorCode,
 ) {
     use x86_64::registers::control::Cr2;
-    // A fault taken while running in ring 3 (a userspace bug: W^X violation, wild pointer, …)
-    // kills that process rather than the kernel. Faults in ring 0 are real kernel bugs → panic.
+    let cr2 = x86_64::VirtAddr::new(Cr2::read_raw());
+    // Copy-on-write: a *write* to a *present* (protection-violation), read-only page might be a
+    // forked page shared with a relative. If so, give the writer a private copy and retry — this
+    // catches both a ring-3 write and a syscall writing to the process's COW buffer.
+    if error_code.contains(PageFaultErrorCode::CAUSED_BY_WRITE)
+        && error_code.contains(PageFaultErrorCode::PROTECTION_VIOLATION)
+        && crate::process::cow_fault(cr2)
+    {
+        return;
+    }
+    // Otherwise: a fault in ring 3 (a userspace bug: W^X violation, wild pointer, …) kills that
+    // process rather than the kernel; a fault in ring 0 is a real kernel bug → panic.
     if error_code.contains(PageFaultErrorCode::USER_MODE) {
         crate::user::on_user_fault();
     }
     panic!(
         "EXCEPTION: PAGE FAULT at {:#x} (code {:?})\n{:#?}",
-        Cr2::read_raw(),
-        error_code,
-        stack_frame
+        cr2, error_code, stack_frame
     );
 }
 

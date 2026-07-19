@@ -358,6 +358,11 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
 /// so all that's left is to read the program's entry/stack from our slot and drop into ring 3
 /// **preemptibly**. From then on the timer can switch us out and back; `SYS_EXIT` ends the thread.
 extern "C" fn user_thread_entry() -> ! {
+    // A `fork`ed child resumes at its parent's saved trap frame (rax = 0), not a fresh program
+    // entry. The scheduler has already installed its (copy-on-write) CR3 and RSP0.
+    if let Some(frame) = crate::user::take_fork_frame(current_user_pid()) {
+        crate::user::resume_fork(frame);
+    }
     let info = interrupts::without_interrupts(|| {
         this_sched()
             .lock()

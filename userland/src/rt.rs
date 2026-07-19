@@ -24,6 +24,7 @@ pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
 // 11 retired: arguments now arrive on the stack (SysV argc/argv), read via `args()`.
 pub const SYS_LISTDIR: u64 = 12;
+pub const SYS_FORK: u64 = 20;
 pub const SYS_PING: u64 = 13;
 pub const SYS_DNS: u64 = 14;
 pub const SYS_TCP_CONNECT: u64 = 15;
@@ -198,6 +199,13 @@ pub fn list_dir(path: &str, buf: &mut [u8]) -> u64 {
 /// Block until the child `pid` exits; returns its exit code.
 pub fn wait(pid: u64) -> u64 {
     syscall(SYS_WAIT, pid, 0, 0, 0)
+}
+
+/// Duplicate this process. Returns the new child's pid in the parent and `0` in the child; both
+/// continue from here. The child gets a copy-on-write clone of this process's memory — pages are
+/// shared until either side writes, then privately copied — so the two run in isolation.
+pub fn fork() -> u64 {
+    syscall(SYS_FORK, 0, 0, 0, 0)
 }
 
 /// Read a line of console input into `buf` (without the trailing newline); returns its length.

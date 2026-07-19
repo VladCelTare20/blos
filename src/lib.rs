@@ -47,6 +47,7 @@ pub mod user;
 pub mod userland;
 pub mod vga_buffer;
 pub mod watchdog;
+pub mod xhci;
 
 pub use bootloader_api::{entry_point, BootInfo};
 

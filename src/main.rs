@@ -96,6 +96,13 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
         boot_log!("ahci: SATA disk online (DMA)");
     }
 
+    // Bring up the USB (xHCI) controller and its HID keyboard, if present. On real hardware and
+    // modern QEMU there is no PS/2 keyboard; USB is the input path.
+    if blos::xhci::init() {
+        boot_log!("xhci: USB HID keyboard online");
+        println!("usb: keyboard ready");
+    }
+
     // Bring the filesystem up: restore anything the user installed in a previous boot from the
     // disk, (re)install the kernel's own baked-in programs into /bin, and ensure the standard
     // directories exist. Persisted installs survive reboot; system binaries stay current.
@@ -106,6 +113,11 @@ fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
 
     boot_log!("BlOS: kernel initialized");
     println!("ready — {cores} cores.");
+
+    // If a USB keyboard was enumerated, poll it so its reports reach the keyboard queue.
+    if blos::xhci::keyboard_present() {
+        blos::sched::runtime::spawn(blos::xhci::poll_task());
+    }
 
     // Spawn the foreground task, then join this core to the work-stealing runtime.
     #[cfg(feature = "shell")]

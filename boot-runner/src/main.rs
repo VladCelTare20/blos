@@ -85,6 +85,12 @@ fn main() {
         "-drive", &format!("id=sata0,format=raw,file={REPO}/disk3.img,if=none"),
         "-device", "ide-hd,drive=sata0,bus=ahci0.0",
     ]);
+    // An xHCI USB 3 controller with a USB HID keyboard on it (the `usb` / xhci driver test), and
+    // so the running OS brings up USB input.
+    qemu.args([
+        "-device", "qemu-xhci,id=xhci",
+        "-device", "usb-kbd,bus=xhci.0",
+    ]);
     qemu.args(["-serial", "stdio", "-no-reboot"]);
 
     if run_mode {

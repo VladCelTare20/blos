@@ -122,5 +122,10 @@ make it real, fast, and stable.**
     memory via `rt::scratch()`, keeping the user stack small. (Also fixed a latent bug: the
     legacy `userspace.rs` demo loaded at 0x40_0000, which collides with the kernel image once
     enough programs are embedded and it grows past there — moved to the L4[1] user region.)
-  - *Remaining M6:* a small text editor; users/login; a minimal init/service manager; TTY
-    line-editing with history + tab-completion.
+  - *Interactive line editing* (`tests/lineedit.rs`): `SYS_READKEY` returns raw keys (printable +
+    navigation), so `/bin/sh` now has a real line editor — left/right/Home/End, insert/Backspace/
+    Delete, Up/Down command history, and Tab completion of `/bin` commands and filesystem paths.
+  - *Text editor* (`tests/edit.rs`): `/bin/edit` — a full-screen editor with cursor navigation,
+    scrolling, insert/delete, and an Esc save/quit menu. Backed by `SYS_SCREEN_BLIT`/`_CURSOR`/
+    `_DIMS` (a minimal random-access VGA API alongside the scrolling console).
+  - *Remaining M6:* users/login; a minimal init/service manager.

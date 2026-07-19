@@ -159,3 +159,7 @@ path = "src/bin/uniq.rs"
 [[bin]]
 name = "cp"
 path = "src/bin/cp.rs"
+
+[[bin]]
+name = "edit"
+path = "src/bin/edit.rs"

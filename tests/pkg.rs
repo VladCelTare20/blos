@@ -62,8 +62,11 @@ fn main(boot_info: &'static BootInfo) -> ! {
     let good_hash = crypto::to_hex(&crypto::sha256(payload));
     fs::write("/srv/repo/greeter", payload).expect("write greeter");
     fs::write("/srv/repo/tampered", payload).expect("write tampered");
-    // Flip the first hex digit to make a hash that cannot match the served bytes.
-    let bad_hash = alloc::format!("f{}", &good_hash[1..]);
+    // Flip the first hex digit to a *different* value, so the recorded hash cannot match the
+    // served bytes' real hash (flipping to a fixed 'f' would be a no-op when the hash already
+    // starts with 'f' — which it can, depending on the exact program bytes).
+    let flipped = if good_hash.starts_with('0') { '1' } else { '0' };
+    let bad_hash = alloc::format!("{flipped}{}", &good_hash[1..]);
     let index = alloc::format!(
         "greeter 1.0 {} {}\ntampered 6.6 {} {}\n",
         payload.len(),

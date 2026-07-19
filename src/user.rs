@@ -64,6 +64,10 @@ pub const SYS_RENAME: u64 = 35;
 pub const SYS_GETENV: u64 = 36;
 pub const SYS_SETENV: u64 = 37;
 pub const SYS_ENVLIST: u64 = 38;
+pub const SYS_READKEY: u64 = 39;
+pub const SYS_SCREEN_BLIT: u64 = 40;
+pub const SYS_SCREEN_CURSOR: u64 = 41;
+pub const SYS_SCREEN_DIMS: u64 = 42;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -1059,6 +1063,34 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     Some(code)
 }
 
+/// `readkey()` → block until one keypress and return it: a Unicode scalar for a printable/control
+/// key, or a `KEY_*` code for a navigation key (see [`crate::task::keyboard::read_key`]). The raw
+/// input primitive for programs that do their own line editing / full-screen redraw.
+fn sys_readkey() -> u64 {
+    crate::task::keyboard::read_key()
+}
+
+/// `screen_blit(cells, len)` → paint the whole text screen from a row-major ASCII buffer. Returns
+/// 0, or `u64::MAX` on a bad buffer. For full-screen programs (the text editor).
+fn sys_screen_blit(ptr: u64, len: u64) -> u64 {
+    let Some(cells) = user_bytes(ptr, len) else {
+        return u64::MAX;
+    };
+    crate::vga_buffer::blit(cells);
+    0
+}
+
+/// `screen_cursor(row, col)` → move the hardware text cursor. Always returns 0.
+fn sys_screen_cursor(row: u64, col: u64) -> u64 {
+    crate::vga_buffer::set_cursor(row as usize, col as usize);
+    0
+}
+
+/// `screen_dims()` → the text screen size packed as `(rows << 32) | cols`.
+fn sys_screen_dims() -> u64 {
+    (crate::vga_buffer::SCREEN_ROWS as u64) << 32 | crate::vga_buffer::SCREEN_COLS as u64
+}
+
 /// `readline(buf, buf_cap)` → read a line of console input into the user buffer (no trailing
 /// newline); returns its length.
 fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {
@@ -1214,6 +1246,10 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_GETENV => sys_getenv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_SETENV => sys_setenv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_ENVLIST => sys_envlist(frame.rdi, frame.rsi),
+        SYS_READKEY => sys_readkey(),
+        SYS_SCREEN_BLIT => sys_screen_blit(frame.rdi, frame.rsi),
+        SYS_SCREEN_CURSOR => sys_screen_cursor(frame.rdi, frame.rsi),
+        SYS_SCREEN_DIMS => sys_screen_dims(),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

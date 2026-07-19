@@ -268,6 +268,14 @@ harness = false
 name = "textutils"
 harness = false
 
+[[test]]
+name = "lineedit"
+harness = false
+
+[[test]]
+name = "edit"
+harness = false
+
 [package.metadata.bootimage]
 # `+x2apic` exposes x2APIC so the LAPIC uses its MSR interface (with the xAPIC MMIO path as
 # the automatic fallback on CPUs that lack it).

@@ -11,7 +11,7 @@ const PROGRAMS: &[&str] = &[
     "hello", "sh", "mkfile", "echo", "cat", "ls", "write", "ping", "nslookup", "fetch", "httpd",
     "nettest", "sysct", "argvtest", "forktest", "fdtest", "pipetest", "serve", "get", "sync",
     "repod", "pkg", "cwdtest", "stat", "mv", "fileops", "env", "envtest", //
-    "wc", "grep", "head", "tail", "sort", "uniq", "cp",
+    "wc", "grep", "head", "tail", "sort", "uniq", "cp", "edit",
 ];
 
 fn main() {

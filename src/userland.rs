@@ -72,6 +72,8 @@ pub static SORT: &[u8] = include_bytes!(env!("USERLAND_SORT"));
 pub static UNIQ: &[u8] = include_bytes!(env!("USERLAND_UNIQ"));
 /// The `cp` coreutil: copy a file.
 pub static CP: &[u8] = include_bytes!(env!("USERLAND_CP"));
+/// The `edit` program: a full-screen text editor.
+pub static EDIT: &[u8] = include_bytes!(env!("USERLAND_EDIT"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -110,6 +112,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/sort", SORT),
     ("/bin/uniq", UNIQ),
     ("/bin/cp", CP),
+    ("/bin/edit", EDIT),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

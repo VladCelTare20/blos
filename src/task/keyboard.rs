@@ -85,6 +85,69 @@ pub fn read_line(buf: &mut [u8]) -> usize {
     }
 }
 
+/// Codes returned by [`read_key`] for keys that don't map to a character. They sit above the
+/// Unicode range (max `0x10_FFFF`) so a caller can tell a navigation key from a typed character
+/// with a single comparison. Mirrored in the userland `rt` crate.
+pub const KEY_SPECIAL_BASE: u64 = 0x1100_0000;
+pub const KEY_LEFT: u64 = KEY_SPECIAL_BASE + 1;
+pub const KEY_RIGHT: u64 = KEY_SPECIAL_BASE + 2;
+pub const KEY_UP: u64 = KEY_SPECIAL_BASE + 3;
+pub const KEY_DOWN: u64 = KEY_SPECIAL_BASE + 4;
+pub const KEY_HOME: u64 = KEY_SPECIAL_BASE + 5;
+pub const KEY_END: u64 = KEY_SPECIAL_BASE + 6;
+pub const KEY_DELETE: u64 = KEY_SPECIAL_BASE + 7;
+pub const KEY_PGUP: u64 = KEY_SPECIAL_BASE + 8;
+pub const KEY_PGDN: u64 = KEY_SPECIAL_BASE + 9;
+pub const KEY_ESC: u64 = KEY_SPECIAL_BASE + 10;
+
+/// Read one keypress, blocking cooperatively until a key is decoded. A printable or control key
+/// returns its Unicode scalar (Enter = `\n`, Tab = `\t`, Backspace = `0x08`); a navigation key
+/// (arrows, Home/End, Delete, …) returns a `KEY_*` code. This is the raw-input primitive behind
+/// `SYS_READKEY`, letting a userspace program (the shell's line editor, a text editor) drive its
+/// own editing and redisplay instead of the kernel's cooked [`read_line`].
+pub fn read_key() -> u64 {
+    let queue = scancode_queue();
+    loop {
+        while let Some(scancode) = queue.pop() {
+            let decoded = {
+                let mut kb = LINE_KEYBOARD.lock();
+                kb.add_byte(scancode)
+                    .ok()
+                    .flatten()
+                    .and_then(|ev| kb.process_keyevent(ev))
+            };
+            match decoded {
+                // Escape often arrives as the control character rather than a raw key; normalize it
+                // so callers only ever see `KEY_ESC`.
+                Some(DecodedKey::Unicode('\u{1b}')) => return KEY_ESC,
+                Some(DecodedKey::Unicode(c)) => return c as u64,
+                Some(DecodedKey::RawKey(k)) => {
+                    use pc_keyboard::KeyCode;
+                    return match k {
+                        KeyCode::ArrowLeft => KEY_LEFT,
+                        KeyCode::ArrowRight => KEY_RIGHT,
+                        KeyCode::ArrowUp => KEY_UP,
+                        KeyCode::ArrowDown => KEY_DOWN,
+                        KeyCode::Home => KEY_HOME,
+                        KeyCode::End => KEY_END,
+                        KeyCode::Delete => KEY_DELETE,
+                        KeyCode::PageUp => KEY_PGUP,
+                        KeyCode::PageDown => KEY_PGDN,
+                        KeyCode::Escape => KEY_ESC,
+                        KeyCode::Return => '\n' as u64,
+                        KeyCode::Backspace => 0x08,
+                        KeyCode::Tab => '\t' as u64,
+                        _ => continue, // modifiers and other keys: keep waiting
+                    };
+                }
+                None => {}
+            }
+        }
+        // Nothing buffered; yield so input can arrive and other threads run.
+        crate::sched::thread::yield_now();
+    }
+}
+
 /// Push a scancode from the keyboard interrupt handler. Must stay allocation-free and
 /// non-blocking; on a full or uninitialized queue it drops the byte with a warning.
 pub(crate) fn add_scancode(scancode: u8) {

@@ -50,6 +50,23 @@ pub const SYS_RENAME: u64 = 35;
 pub const SYS_GETENV: u64 = 36;
 pub const SYS_SETENV: u64 = 37;
 pub const SYS_ENVLIST: u64 = 38;
+pub const SYS_READKEY: u64 = 39;
+pub const SYS_SCREEN_BLIT: u64 = 40;
+pub const SYS_SCREEN_CURSOR: u64 = 41;
+pub const SYS_SCREEN_DIMS: u64 = 42;
+
+// Navigation-key codes returned by [`read_key`] (above the Unicode range, so they never collide
+// with a typed character). Must match `blos::task::keyboard`.
+pub const KEY_LEFT: u64 = 0x1100_0000 + 1;
+pub const KEY_RIGHT: u64 = 0x1100_0000 + 2;
+pub const KEY_UP: u64 = 0x1100_0000 + 3;
+pub const KEY_DOWN: u64 = 0x1100_0000 + 4;
+pub const KEY_HOME: u64 = 0x1100_0000 + 5;
+pub const KEY_END: u64 = 0x1100_0000 + 6;
+pub const KEY_DELETE: u64 = 0x1100_0000 + 7;
+pub const KEY_PGUP: u64 = 0x1100_0000 + 8;
+pub const KEY_PGDN: u64 = 0x1100_0000 + 9;
+pub const KEY_ESC: u64 = 0x1100_0000 + 10;
 
 // `open` flags.
 pub const O_READ: u64 = 1;
@@ -449,6 +466,36 @@ pub fn wait(pid: u64) -> u64 {
 /// shared until either side writes, then privately copied — so the two run in isolation.
 pub fn fork() -> u64 {
     syscall(SYS_FORK, 0, 0, 0, 0)
+}
+
+/// Block until one keypress and return it: a Unicode scalar for a printable/control key (Enter =
+/// `\n`, Tab = `\t`, Backspace = `0x08`), or a `KEY_*` code for a navigation key. The primitive
+/// for line editing and full-screen programs.
+pub fn read_key() -> u64 {
+    syscall(SYS_READKEY, 0, 0, 0, 0)
+}
+
+/// Paint the whole text screen from `cells` (row-major ASCII, `rows*cols` bytes). For full-screen
+/// programs that own the screen (the text editor).
+pub fn screen_blit(cells: &[u8]) {
+    syscall(
+        SYS_SCREEN_BLIT,
+        cells.as_ptr() as u64,
+        cells.len() as u64,
+        0,
+        0,
+    );
+}
+
+/// Move the hardware text cursor to `(row, col)`.
+pub fn screen_cursor(row: usize, col: usize) {
+    syscall(SYS_SCREEN_CURSOR, row as u64, col as u64, 0, 0);
+}
+
+/// The text screen size as `(rows, cols)`.
+pub fn screen_dims() -> (usize, usize) {
+    let d = syscall(SYS_SCREEN_DIMS, 0, 0, 0, 0);
+    ((d >> 32) as usize, (d & 0xFFFF_FFFF) as usize)
 }
 
 /// Read a line of console input into `buf` (without the trailing newline); returns its length.

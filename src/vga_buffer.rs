@@ -109,6 +109,28 @@ impl Writer {
         self.column_position = 0;
     }
 
+    /// Render a whole screen at once: write `cells` (row-major ASCII, up to WIDTH×HEIGHT bytes)
+    /// into the text buffer with the active color, padding any shortfall with spaces. For
+    /// full-screen programs (a text editor) that own the entire screen and redraw it themselves,
+    /// rather than the scrolling line model of [`write_byte`].
+    pub fn blit(&mut self, cells: &[u8]) {
+        for row in 0..BUFFER_HEIGHT {
+            for col in 0..BUFFER_WIDTH {
+                let raw = cells.get(row * BUFFER_WIDTH + col).copied().unwrap_or(b' ');
+                let ascii = if (0x20..=0x7e).contains(&raw) {
+                    raw
+                } else {
+                    b' '
+                };
+                self.buffer.chars[row][col].write(ScreenChar {
+                    ascii_character: ascii,
+                    color_code: self.color_code,
+                });
+            }
+        }
+        self.column_position = 0;
+    }
+
     /// Erase the character before the cursor on the current (bottom) line, if any.
     pub fn backspace(&mut self) {
         if self.column_position > 0 {
@@ -190,6 +212,33 @@ pub fn clear_screen() {
 /// Erase the previous character (interrupt-safe wrapper over [`Writer::backspace`]).
 pub fn backspace() {
     interrupts::without_interrupts(|| WRITER.lock().backspace());
+}
+
+/// The text-mode screen dimensions, for full-screen programs.
+pub const SCREEN_ROWS: usize = BUFFER_HEIGHT;
+pub const SCREEN_COLS: usize = BUFFER_WIDTH;
+
+/// Render a full screen from `cells` (interrupt-safe wrapper over [`Writer::blit`]).
+pub fn blit(cells: &[u8]) {
+    interrupts::without_interrupts(|| WRITER.lock().blit(cells));
+}
+
+/// Position the hardware text cursor at `(row, col)` via the VGA CRTC registers. Independent of
+/// the writer's software column state (the buffer isn't touched), so a full-screen program can
+/// place the blinking cursor wherever its own cursor logically is.
+pub fn set_cursor(row: usize, col: usize) {
+    use x86_64::instructions::port::Port;
+    let pos = (row.min(BUFFER_HEIGHT - 1) * BUFFER_WIDTH + col.min(BUFFER_WIDTH - 1)) as u16;
+    // SAFETY: 0x3D4/0x3D5 are the VGA CRTC index/data ports; writing the cursor-location
+    // registers (0x0E/0x0F) only moves the blinking cursor.
+    interrupts::without_interrupts(|| unsafe {
+        let mut index: Port<u8> = Port::new(0x3D4);
+        let mut data: Port<u8> = Port::new(0x3D5);
+        index.write(0x0Fu8);
+        data.write((pos & 0xFF) as u8);
+        index.write(0x0Eu8);
+        data.write((pos >> 8) as u8);
+    });
 }
 
 #[cfg(test)]

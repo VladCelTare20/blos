@@ -131,10 +131,18 @@ pub fn eoi() {
 
 /// This core's APIC ID.
 pub fn id() -> u32 {
+    let x2 = is_x2apic();
+    // If the local APIC hasn't been brought up yet — no MMIO base mapped and not in x2APIC mode —
+    // we're a single core running before `apic::init` (e.g. a minimal test that exercises userspace
+    // without the full boot). Report the bootstrap id 0 rather than faulting on an unmapped MMIO
+    // read of the ID register (offset 0x20).
+    if base() == 0 && !x2 {
+        return 0;
+    }
     // SAFETY: reads the read-only local APIC ID register. In x2APIC the MSR holds the full
     // 32-bit ID; in xAPIC the MMIO register keeps it in the top 8 bits.
     unsafe {
-        if is_x2apic() {
+        if x2 {
             read(REG_ID)
         } else {
             read(REG_ID) >> 24

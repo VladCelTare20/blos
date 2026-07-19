@@ -21,6 +21,7 @@ pub mod apic;
 pub mod ata;
 pub mod blockfs;
 pub mod config;
+pub mod fd;
 pub mod fs;
 pub mod gdt;
 pub mod interrupts;

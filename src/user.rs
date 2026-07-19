@@ -46,6 +46,12 @@ pub const SYS_TCP_RECV: u64 = 17;
 pub const SYS_TCP_CLOSE: u64 = 18;
 pub const SYS_TCP_ACCEPT: u64 = 19;
 pub const SYS_FORK: u64 = 20;
+pub const SYS_OPEN: u64 = 21;
+pub const SYS_CLOSE: u64 = 22;
+pub const SYS_READ: u64 = 23;
+pub const SYS_LSEEK: u64 = 24;
+pub const SYS_DUP: u64 = 25;
+pub const SYS_DUP2: u64 = 26;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -263,6 +269,7 @@ pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         proc_register(pid, true); // fire-and-forget: the reaper drops the entry, no waiter collects
+        crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
         crate::sched::thread::mark_orphan(pid);
         pid
     });
@@ -323,9 +330,11 @@ fn sys_fork(frame: &TrapFrame) -> u64 {
     // queued thread can't start until this syscall returns). The child is an orphan the parent
     // collects with `wait`, exactly like SYS_SPAWN_ASYNC.
     x86_64::instructions::interrupts::without_interrupts(|| {
+        let parent = crate::sched::thread::current_user_pid();
         let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
         FORK_FRAMES.lock().insert(pid, child_frame);
         proc_register(pid, false);
+        crate::fd::inherit(parent, pid); // the child inherits the parent's open descriptors
         crate::sched::thread::mark_orphan(pid);
         pid
     })
@@ -615,17 +624,60 @@ pub fn syscall_entry_addr() -> u64 {
     syscall_entry as *const () as u64
 }
 
-/// Read up to `len` bytes of user memory at `ptr` (same address space) and print them.
-fn sys_write(_fd: u64, ptr: u64, len: u64) -> u64 {
-    let len = (len as usize).min(4096);
-    // SAFETY: `ptr` is a user pointer in the shared address space; bounded by 4096. A bad
-    // pointer would page-fault, which is the program's fault to make.
-    let bytes = unsafe { core::slice::from_raw_parts(ptr as *const u8, len) };
-    if let Ok(s) = core::str::from_utf8(bytes) {
-        crate::serial_print!("{s}");
-        crate::print!("{s}");
+/// `write(fd, buf, len)` → bytes written, or `u64::MAX` on error. Routed through the process's
+/// descriptor table, so `fd` 1/2 go to the console but a redirected `fd` goes to its file.
+fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
+    let Some(data) = user_bytes(ptr, len) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    crate::fd::write(pid, fd as usize, data).map_or(u64::MAX, |n| n as u64)
+}
+
+/// `open(path, path_len, flags)` → a new descriptor, or `u64::MAX` on error.
+fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    crate::fd::open(pid, path, flags).map_or(u64::MAX, |fd| fd as u64)
+}
+
+/// `close(fd)` → 0 on success, `u64::MAX` if it was not open.
+fn sys_close(fd: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    if crate::fd::close(pid, fd as usize) {
+        0
+    } else {
+        u64::MAX
     }
-    len as u64
+}
+
+/// `read(fd, buf, cap)` → bytes read (0 = EOF / no input), or `u64::MAX` on a bad descriptor.
+fn sys_read(fd: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
+    let Some(dst) = user_bytes_mut(buf_ptr, buf_cap) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    crate::fd::read(pid, fd as usize, dst).map_or(u64::MAX, |n| n as u64)
+}
+
+/// `lseek(fd, offset, whence)` → the new offset, or `u64::MAX` on error. `offset` is a signed i64.
+fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    crate::fd::lseek(pid, fd as usize, offset as i64, whence).map_or(u64::MAX, |o| o as u64)
+}
+
+/// `dup(fd)` → a new descriptor onto the same object, or `u64::MAX`.
+fn sys_dup(fd: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    crate::fd::dup(pid, fd as usize).map_or(u64::MAX, |n| n as u64)
+}
+
+/// `dup2(oldfd, newfd)` → `newfd` now onto `oldfd`'s object, or `u64::MAX`.
+fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    crate::fd::dup2(pid, oldfd as usize, newfd as usize).map_or(u64::MAX, |n| n as u64)
 }
 
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
@@ -753,6 +805,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     // Its args already live on its own stack (SysV argc/argv). The parent collects the result with
     // `wait`, but nothing frees the child's address space, so the reaper reclaims it on exit.
     proc_register(pid, false); // the parent collects the result with `wait`
+    crate::fd::inherit(crate::sched::thread::current_user_pid(), pid); // child inherits our fds
     crate::sched::thread::mark_orphan(pid);
     pid
 }
@@ -799,6 +852,7 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         proc_register(pid, false); // we wait for and collect this child below
+        crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
         pid
     });
     // Block until the child exits (it wakes us on exit), then collect + drop its table entry.
@@ -911,6 +965,7 @@ fn terminate(code: u64) -> ! {
     if pid != 0 {
         // Reclaim the process's kernel-side resources: its open sockets and its exit record.
         crate::net::socket::close_owned_by(pid);
+        crate::fd::exit_process(pid);
         proc_set_exit(pid, code);
     }
     crate::sched::thread::exit();
@@ -951,6 +1006,12 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         }
         SYS_TCP_ACCEPT => sys_tcp_accept(frame.rdi, frame.rsi),
         SYS_FORK => sys_fork(frame),
+        SYS_OPEN => sys_open(frame.rdi, frame.rsi, frame.rdx),
+        SYS_CLOSE => sys_close(frame.rdi),
+        SYS_READ => sys_read(frame.rdi, frame.rsi, frame.rdx),
+        SYS_LSEEK => sys_lseek(frame.rdi, frame.rsi, frame.rdx),
+        SYS_DUP => sys_dup(frame.rdi),
+        SYS_DUP2 => sys_dup2(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

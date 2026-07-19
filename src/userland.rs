@@ -32,6 +32,8 @@ pub static SYSCT: &[u8] = include_bytes!(env!("USERLAND_SYSCT"));
 pub static ARGVTEST: &[u8] = include_bytes!(env!("USERLAND_ARGVTEST"));
 /// Exercises copy-on-write `fork` (see `tests/fork.rs`).
 pub static FORKTEST: &[u8] = include_bytes!(env!("USERLAND_FORKTEST"));
+/// Exercises the file-descriptor layer (see `tests/fd.rs`).
+pub static FDTEST: &[u8] = include_bytes!(env!("USERLAND_FDTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -50,6 +52,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/sysct", SYSCT),
     ("/bin/argvtest", ARGVTEST),
     ("/bin/forktest", FORKTEST),
+    ("/bin/fdtest", FDTEST),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

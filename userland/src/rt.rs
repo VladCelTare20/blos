@@ -32,6 +32,23 @@ pub const SYS_TCP_RECV: u64 = 17;
 pub const SYS_TCP_CLOSE: u64 = 18;
 pub const SYS_TCP_ACCEPT: u64 = 19;
 pub const SYS_FORK: u64 = 20;
+pub const SYS_OPEN: u64 = 21;
+pub const SYS_CLOSE: u64 = 22;
+pub const SYS_READ: u64 = 23;
+pub const SYS_LSEEK: u64 = 24;
+pub const SYS_DUP: u64 = 25;
+pub const SYS_DUP2: u64 = 26;
+
+// `open` flags.
+pub const O_READ: u64 = 1;
+pub const O_WRITE: u64 = 2;
+pub const O_CREATE: u64 = 4;
+pub const O_APPEND: u64 = 8;
+pub const O_TRUNC: u64 = 16;
+// `lseek` whence.
+pub const SEEK_SET: u64 = 0;
+pub const SEEK_CUR: u64 = 1;
+pub const SEEK_END: u64 = 2;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
@@ -68,6 +85,46 @@ pub fn exit(code: u64) -> ! {
 /// Write bytes to a file descriptor (1 = console). Returns bytes written.
 pub fn write(fd: u64, buf: &[u8]) -> u64 {
     syscall(SYS_WRITE, fd, buf.as_ptr() as u64, buf.len() as u64, 0)
+}
+
+/// Read up to `buf.len()` bytes from a file descriptor (0 = console line). Returns bytes read (0 =
+/// EOF / no input).
+pub fn read(fd: u64, buf: &mut [u8]) -> u64 {
+    let r = syscall(SYS_READ, fd, buf.as_mut_ptr() as u64, buf.len() as u64, 0);
+    if r == u64::MAX {
+        0
+    } else {
+        r
+    }
+}
+
+/// Open `path` with `flags` (`O_*`); returns the new descriptor, or `None` on error.
+pub fn open(path: &str, flags: u64) -> Option<u64> {
+    let fd = syscall(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags, 0);
+    (fd != u64::MAX).then_some(fd)
+}
+
+/// Close a descriptor.
+pub fn close(fd: u64) {
+    syscall(SYS_CLOSE, fd, 0, 0, 0);
+}
+
+/// Reposition `fd`'s offset (`whence`: `SEEK_SET`/`SEEK_CUR`/`SEEK_END`); returns the new offset.
+pub fn lseek(fd: u64, offset: i64, whence: u64) -> Option<u64> {
+    let o = syscall(SYS_LSEEK, fd, offset as u64, whence, 0);
+    (o != u64::MAX).then_some(o)
+}
+
+/// Duplicate `fd` onto the lowest free descriptor; returns it.
+pub fn dup(fd: u64) -> Option<u64> {
+    let n = syscall(SYS_DUP, fd, 0, 0, 0);
+    (n != u64::MAX).then_some(n)
+}
+
+/// Make `newfd` refer to `oldfd`'s object (closing whatever `newfd` was); returns `newfd`.
+pub fn dup2(oldfd: u64, newfd: u64) -> Option<u64> {
+    let n = syscall(SYS_DUP2, oldfd, newfd, 0, 0);
+    (n != u64::MAX).then_some(n)
 }
 
 /// Print a string to the console.

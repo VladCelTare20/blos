@@ -95,6 +95,20 @@ const SYS_FORK: u64 = 57;
 const SYS_VFORK: u64 = 58;
 const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
+// Sockets (TCP over the kernel net stack).
+const SYS_SOCKET: u64 = 41;
+const SYS_CONNECT: u64 = 42;
+const SYS_ACCEPT: u64 = 43;
+const SYS_SENDTO: u64 = 44;
+const SYS_RECVFROM: u64 = 45;
+const SYS_SHUTDOWN: u64 = 48;
+const SYS_BIND: u64 = 49;
+const SYS_LISTEN: u64 = 50;
+const SYS_GETSOCKNAME: u64 = 51;
+const SYS_GETPEERNAME: u64 = 52;
+const SYS_SETSOCKOPT: u64 = 54;
+const SYS_GETSOCKOPT: u64 = 55;
+const SYS_ACCEPT4: u64 = 288;
 const AT_FDCWD_C: i64 = -100;
 
 const ARCH_SET_FS: u64 = 0x1002;
@@ -217,6 +231,18 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
             return;
         }
         SYS_WAIT4 => crate::user::linux_wait4(pid, a0, a1, a2),
+        // --- sockets (TCP over the kernel net stack) ---
+        SYS_SOCKET => vfs::socket(pid, a0, a1, a2),
+        SYS_CONNECT => vfs::connect(pid, a0, a1, a2),
+        SYS_BIND => vfs::bind(pid, a0, a1, a2),
+        SYS_LISTEN => vfs::listen(pid, a0, a1),
+        SYS_ACCEPT => vfs::accept(pid, a0, a1, a2),
+        SYS_ACCEPT4 => vfs::accept(pid, a0, a1, a2),
+        SYS_SENDTO => vfs::sendto(pid, a0, a1, a2),
+        SYS_RECVFROM => vfs::recvfrom(pid, a0, a1, a2),
+        SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SHUTDOWN | SYS_GETSOCKNAME | SYS_GETPEERNAME => {
+            vfs::sockopt()
+        }
         // --- files / VFS (see the `vfs` submodule) ---
         SYS_WRITE => vfs::write(pid, a0, a1, a2),
         SYS_WRITEV => vfs::writev(pid, a0, a1, a2),

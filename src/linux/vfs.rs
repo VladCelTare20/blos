@@ -29,6 +29,9 @@ const ESPIPE: i64 = 29;
 const ERANGE: i64 = 34;
 const EFAULT: i64 = 14;
 const EPIPE: i64 = 32;
+const EAFNOSUPPORT: i64 = 97;
+const ENOTCONN: i64 = 107;
+const ECONNREFUSED: i64 = 111;
 
 const AT_FDCWD: i64 = -100;
 
@@ -68,6 +71,23 @@ enum Obj {
     /// pipelines (`a | b`) work.
     PipeRead(ReadEnd),
     PipeWrite(WriteEnd),
+    /// A TCP socket (`socket(AF_INET, SOCK_STREAM)`), backed by the kernel's [`crate::net::socket`]
+    /// table once connected. Lets a Linux program open network connections — the basis for
+    /// downloading software over the network.
+    Socket(SockState),
+}
+
+/// The lifecycle of a Linux TCP socket fd.
+#[derive(Clone)]
+enum SockState {
+    /// Freshly `socket()`-ed: no address, not connected.
+    New,
+    /// `bind()`-ed to a local port (a would-be server), not yet listening.
+    Bound(u16),
+    /// `listen()`-ing on a local port; `accept()` returns established connections.
+    Listening(u16),
+    /// An established connection: the handle into [`crate::net::socket`].
+    Connected(usize),
 }
 
 /// The shared state of an anonymous pipe: a byte queue plus a count of how many fds hold each end.
@@ -364,12 +384,16 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
     enum RKind {
         Stdin,
         Pipe(Arc<Pipe>),
+        Socket(usize),
+        SockNotConn,
         Other,
     }
     let kind = with_table(pid, |t| {
         t.map.get(&(fd as i32)).map(|e| match &e.obj {
             Obj::Stdin => RKind::Stdin,
             Obj::PipeRead(r) => RKind::Pipe(r.0.clone()),
+            Obj::Socket(SockState::Connected(h)) => RKind::Socket(*h),
+            Obj::Socket(_) => RKind::SockNotConn,
             _ => RKind::Other,
         })
     });
@@ -377,6 +401,8 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
         None => return (-EBADF) as u64,
         Some(RKind::Stdin) => return console_read(buf, count),
         Some(RKind::Pipe(p)) => return pipe_read(&p, buf, count),
+        Some(RKind::Socket(h)) => return socket_read(h, buf, count),
+        Some(RKind::SockNotConn) => return (-ENOTCONN) as u64,
         Some(RKind::Other) => {}
     }
     let Some(dst) = user::user_bytes_mut(buf, count) else {
@@ -387,8 +413,8 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
             return (-EBADF) as u64;
         };
         match &mut e.obj {
-            // Handled above (blocking console/pipe read); unreachable here.
-            Obj::Stdin | Obj::PipeRead(_) => 0,
+            // Handled above (blocking console/pipe/socket read); unreachable here.
+            Obj::Stdin | Obj::PipeRead(_) | Obj::Socket(_) => 0,
             Obj::PipeWrite(_) => (-EBADF) as u64,
             Obj::Null => 0,
             Obj::Zero => {
@@ -419,17 +445,28 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
 
 /// `write(fd, buf, count)`.
 pub fn write(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
-    // A pipe write can block (buffer full), so — like the pipe read — peek and release the table
-    // lock before the potential block.
-    let pipe = with_table(pid, |t| match t.map.get(&(fd as i32)).map(|e| &e.obj) {
-        Some(Obj::PipeWrite(w)) => Some(Some(w.0.clone())),
-        Some(_) => Some(None),
-        None => None,
+    // A pipe or socket write can block, so — like the reads — peek and release the table lock
+    // before the potential network/buffer I/O.
+    enum WKind {
+        Pipe(Arc<Pipe>),
+        Socket(usize),
+        SockNotConn,
+        Other,
+    }
+    let kind = with_table(pid, |t| {
+        t.map.get(&(fd as i32)).map(|e| match &e.obj {
+            Obj::PipeWrite(w) => WKind::Pipe(w.0.clone()),
+            Obj::Socket(SockState::Connected(h)) => WKind::Socket(*h),
+            Obj::Socket(_) => WKind::SockNotConn,
+            _ => WKind::Other,
+        })
     });
-    match pipe {
+    match kind {
         None => return (-EBADF) as u64,
-        Some(Some(p)) => return pipe_write(&p, buf, count),
-        Some(None) => {}
+        Some(WKind::Pipe(p)) => return pipe_write(&p, buf, count),
+        Some(WKind::Socket(h)) => return socket_write(h, buf, count),
+        Some(WKind::SockNotConn) => return (-ENOTCONN) as u64,
+        Some(WKind::Other) => {}
     }
     let Some(data) = user::user_bytes(buf, count) else {
         return (-EINVAL) as u64;
@@ -514,13 +551,18 @@ pub fn lseek(pid: u64, fd: u64, offset: i64, whence: u64) -> u64 {
 
 /// `close(fd)`.
 pub fn close(pid: u64, fd: u64) -> u64 {
-    with_table(pid, |t| {
-        if t.map.remove(&(fd as i32)).is_some() {
+    let removed = with_table(pid, |t| t.map.remove(&(fd as i32)));
+    match removed {
+        Some(e) => {
+            // Tear down the kernel connection behind a socket fd (idempotent for an unknown handle,
+            // so a dup'd socket closing twice is harmless).
+            if let Obj::Socket(SockState::Connected(h)) = e.obj {
+                crate::net::socket::close(h);
+            }
             0
-        } else {
-            (-EBADF) as u64
         }
-    })
+        None => (-EBADF) as u64,
+    }
 }
 
 /// The Linux `struct stat` kinds we distinguish.
@@ -881,4 +923,176 @@ pub fn close_cloexec(pid: u64) {
     with_table(pid, |t| {
         t.map.retain(|_, e| !e.cloexec);
     });
+}
+
+// --- sockets -------------------------------------------------------------------------------------
+
+// Socket constants (the AF_INET / SOCK_STREAM subset we support).
+const AF_INET: u64 = 2;
+const SOCK_STREAM: u64 = 1;
+const SOCK_CLOEXEC: u64 = 0o2000000;
+const SOCK_NONBLOCK: u64 = 0o4000;
+/// How long a blocking socket `read`/`accept` waits per call before giving up.
+const SOCK_TIMEOUT_MS: u64 = 5000;
+
+/// Parse a `sockaddr_in` (`family`, big-endian `port`, big-endian IPv4) from user memory.
+fn parse_sockaddr(addr: u64, len: u64) -> Option<(crate::net::Ipv4Addr, u16)> {
+    if len < 8 {
+        return None;
+    }
+    let sa = user::user_bytes(addr, 8)?;
+    let family = u16::from_le_bytes([sa[0], sa[1]]);
+    if family as u64 != AF_INET {
+        return None;
+    }
+    let port = u16::from_be_bytes([sa[2], sa[3]]);
+    let ip = [sa[4], sa[5], sa[6], sa[7]];
+    Some((ip, port))
+}
+
+/// `socket(domain, type, protocol)` — only `AF_INET`/`SOCK_STREAM` (TCP). Returns a new fd.
+pub fn socket(pid: u64, domain: u64, ty: u64, _protocol: u64) -> u64 {
+    if domain != AF_INET {
+        return (-EAFNOSUPPORT) as u64;
+    }
+    let cloexec = ty & SOCK_CLOEXEC != 0;
+    // SOCK_NONBLOCK is accepted but not honored (our socket ops block with a timeout).
+    if ty & !(SOCK_CLOEXEC | SOCK_NONBLOCK) != SOCK_STREAM {
+        return (-EINVAL) as u64;
+    }
+    with_table(pid, |t| t.alloc(Obj::Socket(SockState::New), cloexec)) as u64
+}
+
+/// `connect(fd, addr, addrlen)` — open a TCP connection to `addr` (blocking three-way handshake).
+pub fn connect(pid: u64, fd: u64, addr: u64, addrlen: u64) -> u64 {
+    if !is_socket(pid, fd) {
+        return (-EBADF) as u64;
+    }
+    let Some((ip, port)) = parse_sockaddr(addr, addrlen) else {
+        return (-EINVAL) as u64;
+    };
+    // The handshake polls the NIC; do it without the table lock, then record the handle.
+    match crate::net::socket::connect(ip, port) {
+        Some(handle) => set_sock_state(pid, fd, SockState::Connected(handle)),
+        None => (-ECONNREFUSED) as u64,
+    }
+}
+
+/// `bind(fd, addr, addrlen)` — record a local port for a would-be server.
+pub fn bind(pid: u64, fd: u64, addr: u64, addrlen: u64) -> u64 {
+    if !is_socket(pid, fd) {
+        return (-EBADF) as u64;
+    }
+    let Some((_ip, port)) = parse_sockaddr(addr, addrlen) else {
+        return (-EINVAL) as u64;
+    };
+    set_sock_state(pid, fd, SockState::Bound(port))
+}
+
+/// `listen(fd, backlog)` — mark a bound socket as accepting connections.
+pub fn listen(pid: u64, fd: u64, _backlog: u64) -> u64 {
+    let port = with_table(pid, |t| match t.map.get(&(fd as i32)).map(|e| &e.obj) {
+        Some(Obj::Socket(SockState::Bound(p))) => Some(*p),
+        _ => None,
+    });
+    match port {
+        Some(p) => set_sock_state(pid, fd, SockState::Listening(p)),
+        None => (-EINVAL) as u64,
+    }
+}
+
+/// `accept(fd, addr, addrlen)` — block for a connection on a listening socket; returns a new fd.
+pub fn accept(pid: u64, fd: u64, _addr: u64, _addrlen: u64) -> u64 {
+    let port = with_table(pid, |t| match t.map.get(&(fd as i32)).map(|e| &e.obj) {
+        Some(Obj::Socket(SockState::Listening(p))) => Some(*p),
+        _ => None,
+    });
+    let Some(port) = port else {
+        return (-EINVAL) as u64;
+    };
+    match crate::net::socket::accept(port, SOCK_TIMEOUT_MS) {
+        Some(handle) => with_table(pid, |t| {
+            t.alloc(Obj::Socket(SockState::Connected(handle)), false)
+        }) as u64,
+        None => (-EINVAL) as u64,
+    }
+}
+
+/// Whether `fd` is any socket for `pid`.
+fn is_socket(pid: u64, fd: u64) -> bool {
+    with_table(pid, |t| {
+        matches!(
+            t.map.get(&(fd as i32)).map(|e| &e.obj),
+            Some(Obj::Socket(_))
+        )
+    })
+}
+
+/// The kernel connection handle for `fd`, if it is a connected socket.
+fn sock_handle(pid: u64, fd: u64) -> Option<usize> {
+    with_table(pid, |t| match t.map.get(&(fd as i32)).map(|e| &e.obj) {
+        Some(Obj::Socket(SockState::Connected(h))) => Some(*h),
+        _ => None,
+    })
+}
+
+/// Replace `fd`'s socket state (fd must already be a socket).
+fn set_sock_state(pid: u64, fd: u64, state: SockState) -> u64 {
+    with_table(pid, |t| match t.map.get_mut(&(fd as i32)) {
+        Some(e) if matches!(e.obj, Obj::Socket(_)) => {
+            e.obj = Obj::Socket(state);
+            0
+        }
+        _ => (-EBADF) as u64,
+    })
+}
+
+/// Read from a connected socket (blocks up to a timeout for data; 0 on a closed connection).
+fn socket_read(handle: usize, buf: u64, count: u64) -> u64 {
+    let data = crate::net::socket::recv(handle, SOCK_TIMEOUT_MS);
+    let Some(data) = data else {
+        return (-ENOTCONN) as u64;
+    };
+    if data.is_empty() {
+        return 0; // timeout / peer closed → EOF
+    }
+    let Some(dst) = user::user_bytes_mut(buf, count) else {
+        return (-EFAULT) as u64;
+    };
+    let n = dst.len().min(data.len());
+    dst[..n].copy_from_slice(&data[..n]);
+    n as u64
+}
+
+/// Write to a connected socket.
+fn socket_write(handle: usize, buf: u64, count: u64) -> u64 {
+    let Some(src) = user::user_bytes(buf, count) else {
+        return (-EFAULT) as u64;
+    };
+    match crate::net::socket::send(handle, src) {
+        Some(n) => n as u64,
+        None => (-ENOTCONN) as u64,
+    }
+}
+
+/// `sendto`/`recvfrom` collapse to send/recv for connected TCP (the address is ignored).
+pub fn sendto(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    match sock_handle(pid, fd) {
+        Some(h) => socket_write(h, buf, count),
+        None if is_socket(pid, fd) => (-ENOTCONN) as u64,
+        None => (-EBADF) as u64,
+    }
+}
+
+pub fn recvfrom(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    match sock_handle(pid, fd) {
+        Some(h) => socket_read(h, buf, count),
+        None if is_socket(pid, fd) => (-ENOTCONN) as u64,
+        None => (-EBADF) as u64,
+    }
+}
+
+/// `setsockopt`/`getsockopt` — accepted (no-op); `shutdown` — accepted. Enough for typical clients.
+pub fn sockopt() -> u64 {
+    0
 }

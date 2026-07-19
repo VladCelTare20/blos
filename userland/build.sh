@@ -20,8 +20,9 @@ build() {  # build <source.rs> <fixture-name>
 
 echo "Building BlOS userland ($target, static-PIE):"
 build coreutils.rs   linux_coreutils   # BusyBox-style multicall: ls, cat, echo, mkdir, wc, ...
-build bsh.rs         linux_bsh         # interactive shell (REPL, PATH, redirection, builtins)
+build bsh.rs         linux_bsh         # interactive shell (REPL, PATH, redirection, pipelines)
 build linux_sh.rs    linux_sh          # P4 fixture: minimal isatty/fork/exec shell
 build linux_proc.rs  linux_proc        # P3 fixture: fork + execve + wait4
+build linux_net.rs   linux_net         # P7 fixture: TCP client (socket/connect/read/write)
 echo "Done. Sizes:"
-ls -la "$out"/linux_{coreutils,bsh,sh,proc}
+ls -la "$out"/linux_{coreutils,bsh,sh,proc,net}

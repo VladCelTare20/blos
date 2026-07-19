@@ -352,3 +352,7 @@ lto = true
 [[test]]
 name = "linux_pipe"
 harness = false
+
+[[test]]
+name = "linux_net"
+harness = false

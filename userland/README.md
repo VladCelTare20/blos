@@ -7,9 +7,10 @@ standard Linux software, not BlOS-specific programs.
 | source          | fixture                      | what it is |
 |-----------------|------------------------------|------------|
 | `coreutils.rs`  | `tests/fixtures/linux_coreutils` | BusyBox-style multicall coreutils (`ls cat echo pwd mkdir rmdir rm touch cp mv wc head tail env uname true false yes seq basename dirname sleep`), dispatched by `argv[0]` |
-| `bsh.rs`        | `tests/fixtures/linux_bsh`   | an interactive shell: REPL, `PATH` lookup, `<`/`>`/`>>` redirection, builtins (`cd pwd export exit help`), `fork`+`execve`+`wait4` |
+| `bsh.rs`        | `tests/fixtures/linux_bsh`   | an interactive shell: REPL, `PATH` lookup, `<`/`>`/`>>` redirection, `\|` pipelines, builtins (`cd pwd export exit help`), `fork`+`execve`+`wait4` |
 | `linux_sh.rs`   | `tests/fixtures/linux_sh`    | P4 fixture: probes `isatty`, reads a line, forks/execs a child |
 | `linux_proc.rs` | `tests/fixtures/linux_proc`  | P3 fixture: `fork` → child `execve`s itself → parent `wait4`s |
+| `linux_net.rs`  | `tests/fixtures/linux_net`   | P7 fixture: a TCP client (`socket`/`connect`/`write`/`read`) |
 
 ## Why static-PIE (not the prebuilt BusyBox)
 

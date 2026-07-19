@@ -1,8 +1,7 @@
 //! **A real on-disk filesystem** (as opposed to the snapshot-based [`crate::blockfs`]): inodes,
-//! block/inode bitmaps, and directories, laid out on a dedicated ATA disk (id 2). This is durable,
-//! growable storage — files and directories live in allocated blocks and survive a remount without
-//! re-serializing the whole tree. A journal area is reserved up front; write-ahead logging for
-//! crash-consistency is layered on top of these operations next.
+//! block/inode bitmaps, directories, and a **write-ahead journal** for crash-consistency, laid out
+//! on a dedicated ATA disk (id 2). This is durable, growable storage — files and directories live
+//! in allocated blocks and survive a remount without re-serializing the whole tree.
 //!
 //! On-disk layout (4 KiB blocks):
 //! ```text
@@ -13,8 +12,20 @@
 //!   J+2 .. D     inode table (INODE_COUNT inodes, 32 per block)
 //!   D  ..        data blocks
 //! ```
+//!
+//! **Crash-consistency.** Every mutating operation runs inside a [`Tx`] — an in-memory overlay of
+//! the blocks it changes (so it reads its own writes) — and is committed atomically: the changed
+//! blocks are written to the journal followed by a commit record, and only then applied to their
+//! real homes. A crash after the commit record is durable is *replayed* on the next [`mount`]; a
+//! crash before it is discarded. So a power failure mid-operation leaves the filesystem in either
+//! its old or its new state, never a torn one.
 
 use crate::ata::{self, SECTOR_SIZE};
+use alloc::boxed::Box;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, Ordering};
 use spin::Mutex;
 use x86_64::instructions::interrupts::without_interrupts;
 
@@ -32,7 +43,7 @@ pub enum FsError {
     Disk,
     /// No valid filesystem on the disk (bad superblock magic).
     NotFormatted,
-    /// The disk (or inode table) is out of space.
+    /// The disk (or inode table, or journal) is out of space.
     NoSpace,
     /// A path component does not exist.
     NotFound,
@@ -52,8 +63,10 @@ impl From<ata::DiskError> for FsError {
     }
 }
 
+// --- raw block device ---
+
 /// Read filesystem block `block` into `buf`.
-pub(crate) fn read_block(block: u32, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
+fn read_block(block: u32, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), FsError> {
     for i in 0..SECTORS_PER_BLOCK {
         let mut sec = [0u8; SECTOR_SIZE];
         ata::read_sector(DISK, block * SECTORS_PER_BLOCK + i, &mut sec)?;
@@ -63,7 +76,7 @@ pub(crate) fn read_block(block: u32, buf: &mut [u8; BLOCK_SIZE]) -> Result<(), F
 }
 
 /// Write `buf` to filesystem block `block`.
-pub(crate) fn write_block(block: u32, buf: &[u8; BLOCK_SIZE]) -> Result<(), FsError> {
+fn write_block(block: u32, buf: &[u8; BLOCK_SIZE]) -> Result<(), FsError> {
     for i in 0..SECTORS_PER_BLOCK {
         let mut sec = [0u8; SECTOR_SIZE];
         sec.copy_from_slice(&buf[i as usize * SECTOR_SIZE..(i as usize + 1) * SECTOR_SIZE]);
@@ -86,13 +99,148 @@ fn put_u32(buf: &mut [u8], off: usize, v: u32) {
     buf[off..off + 4].copy_from_slice(&v.to_le_bytes());
 }
 
+// --- transaction + write-ahead journal ---
+
+const J_MAGIC: u32 = 0x4A4F_5552; // "JOUR" — journal descriptor
+const J_COMMIT: u32 = 0x434F_4D4D; // "COMM" — commit record
+/// Monotonic transaction sequence for this boot; pairs a descriptor with its commit record.
+static SEQ: AtomicU32 = AtomicU32::new(1);
+
+/// Where [`Tx::commit`] should stop, for testing the crash-recovery path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CrashPoint {
+    /// Commit fully (the normal path).
+    None,
+    /// Stop after writing the journal descriptor + data, before the commit record (an uncommitted
+    /// transaction — must be *discarded* on the next mount).
+    BeforeCommitRecord,
+    /// Stop after the commit record, before applying the changes (a committed transaction — must be
+    /// *replayed* on the next mount).
+    AfterCommitRecord,
+}
+
+static CRASH: Mutex<CrashPoint> = Mutex::new(CrashPoint::None);
+
+/// Inject a crash point into the next commit (tests only).
+pub fn set_crash_point(p: CrashPoint) {
+    *CRASH.lock() = p;
+}
+
+/// A filesystem transaction: an in-memory overlay of the blocks an operation changes. Reads consult
+/// the overlay first (read-your-writes), and [`commit`](Tx::commit) flushes it to disk atomically
+/// through the journal. Boxed blocks keep the (potentially large) overlay off the stack.
+struct Tx {
+    writes: BTreeMap<u32, Box<[u8; BLOCK_SIZE]>>,
+}
+
+impl Tx {
+    fn new() -> Tx {
+        Tx {
+            writes: BTreeMap::new(),
+        }
+    }
+
+    /// The current contents of `block`: the pending write if any, else what's on disk.
+    fn read(&self, block: u32) -> Result<Box<[u8; BLOCK_SIZE]>, FsError> {
+        if let Some(b) = self.writes.get(&block) {
+            return Ok(b.clone());
+        }
+        let mut buf = Box::new([0u8; BLOCK_SIZE]);
+        read_block(block, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Stage a write to `block` (applied to disk only at [`commit`](Tx::commit)).
+    fn write(&mut self, block: u32, data: &[u8; BLOCK_SIZE]) {
+        self.writes.insert(block, Box::new(*data));
+    }
+
+    /// Commit atomically via the journal: stage the changed blocks + a commit record in the log,
+    /// then apply them to their real homes and invalidate the log.
+    fn commit(&self, sb: &Superblock) -> Result<(), FsError> {
+        let count = self.writes.len();
+        if count == 0 {
+            return Ok(());
+        }
+        if count as u32 > sb.journal_blocks - 2 {
+            return Err(FsError::NoSpace); // one atomic operation must fit the journal
+        }
+        let crash = *CRASH.lock();
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+
+        // 1. Write the changed blocks into the journal, and build the descriptor listing their real
+        //    target block numbers (in the same order).
+        let mut desc = [0u8; BLOCK_SIZE];
+        put_u32(&mut desc, 0, J_MAGIC);
+        put_u32(&mut desc, 4, seq);
+        put_u32(&mut desc, 8, count as u32);
+        for (i, (&target, data)) in self.writes.iter().enumerate() {
+            put_u32(&mut desc, 12 + i * 4, target);
+            write_block(sb.journal_start + 1 + i as u32, data)?;
+        }
+        write_block(sb.journal_start, &desc)?;
+        if crash == CrashPoint::BeforeCommitRecord {
+            return Ok(()); // simulated power failure: no commit record → discarded on mount
+        }
+
+        // 2. The commit record makes the transaction durable.
+        let mut commit = [0u8; BLOCK_SIZE];
+        put_u32(&mut commit, 0, J_COMMIT);
+        put_u32(&mut commit, 4, seq);
+        write_block(sb.journal_start + 1 + count as u32, &commit)?;
+        if crash == CrashPoint::AfterCommitRecord {
+            return Ok(()); // simulated power failure: committed but not applied → replayed on mount
+        }
+
+        // 3. Check-point: apply the changes to their real homes, then invalidate the log.
+        for (&target, data) in self.writes.iter() {
+            write_block(target, data)?;
+        }
+        invalidate_journal(sb, count as u32)
+    }
+}
+
+/// Clear the journal descriptor + commit record so nothing is replayed. (Zeroing the commit record
+/// too means a stale one can never be mistaken for a later transaction's.)
+fn invalidate_journal(sb: &Superblock, count: u32) -> Result<(), FsError> {
+    write_block(sb.journal_start, &[0u8; BLOCK_SIZE])?;
+    write_block(sb.journal_start + 1 + count, &[0u8; BLOCK_SIZE])
+}
+
+/// Replay a committed-but-unapplied transaction, or discard an uncommitted one. Run at mount time.
+fn journal_recover(sb: &Superblock) -> Result<(), FsError> {
+    let mut desc = [0u8; BLOCK_SIZE];
+    read_block(sb.journal_start, &mut desc)?;
+    if get_u32(&desc, 0) != J_MAGIC {
+        return Ok(()); // no pending transaction
+    }
+    let seq = get_u32(&desc, 4);
+    let count = get_u32(&desc, 8);
+    if count > sb.journal_blocks - 2 {
+        return invalidate_journal(sb, 0); // corrupt descriptor
+    }
+    // A matching commit record means the transaction was durable → replay it; otherwise discard.
+    let mut commit = [0u8; BLOCK_SIZE];
+    read_block(sb.journal_start + 1 + count, &mut commit)?;
+    if get_u32(&commit, 0) == J_COMMIT && get_u32(&commit, 4) == seq {
+        for i in 0..count {
+            let target = get_u32(&desc, 12 + i as usize * 4);
+            let mut data = [0u8; BLOCK_SIZE];
+            read_block(sb.journal_start + 1 + i, &mut data)?;
+            write_block(target, &data)?;
+        }
+    }
+    invalidate_journal(sb, count)
+}
+
 // --- superblock ---
 
 const SB_MAGIC: u32 = 0x4246_5331; // "BFS1"
 const INODE_SIZE: usize = 128;
 const INODES_PER_BLOCK: u32 = (BLOCK_SIZE / INODE_SIZE) as u32; // 32
 const INODE_COUNT: u32 = 1024;
-const JOURNAL_BLOCKS: u32 = 32;
+/// 256 blocks (1 MiB) of journal, bounding a single atomic operation to ~254 changed blocks.
+const JOURNAL_BLOCKS: u32 = 256;
 
 /// The filesystem's on-disk geometry (block 0). Cached in memory while mounted.
 #[derive(Clone, Copy)]
@@ -171,8 +319,8 @@ impl Superblock {
 }
 
 /// The mounted filesystem: its cached superblock. `None` until [`mount`] or [`format`]. Every
-/// public operation runs under this lock with interrupts masked, serializing disk access (the ATA
-/// controller is a single stateful device) — the same discipline as [`crate::blockfs`].
+/// operation runs under this lock with interrupts masked, serializing access to the single ATA
+/// controller — the same discipline as [`crate::blockfs`].
 static MOUNT: Mutex<Option<Superblock>> = Mutex::new(None);
 
 /// Run `f` with the filesystem locked (interrupts off) and its superblock.
@@ -184,81 +332,80 @@ fn with_fs<R>(f: impl FnOnce(&Superblock) -> Result<R, FsError>) -> Result<R, Fs
     })
 }
 
-// --- bitmap allocation ---
+// --- bitmap allocation (all through the transaction) ---
 
 /// Set the first clear bit below `max` in the bitmap at `bitmap_block`, returning its index.
-fn alloc_bit(bitmap_block: u32, max: u32) -> Result<Option<u32>, FsError> {
-    let mut b = [0u8; BLOCK_SIZE];
-    read_block(bitmap_block, &mut b)?;
+fn alloc_bit(tx: &mut Tx, bitmap_block: u32, max: u32) -> Result<Option<u32>, FsError> {
+    let mut b = tx.read(bitmap_block)?;
     for i in 0..max as usize {
         if b[i / 8] & (1 << (i % 8)) == 0 {
             b[i / 8] |= 1 << (i % 8);
-            write_block(bitmap_block, &b)?;
+            tx.write(bitmap_block, &b);
             return Ok(Some(i as u32));
         }
     }
     Ok(None)
 }
 
-/// Clear bit `index` in the bitmap at `bitmap_block`.
-fn free_bit(bitmap_block: u32, index: u32) -> Result<(), FsError> {
-    let mut b = [0u8; BLOCK_SIZE];
-    read_block(bitmap_block, &mut b)?;
+fn free_bit(tx: &mut Tx, bitmap_block: u32, index: u32) -> Result<(), FsError> {
+    let mut b = tx.read(bitmap_block)?;
     b[index as usize / 8] &= !(1 << (index % 8));
-    write_block(bitmap_block, &b)
+    tx.write(bitmap_block, &b);
+    Ok(())
 }
 
 /// Allocate a zeroed data block, returning its absolute block number.
-fn alloc_block(sb: &Superblock) -> Result<u32, FsError> {
-    let idx = alloc_bit(sb.data_bitmap, sb.data_blocks)?.ok_or(FsError::NoSpace)?;
+fn alloc_block(tx: &mut Tx, sb: &Superblock) -> Result<u32, FsError> {
+    let idx = alloc_bit(tx, sb.data_bitmap, sb.data_blocks)?.ok_or(FsError::NoSpace)?;
     let block = sb.data_start + idx;
-    write_block(block, &[0u8; BLOCK_SIZE])?; // hand out a clean block
+    tx.write(block, &[0u8; BLOCK_SIZE]); // hand out a clean block
     Ok(block)
 }
 
-fn free_block(sb: &Superblock, block: u32) -> Result<(), FsError> {
-    free_bit(sb.data_bitmap, block - sb.data_start)
+fn free_block(tx: &mut Tx, sb: &Superblock, block: u32) -> Result<(), FsError> {
+    free_bit(tx, sb.data_bitmap, block - sb.data_start)
 }
 
-/// Allocate an inode number.
-fn alloc_inode(sb: &Superblock) -> Result<u32, FsError> {
-    alloc_bit(sb.inode_bitmap, sb.inode_count)?.ok_or(FsError::NoSpace)
+fn alloc_inode(tx: &mut Tx, sb: &Superblock) -> Result<u32, FsError> {
+    alloc_bit(tx, sb.inode_bitmap, sb.inode_count)?.ok_or(FsError::NoSpace)
 }
 
-fn free_inode(sb: &Superblock, ino: u32) -> Result<(), FsError> {
-    free_bit(sb.inode_bitmap, ino)
+fn free_inode(tx: &mut Tx, sb: &Superblock, ino: u32) -> Result<(), FsError> {
+    free_bit(tx, sb.inode_bitmap, ino)
 }
 
 /// Format disk id 2 as a fresh, empty filesystem (an empty root directory) and mount it. Returns
-/// the number of data blocks available.
+/// the number of data blocks available. Writes directly (not journaled): a format is a clean slate.
 pub fn format() -> Result<u32, FsError> {
     without_interrupts(|| {
-        // Detect the disk size by probing for the highest readable block would be ideal; the QEMU
-        // image is a known 8 MiB, so use that (2048 blocks).
+        // The QEMU image is a known 8 MiB (2048 blocks).
         let total_blocks = 2048;
         let sb = Superblock::layout(total_blocks);
-        // Zero the metadata region (bitmaps + inode table), then write the superblock.
+        // Invalidate any old journal, then zero the metadata region and write the superblock.
+        write_block(sb.journal_start, &[0u8; BLOCK_SIZE])?;
         for blk in sb.inode_bitmap..sb.data_start {
             write_block(blk, &[0u8; BLOCK_SIZE])?;
         }
         sb.write()?;
-        // Root inode (inode 0): an empty directory. Mark inode 0 used in the bitmap.
+        // Mark inode 0 (the root) used and write it as an empty directory.
         let mut ibm = [0u8; BLOCK_SIZE];
         read_block(sb.inode_bitmap, &mut ibm)?;
         ibm[0] |= 1;
         write_block(sb.inode_bitmap, &ibm)?;
-        let root = Inode::new_dir();
-        write_inode(&sb, sb.root_inode, &root)?;
+        let mut it = [0u8; BLOCK_SIZE];
+        Inode::new_dir().encode(&mut it[0..INODE_SIZE]);
+        write_block(sb.inode_table, &it)?;
         *MOUNT.lock() = Some(sb);
         Ok(sb.data_blocks)
     })
 }
 
-/// Mount the on-disk filesystem (read + validate its superblock). After this, the file operations
-/// work. Returns `NotFormatted` if the disk holds no valid filesystem.
+/// Mount the on-disk filesystem: validate its superblock and recover any interrupted transaction
+/// from the journal. Returns `NotFormatted` if the disk holds no valid filesystem.
 pub fn mount() -> Result<(), FsError> {
     without_interrupts(|| {
         let sb = Superblock::load()?;
+        journal_recover(&sb)?;
         *MOUNT.lock() = Some(sb);
         Ok(())
     })
@@ -333,27 +480,27 @@ impl Inode {
     }
 }
 
-fn read_inode(sb: &Superblock, ino: u32) -> Result<Inode, FsError> {
+fn read_inode(tx: &Tx, sb: &Superblock, ino: u32) -> Result<Inode, FsError> {
     let blk = sb.inode_table + ino / INODES_PER_BLOCK;
     let off = (ino % INODES_PER_BLOCK) as usize * INODE_SIZE;
-    let mut b = [0u8; BLOCK_SIZE];
-    read_block(blk, &mut b)?;
+    let b = tx.read(blk)?;
     Ok(Inode::from_bytes(&b[off..off + INODE_SIZE]))
 }
 
-fn write_inode(sb: &Superblock, ino: u32, inode: &Inode) -> Result<(), FsError> {
+fn write_inode(tx: &mut Tx, sb: &Superblock, ino: u32, inode: &Inode) -> Result<(), FsError> {
     let blk = sb.inode_table + ino / INODES_PER_BLOCK;
     let off = (ino % INODES_PER_BLOCK) as usize * INODE_SIZE;
-    let mut b = [0u8; BLOCK_SIZE];
-    read_block(blk, &mut b)?; // read-modify-write: preserve the other 31 inodes in the block
+    let mut b = tx.read(blk)?; // read-modify-write: preserve the other 31 inodes in the block
     inode.encode(&mut b[off..off + INODE_SIZE]);
-    write_block(blk, &b)
+    tx.write(blk, &b);
+    Ok(())
 }
 
 /// Map a file's logical block index to its physical block, allocating the block (and the indirect
 /// block, if needed) when `alloc` is set — updating `inode`'s block map. Returns `None` for a hole
 /// (only when `!alloc`) or a logical index beyond the maximum file size.
 fn bmap(
+    tx: &mut Tx,
     sb: &Superblock,
     inode: &mut Inode,
     logical: u32,
@@ -365,7 +512,7 @@ fn bmap(
             if !alloc {
                 return Ok(None);
             }
-            p = alloc_block(sb)?;
+            p = alloc_block(tx, sb)?;
             inode.direct[logical as usize] = p;
             inode.blocks += 1;
         }
@@ -379,19 +526,18 @@ fn bmap(
         if !alloc {
             return Ok(None);
         }
-        inode.indirect = alloc_block(sb)?;
+        inode.indirect = alloc_block(tx, sb)?;
         inode.blocks += 1;
     }
-    let mut ib = [0u8; BLOCK_SIZE];
-    read_block(inode.indirect, &mut ib)?;
-    let mut p = get_u32(&ib, idx as usize * 4);
+    let mut ib = tx.read(inode.indirect)?;
+    let mut p = get_u32(&ib[..], idx as usize * 4);
     if p == 0 {
         if !alloc {
             return Ok(None);
         }
-        p = alloc_block(sb)?;
-        put_u32(&mut ib, idx as usize * 4, p);
-        write_block(inode.indirect, &ib)?;
+        p = alloc_block(tx, sb)?;
+        put_u32(&mut ib[..], idx as usize * 4, p);
+        tx.write(inode.indirect, &ib);
         inode.blocks += 1;
     }
     Ok(Some(p))
@@ -400,6 +546,7 @@ fn bmap(
 /// Read up to `out.len()` bytes from `inode` at `offset`; returns the number read (bounded by the
 /// file size).
 fn read_data(
+    tx: &mut Tx,
     sb: &Superblock,
     inode: &Inode,
     offset: usize,
@@ -415,10 +562,9 @@ fn read_data(
         let lblk = (pos / BLOCK_SIZE) as u32;
         let boff = pos % BLOCK_SIZE;
         let n = (BLOCK_SIZE - boff).min(end - pos);
-        let mut probe = *inode; // bmap needs &mut; with alloc=false it doesn't change anything
-        if let Some(phys) = bmap(sb, &mut probe, lblk, false)? {
-            let mut blk = [0u8; BLOCK_SIZE];
-            read_block(phys, &mut blk)?;
+        let mut probe = *inode; // bmap needs &mut; with alloc=false nothing changes
+        if let Some(phys) = bmap(tx, sb, &mut probe, lblk, false)? {
+            let blk = tx.read(phys)?;
             out[done..done + n].copy_from_slice(&blk[boff..boff + n]);
         }
         // a hole reads as the zeros already in `out`
@@ -430,6 +576,7 @@ fn read_data(
 
 /// Write `data` into `inode` at `offset`, allocating blocks and growing the size as needed.
 fn write_data(
+    tx: &mut Tx,
     sb: &Superblock,
     inode: &mut Inode,
     offset: usize,
@@ -441,13 +588,14 @@ fn write_data(
         let lblk = (pos / BLOCK_SIZE) as u32;
         let boff = pos % BLOCK_SIZE;
         let n = (BLOCK_SIZE - boff).min(data.len() - done);
-        let phys = bmap(sb, inode, lblk, true)?.ok_or(FsError::NoSpace)?;
-        let mut blk = [0u8; BLOCK_SIZE];
-        if boff != 0 || n != BLOCK_SIZE {
-            read_block(phys, &mut blk)?; // partial block: preserve the bytes we don't overwrite
-        }
+        let phys = bmap(tx, sb, inode, lblk, true)?.ok_or(FsError::NoSpace)?;
+        let mut blk = if boff != 0 || n != BLOCK_SIZE {
+            tx.read(phys)? // partial block: preserve the bytes we don't overwrite
+        } else {
+            Box::new([0u8; BLOCK_SIZE])
+        };
         blk[boff..boff + n].copy_from_slice(&data[done..done + n]);
-        write_block(phys, &blk)?;
+        tx.write(phys, &blk);
         pos += n;
         done += n;
     }
@@ -458,22 +606,21 @@ fn write_data(
 }
 
 /// Free every data block (and the indirect block) an inode references.
-fn free_data(sb: &Superblock, inode: &Inode) -> Result<(), FsError> {
+fn free_data(tx: &mut Tx, sb: &Superblock, inode: &Inode) -> Result<(), FsError> {
     for &p in &inode.direct {
         if p != 0 {
-            free_block(sb, p)?;
+            free_block(tx, sb, p)?;
         }
     }
     if inode.indirect != 0 {
-        let mut ib = [0u8; BLOCK_SIZE];
-        read_block(inode.indirect, &mut ib)?;
+        let ib = tx.read(inode.indirect)?;
         for i in 0..PTRS_PER_BLOCK as usize {
-            let p = get_u32(&ib, i * 4);
+            let p = get_u32(&ib[..], i * 4);
             if p != 0 {
-                free_block(sb, p)?;
+                free_block(tx, sb, p)?;
             }
         }
-        free_block(sb, inode.indirect)?;
+        free_block(tx, sb, inode.indirect)?;
     }
     Ok(())
 }
@@ -483,15 +630,19 @@ fn free_data(sb: &Superblock, inode: &Inode) -> Result<(), FsError> {
 
 const DIRENT_SIZE: usize = 32;
 
-/// Load a directory's whole entry table.
-fn read_dir_data(sb: &Superblock, dir: &Inode) -> Result<alloc::vec::Vec<u8>, FsError> {
+fn read_dir_data(tx: &mut Tx, sb: &Superblock, dir: &Inode) -> Result<Vec<u8>, FsError> {
     let mut data = alloc::vec![0u8; dir.size as usize];
-    read_data(sb, dir, 0, &mut data)?;
+    read_data(tx, sb, dir, 0, &mut data)?;
     Ok(data)
 }
 
-fn dir_lookup(sb: &Superblock, dir: &Inode, name: &str) -> Result<Option<u32>, FsError> {
-    let data = read_dir_data(sb, dir)?;
+fn dir_lookup(
+    tx: &mut Tx,
+    sb: &Superblock,
+    dir: &Inode,
+    name: &str,
+) -> Result<Option<u32>, FsError> {
+    let data = read_dir_data(tx, sb, dir)?;
     for ent in data.as_chunks::<DIRENT_SIZE>().0 {
         let nl = ent[4] as usize;
         if nl > 0 && nl <= 27 && &ent[5..5 + nl] == name.as_bytes() {
@@ -502,7 +653,13 @@ fn dir_lookup(sb: &Superblock, dir: &Inode, name: &str) -> Result<Option<u32>, F
 }
 
 /// Add `name -> ino` to `dir`, reusing a free slot or appending. Updates `dir` (size/blocks).
-fn dir_add(sb: &Superblock, dir: &mut Inode, name: &str, ino: u32) -> Result<(), FsError> {
+fn dir_add(
+    tx: &mut Tx,
+    sb: &Superblock,
+    dir: &mut Inode,
+    name: &str,
+    ino: u32,
+) -> Result<(), FsError> {
     if name.is_empty() || name.len() > 27 {
         return Err(FsError::InvalidPath);
     }
@@ -511,7 +668,7 @@ fn dir_add(sb: &Superblock, dir: &mut Inode, name: &str, ino: u32) -> Result<(),
     ent[4] = name.len() as u8;
     ent[5..5 + name.len()].copy_from_slice(name.as_bytes());
 
-    let data = read_dir_data(sb, dir)?;
+    let data = read_dir_data(tx, sb, dir)?;
     let offset = data
         .as_chunks::<DIRENT_SIZE>()
         .0
@@ -519,19 +676,18 @@ fn dir_add(sb: &Superblock, dir: &mut Inode, name: &str, ino: u32) -> Result<(),
         .position(|e| e[4] == 0)
         .map(|i| i * DIRENT_SIZE)
         .unwrap_or(dir.size as usize);
-    write_data(sb, dir, offset, &ent)
+    write_data(tx, sb, dir, offset, &ent)
 }
 
 /// Remove `name` from `dir` (mark its slot free). Returns whether it was found.
-fn dir_remove(sb: &Superblock, dir: &mut Inode, name: &str) -> Result<bool, FsError> {
-    let data = read_dir_data(sb, dir)?;
+fn dir_remove(tx: &mut Tx, sb: &Superblock, dir: &mut Inode, name: &str) -> Result<bool, FsError> {
+    let data = read_dir_data(tx, sb, dir)?;
     for (i, ent) in data.as_chunks::<DIRENT_SIZE>().0.iter().enumerate() {
         let nl = ent[4] as usize;
         if nl > 0 && nl <= 27 && &ent[5..5 + nl] == name.as_bytes() {
-            let mut cleared = [0u8; DIRENT_SIZE];
-            cleared.copy_from_slice(ent);
+            let mut cleared = *ent;
             cleared[4] = 0;
-            write_data(sb, dir, i * DIRENT_SIZE, &cleared)?;
+            write_data(tx, sb, dir, i * DIRENT_SIZE, &cleared)?;
             return Ok(true);
         }
     }
@@ -539,8 +695,8 @@ fn dir_remove(sb: &Superblock, dir: &mut Inode, name: &str) -> Result<bool, FsEr
 }
 
 /// Whether `dir` has no live entries.
-fn dir_is_empty(sb: &Superblock, dir: &Inode) -> Result<bool, FsError> {
-    let data = read_dir_data(sb, dir)?;
+fn dir_is_empty(tx: &mut Tx, sb: &Superblock, dir: &Inode) -> Result<bool, FsError> {
+    let data = read_dir_data(tx, sb, dir)?;
     Ok(data.as_chunks::<DIRENT_SIZE>().0.iter().all(|e| e[4] == 0))
 }
 
@@ -558,31 +714,37 @@ fn split_parent(path: &str) -> Option<(&str, &str)> {
 }
 
 /// Resolve an absolute path to its inode number.
-fn resolve(sb: &Superblock, path: &str) -> Result<u32, FsError> {
+fn resolve(tx: &mut Tx, sb: &Superblock, path: &str) -> Result<u32, FsError> {
     let mut ino = sb.root_inode;
     for comp in path.split('/').filter(|c| !c.is_empty()) {
-        let inode = read_inode(sb, ino)?;
+        let inode = read_inode(tx, sb, ino)?;
         if inode.kind != KIND_DIR {
             return Err(FsError::NotADirectory);
         }
-        ino = dir_lookup(sb, &inode, comp)?.ok_or(FsError::NotFound)?;
+        ino = dir_lookup(tx, sb, &inode, comp)?.ok_or(FsError::NotFound)?;
     }
     Ok(ino)
 }
 
 /// Create a new inode of `kind` named `name` under directory inode `parent_ino`.
-fn create_entry(sb: &Superblock, parent_ino: u32, name: &str, kind: u32) -> Result<u32, FsError> {
-    let mut parent = read_inode(sb, parent_ino)?;
+fn create_entry(
+    tx: &mut Tx,
+    sb: &Superblock,
+    parent_ino: u32,
+    name: &str,
+    kind: u32,
+) -> Result<u32, FsError> {
+    let mut parent = read_inode(tx, sb, parent_ino)?;
     if parent.kind != KIND_DIR {
         return Err(FsError::NotADirectory);
     }
-    if dir_lookup(sb, &parent, name)?.is_some() {
+    if dir_lookup(tx, sb, &parent, name)?.is_some() {
         return Err(FsError::AlreadyExists);
     }
-    let ino = alloc_inode(sb)?;
-    write_inode(sb, ino, &Inode::empty(kind))?;
-    dir_add(sb, &mut parent, name, ino)?;
-    write_inode(sb, parent_ino, &parent)?;
+    let ino = alloc_inode(tx, sb)?;
+    write_inode(tx, sb, ino, &Inode::empty(kind))?;
+    dir_add(tx, sb, &mut parent, name, ino)?;
+    write_inode(tx, sb, parent_ino, &parent)?;
     Ok(ino)
 }
 
@@ -590,9 +752,10 @@ fn create_entry(sb: &Superblock, parent_ino: u32, name: &str, kind: u32) -> Resu
 pub fn mkdir(path: &str) -> Result<(), FsError> {
     with_fs(|sb| {
         let (parent, name) = split_parent(path).ok_or(FsError::InvalidPath)?;
-        let parent_ino = resolve(sb, parent)?;
-        create_entry(sb, parent_ino, name, KIND_DIR)?;
-        Ok(())
+        let mut tx = Tx::new();
+        let parent_ino = resolve(&mut tx, sb, parent)?;
+        create_entry(&mut tx, sb, parent_ino, name, KIND_DIR)?;
+        tx.commit(sb)
     })
 }
 
@@ -603,45 +766,49 @@ pub fn write(path: &str, data: &[u8]) -> Result<(), FsError> {
     }
     with_fs(|sb| {
         let (parent, name) = split_parent(path).ok_or(FsError::InvalidPath)?;
-        let parent_ino = resolve(sb, parent)?;
-        let parent = read_inode(sb, parent_ino)?;
-        let ino = match dir_lookup(sb, &parent, name)? {
+        let mut tx = Tx::new();
+        let parent_ino = resolve(&mut tx, sb, parent)?;
+        let parent = read_inode(&tx, sb, parent_ino)?;
+        let ino = match dir_lookup(&mut tx, sb, &parent, name)? {
             Some(ino) => {
-                // Overwrite: free the old contents first.
-                let old = read_inode(sb, ino)?;
+                let old = read_inode(&tx, sb, ino)?;
                 if old.kind != KIND_FILE {
                     return Err(FsError::NotADirectory);
                 }
-                free_data(sb, &old)?;
-                write_inode(sb, ino, &Inode::empty(KIND_FILE))?;
+                free_data(&mut tx, sb, &old)?; // overwrite: reclaim the old contents
+                write_inode(&mut tx, sb, ino, &Inode::empty(KIND_FILE))?;
                 ino
             }
-            None => create_entry(sb, parent_ino, name, KIND_FILE)?,
+            None => create_entry(&mut tx, sb, parent_ino, name, KIND_FILE)?,
         };
-        let mut inode = read_inode(sb, ino)?;
-        write_data(sb, &mut inode, 0, data)?;
-        write_inode(sb, ino, &inode)?;
-        Ok(())
+        let mut inode = read_inode(&tx, sb, ino)?;
+        write_data(&mut tx, sb, &mut inode, 0, data)?;
+        write_inode(&mut tx, sb, ino, &inode)?;
+        tx.commit(sb)
     })
 }
 
 /// Read the whole file at `path`.
-pub fn read(path: &str) -> Result<alloc::vec::Vec<u8>, FsError> {
+pub fn read(path: &str) -> Result<Vec<u8>, FsError> {
     with_fs(|sb| {
-        let inode = read_inode(sb, resolve(sb, path)?)?;
+        let mut tx = Tx::new();
+        let ino = resolve(&mut tx, sb, path)?;
+        let inode = read_inode(&tx, sb, ino)?;
         if inode.kind != KIND_FILE {
             return Err(FsError::NotADirectory);
         }
         let mut data = alloc::vec![0u8; inode.size as usize];
-        read_data(sb, &inode, 0, &mut data)?;
-        Ok(data)
+        read_data(&mut tx, sb, &inode, 0, &mut data)?;
+        Ok(data) // read-only: nothing to commit
     })
 }
 
 /// Metadata for the object at `path`: its kind and size in bytes.
 pub fn stat(path: &str) -> Result<(Kind, usize), FsError> {
     with_fs(|sb| {
-        let inode = read_inode(sb, resolve(sb, path)?)?;
+        let mut tx = Tx::new();
+        let ino = resolve(&mut tx, sb, path)?;
+        let inode = read_inode(&tx, sb, ino)?;
         let kind = if inode.kind == KIND_DIR {
             Kind::Dir
         } else {
@@ -653,25 +820,31 @@ pub fn stat(path: &str) -> Result<(Kind, usize), FsError> {
 
 /// Whether anything exists at `path`.
 pub fn exists(path: &str) -> bool {
-    with_fs(|sb| resolve(sb, path).map(|_| ())).is_ok()
+    with_fs(|sb| {
+        let mut tx = Tx::new();
+        resolve(&mut tx, sb, path).map(|_| ())
+    })
+    .is_ok()
 }
 
 /// List directory `path` as `(name, kind)` pairs.
-pub fn readdir(path: &str) -> Result<alloc::vec::Vec<(alloc::string::String, Kind)>, FsError> {
+pub fn readdir(path: &str) -> Result<Vec<(String, Kind)>, FsError> {
     with_fs(|sb| {
-        let dir = read_inode(sb, resolve(sb, path)?)?;
+        let mut tx = Tx::new();
+        let ino = resolve(&mut tx, sb, path)?;
+        let dir = read_inode(&tx, sb, ino)?;
         if dir.kind != KIND_DIR {
             return Err(FsError::NotADirectory);
         }
-        let data = read_dir_data(sb, &dir)?;
-        let mut out = alloc::vec::Vec::new();
+        let data = read_dir_data(&mut tx, sb, &dir)?;
+        let mut out = Vec::new();
         for ent in data.as_chunks::<DIRENT_SIZE>().0 {
             let nl = ent[4] as usize;
             if nl == 0 || nl > 27 {
                 continue;
             }
-            let name = alloc::string::String::from_utf8_lossy(&ent[5..5 + nl]).into_owned();
-            let child = read_inode(sb, get_u32(ent, 0))?;
+            let name = String::from_utf8_lossy(&ent[5..5 + nl]).into_owned();
+            let child = read_inode(&tx, sb, get_u32(ent, 0))?;
             let kind = if child.kind == KIND_DIR {
                 Kind::Dir
             } else {
@@ -687,17 +860,18 @@ pub fn readdir(path: &str) -> Result<alloc::vec::Vec<(alloc::string::String, Kin
 pub fn unlink(path: &str) -> Result<(), FsError> {
     with_fs(|sb| {
         let (parent, name) = split_parent(path).ok_or(FsError::InvalidPath)?;
-        let parent_ino = resolve(sb, parent)?;
-        let mut parent = read_inode(sb, parent_ino)?;
-        let ino = dir_lookup(sb, &parent, name)?.ok_or(FsError::NotFound)?;
-        let inode = read_inode(sb, ino)?;
-        if inode.kind == KIND_DIR && !dir_is_empty(sb, &inode)? {
+        let mut tx = Tx::new();
+        let parent_ino = resolve(&mut tx, sb, parent)?;
+        let mut parent = read_inode(&tx, sb, parent_ino)?;
+        let ino = dir_lookup(&mut tx, sb, &parent, name)?.ok_or(FsError::NotFound)?;
+        let inode = read_inode(&tx, sb, ino)?;
+        if inode.kind == KIND_DIR && !dir_is_empty(&mut tx, sb, &inode)? {
             return Err(FsError::NotEmpty);
         }
-        free_data(sb, &inode)?;
-        free_inode(sb, ino)?;
-        dir_remove(sb, &mut parent, name)?;
-        write_inode(sb, parent_ino, &parent)?;
-        Ok(())
+        free_data(&mut tx, sb, &inode)?;
+        free_inode(&mut tx, sb, ino)?;
+        dir_remove(&mut tx, sb, &mut parent, name)?;
+        write_inode(&mut tx, sb, parent_ino, &parent)?;
+        tx.commit(sb)
     })
 }

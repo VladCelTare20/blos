@@ -133,3 +133,18 @@ make it real, fast, and stable.**
     `/etc/passwd` (`name:sha256hex:uid:home`) — SHA-256'd password — then **forks**, drops to the
     user's uid, sets `USER`/`HOME`/cwd, and runs their shell; `/bin/whoami` maps the uid back to a
     name; `/bin/init` keeps the login prompt running. **M6 complete.**
+- **M7 — real on-disk filesystem: DONE.** A proper block filesystem (`src/diskfs.rs`) on a
+  dedicated disk (ATA id 2; `ata.rs` generalized to both IDE channels), replacing the
+  snapshot model for durable, growable storage.
+  - *Structure* (`tests/diskfs.rs`): 4 KiB blocks; superblock, inode + data bitmaps, an inode
+    table, data blocks. Inodes with 12 direct + one single-indirect pointer (files to ~4 MiB);
+    directories are files of `name -> inode` entries; format/mount/write/read/mkdir/readdir/
+    stat/unlink. Round-trips a 100 KB file (indirect blocks) and survives a remount.
+  - *Journaling* (`tests/diskfs_journal.rs`): every mutation runs in a `Tx` (an in-memory
+    block overlay giving read-your-writes) committed through a write-ahead log — changed
+    blocks + a commit record to the journal, then applied to their homes. On mount a
+    committed-but-unapplied transaction is **replayed**, an uncommitted one **discarded**
+    (verified via crash-injection points). A power failure mid-op leaves the fs in its old or
+    new state, never torn.
+- **Next: M8 — real hardware / boot** (UEFI, framebuffer console, USB HID, AHCI/NVMe),
+  then **M9 — perf + hardening** (profiling, ASLR/canaries/syscall filtering, fuzz + soak).

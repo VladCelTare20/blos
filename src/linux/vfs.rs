@@ -60,12 +60,14 @@ enum Obj {
     Random,
 }
 
+#[derive(Clone)]
 struct FdEntry {
     obj: Obj,
     cloexec: bool,
 }
 
 /// A process's Linux fd table.
+#[derive(Clone)]
 struct Table {
     map: BTreeMap<i32, FdEntry>,
 }
@@ -125,6 +127,17 @@ pub fn init(pid: u64) {
 pub fn exit(pid: u64) {
     x86_64::instructions::interrupts::without_interrupts(|| {
         TABLES.lock().remove(&pid);
+    });
+}
+
+/// Give `child` a duplicate of `parent`'s fd table (POSIX `fork` semantics: every open descriptor
+/// is inherited, including its current file offset). If the parent has no table yet, the child gets
+/// a fresh one.
+pub fn fork(parent: u64, child: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut t = TABLES.lock();
+        let copy = t.get(&parent).cloned().unwrap_or_else(Table::new);
+        t.insert(child, copy);
     });
 }
 
@@ -188,6 +201,58 @@ fn console_write(data: &[u8]) {
     }
 }
 
+/// The console's cooked (canonical) input buffer: a line typed at the keyboard, delivered to Linux
+/// `read`s a chunk at a time. There is a single physical console, so one shared buffer models the
+/// controlling terminal's line discipline. (Only the foreground process should read it, exactly as
+/// on a real TTY.)
+static TTY_INBUF: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+/// `read()` on the console (stdin): canonical line discipline. Blocks (cooperatively) until a whole
+/// line has been typed — echoing keystrokes and honoring backspace via the kernel's cooked line
+/// reader — then hands back up to `count` bytes of it (including the terminating newline). A short
+/// `read` leaves the rest buffered for the next call, so byte-at-a-time readers work too.
+fn console_read(buf: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    // Refill from the keyboard when our line buffer runs dry.
+    loop {
+        let have = x86_64::instructions::interrupts::without_interrupts(|| TTY_INBUF.lock().len());
+        if have > 0 {
+            break;
+        }
+        let mut line = [0u8; 1024];
+        let n = crate::task::keyboard::read_line(&mut line); // blocks until Enter; echoes
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut b = TTY_INBUF.lock();
+            b.extend_from_slice(&line[..n]);
+            b.push(b'\n');
+        });
+    }
+    let Some(dst) = user::user_bytes_mut(buf, count) else {
+        return (-EINVAL) as u64;
+    };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut b = TTY_INBUF.lock();
+        let k = dst.len().min(b.len());
+        dst[..k].copy_from_slice(&b[..k]);
+        b.drain(..k);
+        k as u64
+    })
+}
+
+/// Whether `fd` is a terminal for `pid` — i.e. one of the three console descriptors still bound to
+/// the console (stdin/stdout/stderr). Drives `ioctl(TCGETS)` (so `isatty` reports true) and the
+/// other TTY `ioctl`s.
+pub fn is_tty(pid: u64, fd: u64) -> bool {
+    with_table(pid, |t| {
+        matches!(
+            t.map.get(&(fd as i32)).map(|e| &e.obj),
+            Some(Obj::Stdin) | Some(Obj::Stdout) | Some(Obj::Stderr)
+        )
+    })
+}
+
 // --- syscalls ---
 
 /// `openat(dirfd, path, flags, mode)` → a new fd, or `-errno`.
@@ -243,6 +308,16 @@ pub fn openat(pid: u64, dirfd: i64, pathptr: u64, flags: u32, _mode: u32) -> u64
 
 /// `read(fd, buf, count)`.
 pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    // Reading the console (stdin) blocks until a line is typed, cooperatively yielding while it
+    // waits — so it must run *without* the table lock held (which is taken interrupts-off). Peek
+    // the object kind first, then release the lock before the potential block.
+    match with_table(pid, |t| {
+        t.map.get(&(fd as i32)).map(|e| matches!(e.obj, Obj::Stdin))
+    }) {
+        None => return (-EBADF) as u64,
+        Some(true) => return console_read(buf, count),
+        Some(false) => {}
+    }
     let Some(dst) = user::user_bytes_mut(buf, count) else {
         return (-EINVAL) as u64;
     };
@@ -251,8 +326,9 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
             return (-EBADF) as u64;
         };
         match &mut e.obj {
-            // Real keyboard stdin arrives with the TTY layer (P4); for now stdin is empty.
-            Obj::Stdin | Obj::Null => 0,
+            // Handled above (blocking console read); unreachable here.
+            Obj::Stdin => 0,
+            Obj::Null => 0,
             Obj::Zero => {
                 dst.fill(0);
                 dst.len() as u64

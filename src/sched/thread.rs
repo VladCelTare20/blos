@@ -205,6 +205,12 @@ struct Slot {
     user: Option<(u64, u64)>,
     /// Process id, for userspace threads (0 for kernel threads). Lets a parent `wait` on a child.
     pid: u64,
+    /// The `FS` segment base (thread pointer) to restore when scheduling this thread. Linux/musl
+    /// stores its TLS block — including `errno` — off `%fs`, set via `arch_prctl(ARCH_SET_FS)`.
+    /// Because the base is a per-CPU MSR the hardware does *not* save across a context switch, two
+    /// concurrent Linux threads on one core would otherwise clobber each other's thread pointer; we
+    /// restore it here on every switch. 0 for kernel threads and programs that never set it.
+    fsbase: u64,
 }
 
 /// Monotonic process-id source for userspace threads (0 is reserved for kernel threads).
@@ -302,6 +308,7 @@ pub fn init_current() {
                 kstack_top: 0,
                 user: None,
                 pid: 0,
+                fsbase: 0,
             }],
             current: 0,
             last_tsc: rdtsc(),
@@ -349,6 +356,7 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
             kstack_top: 0,
             user: None,
             pid: 0,
+            fsbase: 0,
         },
     );
 }
@@ -401,6 +409,7 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
             kstack_top,
             user: Some((entry, user_stack)),
             pid,
+            fsbase: 0,
         },
     );
     pid
@@ -415,6 +424,51 @@ pub fn current_user_pid() -> u64 {
             .as_ref()
             .map_or(0, |s| s.slots[s.current].pid)
     })
+}
+
+/// Record the current thread's `%fs` thread-pointer base (from `arch_prctl(ARCH_SET_FS)`) so the
+/// scheduler restores it on every switch back to this thread, and apply it to the live MSR now.
+pub fn set_current_fsbase(base: u64) {
+    interrupts::without_interrupts(|| {
+        if let Some(s) = this_sched().lock().as_mut() {
+            s.slots[s.current].fsbase = base;
+        }
+    });
+    x86_64::registers::model_specific::FsBase::write(VirtAddr::new(base));
+}
+
+/// The current thread's saved `%fs` base (0 if it never set one). Used by `fork` to hand the child
+/// its parent's thread pointer.
+pub fn current_fsbase() -> u64 {
+    interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_ref()
+            .map_or(0, |s| s.slots[s.current].fsbase)
+    })
+}
+
+/// Set thread `pid`'s saved `%fs` base on this core (used by `fork` to seed the child before it
+/// first runs). A no-op if no local slot has that pid.
+pub fn set_pid_fsbase(pid: u64, base: u64) {
+    interrupts::without_interrupts(|| {
+        if let Some(s) = this_sched().lock().as_mut() {
+            if let Some(sl) = s.slots.iter_mut().find(|sl| sl.pid == pid && !sl.finished) {
+                sl.fsbase = base;
+            }
+        }
+    });
+}
+
+/// Replace the current thread's address space (CR3) — for `execve`, which loads a new program
+/// image into a fresh address space and must make the scheduler reload *that* on the next switch.
+/// The caller is responsible for the live `Cr3::write`; this only updates the saved value.
+pub fn set_current_cr3(cr3: u64) {
+    interrupts::without_interrupts(|| {
+        if let Some(s) = this_sched().lock().as_mut() {
+            s.slots[s.current].cr3 = cr3;
+        }
+    });
 }
 
 /// Block the calling thread: the scheduler will not pick it again until [`unblock`] is called with
@@ -610,6 +664,7 @@ fn move_thread(from: usize, to: usize) -> bool {
             kstack_top: 0,
             user: None,
             pid: 0,
+            fsbase: 0,
         });
         true
     })
@@ -754,6 +809,7 @@ pub fn yield_now() {
                             cur,
                             s.slots[nxt].cr3,
                             s.slots[nxt].kstack_top,
+                            s.slots[nxt].fsbase,
                         ))
                     }
                     // `cur` is still the lowest-vruntime runnable thread — keep running it.
@@ -764,7 +820,7 @@ pub fn yield_now() {
         }
     };
 
-    if let Some((prev, next, cur, next_cr3, next_kstack)) = choice {
+    if let Some((prev, next, cur, next_cr3, next_kstack, next_fsbase)) = choice {
         let core = apic::local::id() as usize;
         SWITCHES[core].fetch_add(1, Ordering::Relaxed);
         // Install the incoming thread's privilege stack (RSP0) and address space (CR3) before
@@ -780,6 +836,12 @@ pub fn yield_now() {
             // SAFETY: next_cr3 is a valid L4 table (the kernel table or a process table that
             // clones all kernel entries), so kernel code/stacks/heap stay mapped across the load.
             unsafe { Cr3::write(frame, Cr3Flags::empty()) };
+        }
+        // Restore the incoming userspace thread's `%fs` thread pointer (its TLS block). The MSR is
+        // per-CPU and not saved by the switch, so without this two Linux threads sharing a core
+        // would read each other's `errno`/TLS. Only userspace threads carry a nonzero base.
+        if next_kstack != 0 {
+            x86_64::registers::model_specific::FsBase::write(VirtAddr::new(next_fsbase));
         }
         // Mark the outgoing slot as mid-save so a migrator on another core won't touch it
         // until its context is fully saved. The thread we switch *to* clears the marker.

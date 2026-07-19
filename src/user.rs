@@ -128,6 +128,10 @@ struct ProcEntry {
     /// a waiter is parked; the process's exit wakes it (see [`proc_set_exit`]). At most one waiter
     /// (the spawn/wait model has one parent per child).
     waiter: Option<(u8, usize)>,
+    /// The pid of the process that created this one (0 = none). Set for Linux `fork`/`clone`
+    /// children so `wait4(-1)` (wait for *any* child) can find them; the native spawn/wait model
+    /// always waits on a specific pid and leaves this 0.
+    parent: u64,
 }
 
 lazy_static! {
@@ -159,8 +163,19 @@ fn proc_register(pid: u64, detached: bool) {
                 exit: None,
                 detached,
                 waiter: None,
+                parent: 0,
             },
         )
+    });
+}
+
+/// Record `pid`'s parent, so `wait4(-1)` can enumerate a process's children. Called right after
+/// [`proc_register`] for a Linux `fork`/`clone` child.
+fn proc_set_parent(pid: u64, parent: u64) {
+    with_table(|t| {
+        if let Some(e) = t.get_mut(&pid) {
+            e.parent = parent;
+        }
     });
 }
 
@@ -179,6 +194,7 @@ fn proc_set_exit(pid: u64, code: u64) {
                 exit: Some(code),
                 detached: false,
                 waiter: None,
+                parent: 0,
             });
         entry.waiter.take()
     });
@@ -363,6 +379,235 @@ fn sys_fork(frame: &TrapFrame) -> u64 {
     })
 }
 
+/// Linux `fork()` / `vfork()` — duplicate the calling **Linux** process, returning the child's pid
+/// to the parent and (through the child's saved frame) 0 to the child. This is the native
+/// copy-on-write [`sys_fork`] plus the Linux-personality state a child must inherit: it becomes a
+/// Linux process ([`crate::linux::fork_child`] duplicates its fd table and program-break / mmap
+/// bookkeeping), keeps the parent's cwd, and — critically — carries over the parent's `%fs` thread
+/// pointer, because musl touches `errno` (which lives in TLS) the instant `fork` returns.
+pub(crate) fn linux_fork(frame: &TrapFrame) -> u64 {
+    let parent_cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
+    let child_cr3 = crate::memory::with_global(|_m, fa, phys| {
+        crate::process::AddressSpace::from_cr3(parent_cr3, phys)
+            .fork_cow(fa, phys)
+            .map(|child| child.cr3())
+    });
+    let Some(Some(child_cr3)) = child_cr3 else {
+        return (-crate::linux::ENOMEM) as u64;
+    };
+    x86_64::instructions::tlb::flush_all();
+
+    let mut child_frame = *frame;
+    child_frame.rax = 0; // fork returns 0 in the child
+    let parent_fsbase = crate::sched::thread::current_fsbase();
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let parent = crate::sched::thread::current_user_pid();
+        let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
+        FORK_FRAMES.lock().insert(pid, child_frame);
+        proc_register(pid, false);
+        proc_set_parent(pid, parent);
+        crate::linux::fork_child(parent, pid); // Linux personality + duplicate fd table + brk/mmap
+        crate::env::inherit(parent, pid); // cwd + uid
+        crate::sched::thread::set_pid_fsbase(pid, parent_fsbase); // child's TLS pointer
+        crate::sched::thread::mark_orphan(pid);
+        pid
+    })
+}
+
+/// Linux `clone(flags, child_stack, ptid, ctid, tls)`. musl implements `fork()` as
+/// `clone(SIGCHLD, 0)`, so a clone with no shared address space and no separate child stack *is* a
+/// fork — we route it there. A thread-creating clone (`CLONE_VM`, i.e. pthreads / a JS runtime)
+/// shares the address space and is deferred to the threading milestone (P7).
+pub(crate) fn linux_clone(
+    frame: &mut TrapFrame,
+    flags: u64,
+    child_stack: u64,
+    _ptid: u64,
+    _ctid: u64,
+    _tls: u64,
+) -> u64 {
+    const CLONE_VM: u64 = 0x100;
+    if flags & CLONE_VM != 0 || child_stack != 0 {
+        return (-crate::linux::ENOSYS) as u64;
+    }
+    linux_fork(frame)
+}
+
+/// Encode an exit `code` as a Linux `wait`-status word and write it to `wstatus` (if non-null).
+/// We treat every exit as a normal termination — `WIFEXITED` true, `WEXITSTATUS` = the low byte —
+/// which is what a shell reads back as `$?` (a signal-killed child already carries `128 + signo`).
+fn write_wstatus(wstatus: u64, code: u64) {
+    if wstatus != 0 {
+        let status = (code & 0xff) << 8;
+        write_user(wstatus, &status.to_le_bytes());
+    }
+}
+
+/// Linux `wait4(pid, wstatus, options, rusage)` — reap a child and report its status. A specific
+/// `pid > 0` blocks efficiently on that child ([`wait_for`]); `pid <= 0` ("any child") polls the
+/// process table for a finished child of the caller, yielding between checks. `WNOHANG` returns 0
+/// immediately when no child has exited. Returns the reaped child's pid, or `-ECHILD` when the
+/// caller has no matching child.
+pub(crate) fn linux_wait4(parent: u64, wpid_arg: u64, wstatus: u64, options: u64) -> u64 {
+    const WNOHANG: u64 = 1;
+    let wpid = wpid_arg as i64;
+    if wpid > 0 {
+        // Wait on one specific child.
+        let child = wpid as u64;
+        if options & WNOHANG != 0 {
+            return match process_exit_code(child) {
+                Some(code) => {
+                    write_wstatus(wstatus, code);
+                    proc_reap(child);
+                    child
+                }
+                None => {
+                    // Still running → 0; unknown pid → ECHILD.
+                    if with_table(|t| t.contains_key(&child)) {
+                        0
+                    } else {
+                        (-crate::linux::ECHILD) as u64
+                    }
+                }
+            };
+        }
+        match wait_for(child) {
+            Some(code) => {
+                write_wstatus(wstatus, code);
+                proc_reap(child);
+                child
+            }
+            None => (-crate::linux::ECHILD) as u64,
+        }
+    } else {
+        // Wait on *any* child of `parent`.
+        loop {
+            let exited = with_table(|t| {
+                t.iter()
+                    .find(|(_, e)| e.parent == parent && e.exit.is_some())
+                    .map(|(pid, e)| (*pid, e.exit.unwrap()))
+            });
+            if let Some((cpid, code)) = exited {
+                write_wstatus(wstatus, code);
+                proc_reap(cpid);
+                return cpid;
+            }
+            let has_children = with_table(|t| t.values().any(|e| e.parent == parent));
+            if !has_children {
+                return (-crate::linux::ECHILD) as u64;
+            }
+            if options & WNOHANG != 0 {
+                return 0;
+            }
+            reap_dead();
+            crate::sched::thread::yield_now();
+        }
+    }
+}
+
+/// Read a NULL-terminated array of C-string pointers (an `argv`/`envp` vector) from user memory.
+fn read_user_str_array(mut ptr: u64) -> Vec<alloc::string::String> {
+    let mut out = Vec::new();
+    if ptr == 0 {
+        return out;
+    }
+    for _ in 0..4096 {
+        let Some(slot) = user_bytes(ptr, 8) else {
+            break;
+        };
+        let p = rd_u64(slot, 0);
+        if p == 0 {
+            break;
+        }
+        match crate::linux::read_cstr(p) {
+            Some(s) => out.push(s),
+            None => break,
+        }
+        ptr += 8;
+    }
+    out
+}
+
+/// Linux `execve(path, argv, envp)` — replace the calling process's image with the program at
+/// `path`, keeping its pid, open descriptors and cwd. A fresh address space is built for the new
+/// image ([`crate::process::build_linux_image`]); the running thread is switched onto it, the old
+/// image's frames are freed, and the register frame is reset to the new entry point (the loader has
+/// already placed `argc`/`argv`/`envp`/auxv on the new stack). On success this "returns" into the
+/// new program; on failure it sets `rax = -errno` and the original program continues.
+pub(crate) fn linux_execve(frame: &mut TrapFrame, path_ptr: u64, argv_ptr: u64, envp_ptr: u64) {
+    let Some(path) = crate::linux::read_cstr(path_ptr) else {
+        frame.rax = (-crate::linux::EFAULT) as u64;
+        return;
+    };
+    let argv = read_user_str_array(argv_ptr);
+    let envp = read_user_str_array(envp_ptr);
+    let Ok(elf) = crate::fs::read(&path) else {
+        frame.rax = (-crate::linux::ENOENT) as u64;
+        return;
+    };
+    if elf.len() < 4 || elf[0..4] != *b"\x7fELF" {
+        frame.rax = (-crate::linux::ENOEXEC) as u64;
+        return;
+    }
+    let argv_refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    let envp_refs: Vec<&str> = envp.iter().map(|s| s.as_str()).collect();
+    let built = crate::memory::with_global(|_m, fa, phys| {
+        crate::process::Process::build_linux_image(&elf, &argv_refs, &envp_refs, &path, fa, phys)
+    });
+    let Some(Some((new_cr3, entry, stack_top, brk))) = built else {
+        frame.rax = (-crate::linux::ENOMEM) as u64;
+        return;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    let old_cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
+    // Adopt the new image on this thread, atomically w.r.t. preemption: load its CR3, tell the
+    // scheduler to reload *that* on future switches, restart the program break, and drop the TLS
+    // pointer (the new image sets its own via arch_prctl).
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let frame_phys = PhysFrame::containing_address(x86_64::PhysAddr::new(new_cr3));
+        unsafe {
+            x86_64::registers::control::Cr3::write(
+                frame_phys,
+                x86_64::registers::control::Cr3Flags::empty(),
+            )
+        };
+        crate::sched::thread::set_current_cr3(new_cr3);
+        crate::linux::reset_for_exec(pid, brk);
+        crate::sched::thread::set_current_fsbase(0);
+    });
+    x86_64::instructions::tlb::flush_all();
+    // The old image is no longer mapped on any core (single thread, already switched off it) — free
+    // its private frames.
+    crate::memory::with_global(|_m, fa, phys| unsafe {
+        crate::process::AddressSpace::from_cr3(old_cr3, phys).free(fa)
+    });
+    // Reset the register frame: SysV entry state is all-zero GPRs (rdx = 0 = "no atexit handler"),
+    // with rip/rsp at the new program's entry and stack.
+    frame.rax = 0;
+    frame.rbx = 0;
+    frame.rcx = 0;
+    frame.rdx = 0;
+    frame.rsi = 0;
+    frame.rdi = 0;
+    frame.rbp = 0;
+    frame.r8 = 0;
+    frame.r9 = 0;
+    frame.r10 = 0;
+    frame.r11 = 0;
+    frame.r12 = 0;
+    frame.r13 = 0;
+    frame.r14 = 0;
+    frame.r15 = 0;
+    frame.rip = entry;
+    frame.rsp = stack_top;
+}
+
 /// Maximum userspace nesting depth: a program may `spawn` a child, which may spawn its own, up
 /// to this many levels of ring-3-within-a-syscall.
 const MAX_NEST: usize = 8;
@@ -398,28 +643,28 @@ fn nest_stack_top(d: usize) -> VirtAddr {
 /// order in `syscall_entry`.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct TrapFrame {
-    r15: u64,
-    r14: u64,
-    r13: u64,
-    r12: u64,
-    rbp: u64,
-    rbx: u64,
-    r11: u64,
-    r10: u64,
-    r9: u64,
-    r8: u64,
-    rcx: u64,
-    rdx: u64,
-    rsi: u64,
-    rdi: u64,
-    rax: u64,
+pub(crate) struct TrapFrame {
+    pub(crate) r15: u64,
+    pub(crate) r14: u64,
+    pub(crate) r13: u64,
+    pub(crate) r12: u64,
+    pub(crate) rbp: u64,
+    pub(crate) rbx: u64,
+    pub(crate) r11: u64,
+    pub(crate) r10: u64,
+    pub(crate) r9: u64,
+    pub(crate) r8: u64,
+    pub(crate) rcx: u64,
+    pub(crate) rdx: u64,
+    pub(crate) rsi: u64,
+    pub(crate) rdi: u64,
+    pub(crate) rax: u64,
     // CPU-pushed interrupt frame:
-    rip: u64,
-    cs: u64,
-    rflags: u64,
-    rsp: u64,
-    ss: u64,
+    pub(crate) rip: u64,
+    pub(crate) cs: u64,
+    pub(crate) rflags: u64,
+    pub(crate) rsp: u64,
+    pub(crate) ss: u64,
 }
 
 core::arch::global_asm!(
@@ -1271,9 +1516,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     if crate::linux::any() {
         let pid = crate::sched::thread::current_user_pid();
         if pid != 0 && crate::linux::is_linux(pid) {
-            frame.rax = crate::linux::dispatch(
-                frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
-            );
+            crate::linux::dispatch(frame);
             return;
         }
     }

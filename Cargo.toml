@@ -326,6 +326,14 @@ harness = false
 name = "linux_vfs"
 harness = false
 
+[[test]]
+name = "linux_proc"
+harness = false
+
+[[test]]
+name = "linux_tty"
+harness = false
+
 # The QEMU device set + OVMF firmware + success-code/timeout handling now live in the boot runner
 # (`boot-runner/`, set as cargo's `target.runner` in `.cargo/config.toml`), which boots each ELF as
 # a UEFI image instead of a legacy BIOS bootimage.

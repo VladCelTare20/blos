@@ -89,14 +89,26 @@ const SYS_READLINK: u64 = 89;
 const SYS_KILL: u64 = 62;
 const SYS_TKILL: u64 = 200;
 const SYS_TGKILL: u64 = 234;
+// Process / thread / exec / wait.
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_VFORK: u64 = 58;
+const SYS_EXECVE: u64 = 59;
+const SYS_WAIT4: u64 = 61;
 const AT_FDCWD_C: i64 = -100;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_SET_GS: u64 = 0x1001;
 
 pub(crate) const EPERM: i64 = 1;
+pub(crate) const ENOENT: i64 = 2;
+pub(crate) const ENOEXEC: i64 = 8;
+pub(crate) const ECHILD: i64 = 10;
+pub(crate) const EFAULT: i64 = 14;
+pub(crate) const ENOMEM: i64 = 12;
 pub(crate) const ENOSYS: i64 = 38;
 pub(crate) const EINVAL: i64 = 22;
+pub(crate) const ENOTTY: i64 = 25;
 
 mod vfs;
 
@@ -133,6 +145,35 @@ pub fn exit_process(pid: u64) {
     vfs::exit(pid);
 }
 
+/// Set up `child`'s Linux state as a `fork` of `parent`: it becomes a Linux process, inherits the
+/// parent's program break and mmap high-water mark (its address space was COW-cloned, so the same
+/// virtual layout is valid), and gets a duplicate of the parent's open-file table (fds survive
+/// `fork`). The `%fs` thread pointer is carried over by the scheduler (see `set_pid_fsbase`).
+pub fn fork_child(parent: u64, child: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        LINUX_PIDS.lock().insert(child, ());
+        let (brk, mmap) = {
+            let b = BRK.lock();
+            let m = MMAP_NEXT.lock();
+            (
+                b.get(&parent).copied().unwrap_or(0),
+                m.get(&parent).copied().unwrap_or(MMAP_BASE),
+            )
+        };
+        BRK.lock().insert(child, brk);
+        MMAP_NEXT.lock().insert(child, mmap);
+    });
+    ANY_LINUX.store(true, Ordering::Relaxed);
+    vfs::fork(parent, child);
+}
+
+/// Reset `pid`'s memory bookkeeping for `execve`: the old image is gone and a brand-new address
+/// space has been loaded, so the program break restarts at `brk` and the mmap region is empty
+/// again. The process stays a Linux process; its open fds and cwd persist across `exec`.
+pub fn reset_for_exec(pid: u64, brk: u64) {
+    set_brk_base(pid, brk);
+}
+
 // Per-process program break and the next mmap hint (both simple bump models for now).
 static BRK: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static MMAP_NEXT: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
@@ -148,11 +189,29 @@ fn set_brk_base(pid: u64, brk: u64) {
     });
 }
 
-/// Dispatch one Linux syscall for the current process; returns the value to place in `rax`. `nr` is
-/// the Linux call number and `a0..a5` are the argument registers (`rdi, rsi, rdx, r10, r8, r9`).
-pub fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
+/// Dispatch one Linux syscall for the current process, reading its arguments from — and writing its
+/// result (`rax`) into — the caller's saved register frame. Most syscalls only touch `rax`; the
+/// process/exec/signal calls (`fork`/`clone`/`execve`/`rt_sigreturn`) need the whole frame, so they
+/// take it directly and set the frame themselves. `a0..a5` are the argument registers
+/// (`rdi, rsi, rdx, r10, r8, r9`).
+pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
     let pid = crate::sched::thread::current_user_pid();
-    match nr {
+    let nr = frame.rax;
+    let (a0, a1, a2, a3, a4, a5) = (
+        frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+    );
+    let _ = a5;
+    let ret = match nr {
+        // --- process / thread / exec / wait: need the full frame ---
+        SYS_FORK | SYS_VFORK => crate::user::linux_fork(frame),
+        SYS_CLONE => crate::user::linux_clone(frame, a0, a1, a2, a3, a4),
+        SYS_EXECVE => {
+            // execve replaces the image and returns *into the new program* on success, or sets
+            // `rax = -errno` on failure — either way it owns the frame from here.
+            crate::user::linux_execve(frame, a0, a1, a2);
+            return;
+        }
+        SYS_WAIT4 => crate::user::linux_wait4(pid, a0, a1, a2),
         // --- files / VFS (see the `vfs` submodule) ---
         SYS_WRITE => vfs::write(pid, a0, a1, a2),
         SYS_WRITEV => vfs::writev(pid, a0, a1, a2),
@@ -199,7 +258,7 @@ pub fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64)
         SYS_SET_ROBUST_LIST => 0,
         SYS_RSEQ => (-ENOSYS) as u64,
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0, // no signals yet (P3)
-        SYS_IOCTL => sys_ioctl(a0, a1),
+        SYS_IOCTL => sys_ioctl(pid, a0, a1, a2),
         SYS_POLL => 0, // no fds ready
         SYS_SCHED_YIELD => {
             crate::sched::thread::yield_now();
@@ -220,12 +279,13 @@ pub fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64)
             crate::serial_println!("linux: unimplemented syscall {other} (pid {pid})");
             (-ENOSYS) as u64
         }
-    }
+    };
+    frame.rax = ret;
 }
 
 /// Read a NUL-terminated C string from user memory at `ptr` (page by page, validated), up to a
 /// sane cap. Used by every path-taking Linux syscall.
-pub(super) fn read_cstr(ptr: u64) -> Option<alloc::string::String> {
+pub(crate) fn read_cstr(ptr: u64) -> Option<alloc::string::String> {
     let mut out = alloc::vec::Vec::new();
     let mut p = ptr;
     for _ in 0..16 {
@@ -337,8 +397,9 @@ fn sys_brk(pid: u64, addr: u64) -> u64 {
 fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
     match code {
         ARCH_SET_FS => {
-            // SAFETY: writing the FS_BASE MSR sets this thread's %fs base for TLS.
-            unsafe { x86_64::registers::model_specific::Msr::new(0xC000_0100).write(addr) };
+            // Record it per-thread *and* apply it to the live MSR, so the scheduler restores this
+            // thread's TLS pointer after any preemption (two Linux threads share the MSR per core).
+            crate::sched::thread::set_current_fsbase(addr);
             0
         }
         ARCH_SET_GS => {
@@ -349,10 +410,64 @@ fn sys_arch_prctl(code: u64, addr: u64) -> u64 {
     }
 }
 
-/// `ioctl(fd, request, ...)` — enough for isatty()/terminal probing to behave.
-fn sys_ioctl(_fd: u64, _request: u64) -> u64 {
-    // No real TTY yet (P4): report "not a tty" so line-buffered stdio still works.
-    (-ENOSYS) as u64
+/// `ioctl(fd, request, arg)` — the terminal subset a shell/REPL needs. On a console fd it answers
+/// the TTY queries (so `isatty` is true and programs can size the terminal and set line modes); on
+/// any other fd it returns `-ENOTTY`.
+fn sys_ioctl(pid: u64, fd: u64, request: u64, arg: u64) -> u64 {
+    const TCGETS: u64 = 0x5401;
+    const TCSETS: u64 = 0x5402;
+    const TCSETSW: u64 = 0x5403;
+    const TCSETSF: u64 = 0x5404;
+    const TIOCGWINSZ: u64 = 0x5413;
+    const TIOCSWINSZ: u64 = 0x5414;
+    const TIOCGPGRP: u64 = 0x540F;
+    const TIOCSPGRP: u64 = 0x5410;
+
+    if !vfs::is_tty(pid, fd) {
+        return (-ENOTTY) as u64;
+    }
+    match request {
+        // `tcgetattr` — hand back a sane canonical-mode `struct termios` (36 bytes). Its mere
+        // success is what makes `isatty(fd)` report true.
+        TCGETS => {
+            let mut t = [0u8; 36];
+            t[0..4].copy_from_slice(&0x0500u32.to_le_bytes()); // c_iflag: ICRNL|IXON
+            t[4..8].copy_from_slice(&0x0005u32.to_le_bytes()); // c_oflag: OPOST|ONLCR
+            t[8..12].copy_from_slice(&0x00BFu32.to_le_bytes()); // c_cflag: B38400|CS8|CREAD
+            t[12..16].copy_from_slice(&0x8A3Bu32.to_le_bytes()); // c_lflag: ISIG|ICANON|ECHO|ECHOE|ECHOK|IEXTEN
+                                                                 // c_cc[]: VINTR=^C, VQUIT=^\, VERASE=DEL, VKILL=^U, VEOF=^D, VMIN=1
+            let cc = [3u8, 0x1C, 0x7F, 0x15, 4, 0, 1];
+            t[17..17 + cc.len()].copy_from_slice(&cc);
+            if user::write_user(arg, &t) {
+                0
+            } else {
+                (-EFAULT) as u64
+            }
+        }
+        // `tcsetattr` variants — accept the requested modes (we always run cooked/echo for now).
+        TCSETS | TCSETSW | TCSETSF => 0,
+        // Terminal size: 80x24, no pixel geometry.
+        TIOCGWINSZ => {
+            let mut ws = [0u8; 8];
+            ws[0..2].copy_from_slice(&24u16.to_le_bytes()); // ws_row
+            ws[2..4].copy_from_slice(&80u16.to_le_bytes()); // ws_col
+            if user::write_user(arg, &ws) {
+                0
+            } else {
+                (-EFAULT) as u64
+            }
+        }
+        // Foreground process group = the process itself (single session, no job control yet).
+        TIOCGPGRP => {
+            if user::write_user(arg, &(pid as u32).to_le_bytes()) {
+                0
+            } else {
+                (-EFAULT) as u64
+            }
+        }
+        TIOCSPGRP | TIOCSWINSZ => 0,
+        _ => (-ENOSYS) as u64,
+    }
 }
 
 /// `clock_gettime(clkid, timespec*)` — fill seconds/nanoseconds from the kernel clock.

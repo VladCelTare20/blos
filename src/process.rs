@@ -528,6 +528,28 @@ impl Process {
         })
     }
 
+    /// Build a fresh address space for a **static-PIE Linux ELF** and return its raw parts
+    /// `(cr3, entry, stack_top, brk)` — *without* allocating a pid or touching Linux bookkeeping.
+    /// For `execve`, which replaces a running process's image in place (keeping its pid, fds and
+    /// cwd) rather than spawning a new process. The returned `cr3` owns the mapped frames; the
+    /// caller must eventually free it (via [`AddressSpace::from_cr3`] + [`AddressSpace::free`]).
+    pub fn build_linux_image(
+        elf: &[u8],
+        argv: &[&str],
+        envp: &[&str],
+        path: &str,
+        fa: &mut impl FrameAllocator<Size4KiB>,
+        phys_offset: u64,
+    ) -> Option<(u64, u64, u64, u64)> {
+        let mut address_space = AddressSpace::new(fa, phys_offset)?;
+        let (UserImage { entry, stack_top }, brk) = address_space.with_mapper(|mapper| {
+            crate::linux::load(elf, mapper, fa, phys_offset, argv, envp, path)
+        })?;
+        // `AddressSpace` has no `Drop`, so letting it fall out of scope keeps its frames mapped
+        // under `cr3` — exactly what we want (the running thread adopts this address space).
+        Some((address_space.cr3(), entry, stack_top, brk))
+    }
+
     /// Run the process in ring 3 in its own address space; return its `exit` code.
     ///
     /// Interrupts are disabled for the whole excursion so no preemption happens while CR3 points

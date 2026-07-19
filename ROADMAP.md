@@ -160,5 +160,25 @@ make it real, fast, and stable.**
     migrating off `bootloader` 0.9 (BIOS + VGA text) — a ground-up boot/console rewrite that would
     break the entire working system and its 60+ test harness at once. That is its own milestone;
     the AHCI driver is the real-hardware storage piece that lands *without* destabilizing anything.
-- **Next: M9 — lightning-fast & rock-stable** (user-pointer hardening + syscall fuzzer, syscall
-  filtering, ASLR/canaries, soak + fault-injection).
+- **M9 — lightning-fast & rock-stable: security/robustness hardening DONE.**
+  - *User-pointer hardening* (`tests/fuzz.rs`): a syscall runs in the kernel (CPL 0), so a
+    dereference of an unmapped-but-in-range user pointer faulted with the page-fault `USER_MODE` bit
+    clear and **panicked the kernel** — any ring-3 program could crash the whole system with one bad
+    pointer. Now `user_bytes`/`user_bytes_mut` walk the process's page tables
+    (`process::user_range_mapped`, lock-free via a `phys_offset` atomic + `CR3`) and reject an
+    unmapped/kernel-only/read-only pointer up front, turning a kernel panic into a clean syscall
+    error. `/bin/fuzz` throws thousands of malformed syscalls — bad pointers, absurd lengths,
+    garbage handles, unimplemented numbers — and the kernel survives every one (disabling the check
+    reproduces the old panic, so the test is non-vacuous).
+  - *Syscall filtering* (`tests/seccomp.rs`): a seccomp-style, irreversible, fork-inherited
+    per-process syscall allow-mask (`seccomp(mask)`; `src/env.rs`). A forbidden syscall **kills** the
+    process (`SECCOMP_EXIT_CODE`), never returns — a program can drop privileges it can never regain
+    and can't escape by forking. An `any_filter` atomic keeps the unfiltered hot path to one load.
+  - *Already covered by the existing suite:* stress (`alloc_stress`), leak-free process churn
+    (`reclaim`), wedged-core recovery (`watchdog`), W^X enforcement (`wx`), core hotplug.
+  - *Deferred (deliberately):* **ASLR** (userland programs are non-PIE, fixed-load — needs a
+    position-independent userland toolchain first) and **kernel stack canaries** (low ROI in a
+    single-address-space kernel; the fuzzer + W^X + pointer-validation already close the practical
+    userspace→kernel attack surface).
+- **Deferred across M8/M9:** the UEFI/framebuffer/USB boot rewrite (own milestone) and a
+  position-independent userland (prerequisite for ASLR).

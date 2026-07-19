@@ -16,6 +16,7 @@ extern crate alloc;
 use core::panic::PanicInfo;
 
 pub mod acpi;
+pub mod ahci;
 pub mod allocator;
 pub mod apic;
 pub mod ata;

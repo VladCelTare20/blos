@@ -86,6 +86,12 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
     // load programs and reclaim frames.
     blos::memory::install_global(mapper, frame_allocator, boot_info.physical_memory_offset);
 
+    // Bring up the AHCI (SATA) controller, if the machine has one. DMA-based modern storage
+    // alongside the legacy ATA PIO driver; needs the global memory manager (above) for DMA frames.
+    if blos::ahci::init() {
+        boot_log!("ahci: SATA disk online (DMA)");
+    }
+
     // Bring the filesystem up: restore anything the user installed in a previous boot from the
     // disk, (re)install the kernel's own baked-in programs into /bin, and ensure the standard
     // directories exist. Persisted installs survive reboot; system binaries stay current.

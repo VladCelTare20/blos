@@ -146,5 +146,19 @@ make it real, fast, and stable.**
     committed-but-unapplied transaction is **replayed**, an uncommitted one **discarded**
     (verified via crash-injection points). A power failure mid-op leaves the fs in its old or
     new state, never torn.
-- **Next: M8 — real hardware / boot** (UEFI, framebuffer console, USB HID, AHCI/NVMe),
-  then **M9 — perf + hardening** (profiling, ASLR/canaries/syscall filtering, fuzz + soak).
+- **M8 — real hardware: AHCI (SATA) driver DONE; boot rewrite deferred.**
+  - *AHCI DMA storage* (`tests/ahci.rs`): a real modern SATA controller driver (`src/ahci.rs`)
+    alongside the legacy ATA PIO driver. It finds the controller on the PCI bus by class
+    (mass-storage / SATA / AHCI prog-if), enables bus-mastering, maps the ABAR register window,
+    puts the HBA in AHCI mode, and brings up the first present SATA disk: DMA memory for the
+    port's command list + received-FIS + a command table, then the command engine. A transfer
+    builds a Register H2D FIS carrying `READ/WRITE DMA EXT` (48-bit LBA), points a PRDT entry at a
+    bounce buffer, rings the command-issue doorbell, and polls to completion — every byte crosses
+    the bus by **DMA**, not port I/O. Verified with sector read/write round-trips over a QEMU
+    `ich9-ahci` controller; wired into boot (`ahci: SATA disk online`).
+  - *Deferred (deliberately):* **UEFI boot + a framebuffer console + USB HID** all require
+    migrating off `bootloader` 0.9 (BIOS + VGA text) — a ground-up boot/console rewrite that would
+    break the entire working system and its 60+ test harness at once. That is its own milestone;
+    the AHCI driver is the real-hardware storage piece that lands *without* destabilizing anything.
+- **Next: M9 — lightning-fast & rock-stable** (user-pointer hardening + syscall fuzzer, syscall
+  filtering, ASLR/canaries, soak + fault-injection).

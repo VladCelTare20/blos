@@ -288,6 +288,10 @@ harness = false
 name = "diskfs_journal"
 harness = false
 
+[[test]]
+name = "ahci"
+harness = false
+
 [package.metadata.bootimage]
 # `+x2apic` exposes x2APIC so the LAPIC uses its MSR interface (with the xAPIC MMIO path as
 # the automatic fallback on CPUs that lack it).
@@ -307,6 +311,10 @@ test-args = [
     "-drive", "format=raw,file=disk.img,if=ide,index=1",
     # A second scratch disk (secondary master, ATA disk id 2) the on-disk filesystem tests use.
     "-drive", "format=raw,file=disk2.img,if=ide,index=2",
+    # An AHCI (SATA) controller with a disk on port 0, for the DMA-based `ahci` driver test.
+    "-device", "ich9-ahci,id=ahci0",
+    "-drive", "id=sata0,format=raw,file=disk3.img,if=none",
+    "-device", "ide-hd,drive=sata0,bus=ahci0.0",
 ]
 test-success-exit-code = 33
 # Backstop against a wedged VM only. Every test bounds its own work with guest-relative
@@ -323,6 +331,10 @@ run-args = [
     # A persistent scratch disk (primary slave, ATA drive 1) so files installed at runtime — a
     # program downloaded with `get`, then `sync`ed — survive a reboot (see `blockfs` / M3).
     "-drive", "format=raw,file=disk.img,if=ide,index=1",
+    # An AHCI (SATA) controller with a disk, so the running OS brings up the DMA storage driver.
+    "-device", "ich9-ahci,id=ahci0",
+    "-drive", "id=sata0,format=raw,file=disk3.img,if=none",
+    "-device", "ide-hd,drive=sata0,bus=ahci0.0",
 ]
 
 [profile.dev]

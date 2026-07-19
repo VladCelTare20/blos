@@ -99,3 +99,11 @@ path = "src/bin/get.rs"
 [[bin]]
 name = "sync"
 path = "src/bin/sync.rs"
+
+[[bin]]
+name = "repod"
+path = "src/bin/repod.rs"
+
+[[bin]]
+name = "pkg"
+path = "src/bin/pkg.rs"

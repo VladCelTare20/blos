@@ -40,6 +40,9 @@ pub const SYS_DUP: u64 = 25;
 pub const SYS_DUP2: u64 = 26;
 pub const SYS_PIPE: u64 = 27;
 pub const SYS_SYNC: u64 = 28;
+pub const SYS_SHA256: u64 = 29;
+pub const SYS_MKDIR: u64 = 30;
+pub const SYS_UNLINK: u64 = 31;
 
 // `open` flags.
 pub const O_READ: u64 = 1;
@@ -147,6 +150,43 @@ pub fn print(s: &str) {
 pub fn sync() -> Option<u64> {
     let n = syscall(SYS_SYNC, 0, 0, 0, 0);
     (n != u64::MAX).then_some(n)
+}
+
+/// The SHA-256 digest of `data`, computed by the kernel's known-answer-tested implementation.
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    syscall(
+        SYS_SHA256,
+        data.as_ptr() as u64,
+        data.len() as u64,
+        out.as_mut_ptr() as u64,
+        0,
+    );
+    out
+}
+
+/// Create the directory at `path`, including any missing parents (`mkdir -p`); returns whether it
+/// now exists.
+pub fn mkdir(path: &str) -> bool {
+    syscall(SYS_MKDIR, path.as_ptr() as u64, path.len() as u64, 0, 0) != u64::MAX
+}
+
+/// Remove the file or empty directory at `path`; returns whether it was removed.
+pub fn unlink(path: &str) -> bool {
+    syscall(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0, 0) != u64::MAX
+}
+
+/// Join a directory and a single name into `"<dir>/<name>"`, written into `buf` — a no-alloc path
+/// builder for programs that hold paths in fixed buffers. `None` if it would not fit.
+pub fn join<'a>(buf: &'a mut [u8], dir: &str, name: &str) -> Option<&'a str> {
+    let need = dir.len() + 1 + name.len();
+    if need > buf.len() {
+        return None;
+    }
+    buf[..dir.len()].copy_from_slice(dir.as_bytes());
+    buf[dir.len()] = b'/';
+    buf[dir.len() + 1..need].copy_from_slice(name.as_bytes());
+    core::str::from_utf8(&buf[..need]).ok()
 }
 
 /// This process's id.

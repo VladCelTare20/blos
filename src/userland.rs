@@ -42,6 +42,10 @@ pub static SERVE: &[u8] = include_bytes!(env!("USERLAND_SERVE"));
 pub static GET: &[u8] = include_bytes!(env!("USERLAND_GET"));
 /// Flushes the persistent overlay to disk so this session's files survive a reboot.
 pub static SYNC: &[u8] = include_bytes!(env!("USERLAND_SYNC"));
+/// Serves a package repository over TCP (the `pkg` server; see `tests/pkg.rs`).
+pub static REPOD: &[u8] = include_bytes!(env!("USERLAND_REPOD"));
+/// The package manager: install/remove/list programs from a repository, with SHA-256 verification.
+pub static PKG: &[u8] = include_bytes!(env!("USERLAND_PKG"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -65,6 +69,8 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/serve", SERVE),
     ("/bin/get", GET),
     ("/bin/sync", SYNC),
+    ("/bin/repod", REPOD),
+    ("/bin/pkg", PKG),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

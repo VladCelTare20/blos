@@ -41,13 +41,28 @@ static NIC: Mutex<Option<E1000>> = Mutex::new(None);
 /// it wants, leaving the rest for other consumers (so a client and a server on this host don't
 /// steal each other's segments). Bounded — the oldest frame is dropped when full.
 static RX_QUEUE: Mutex<VecDeque<Vec<u8>>> = Mutex::new(VecDeque::new());
-const MAX_RX_QUEUE: usize = 64;
+/// Because `poll_reply` removes only the frames it *matches*, unconsumed control frames (bare TCP
+/// ACKs/FINs a peer sends back) linger in the queue. A single short-lived connection stays well
+/// under this bound, but a program that opens several in a row (e.g. `pkg`: index + package) can
+/// accumulate enough stale frames to matter — so the queue is generous, and eviction (below) drops
+/// those control frames first, never a live data segment another reader is mid-transfer on.
+const MAX_RX_QUEUE: usize = 256;
+/// A frame at or below this size carries no TCP payload worth keeping: Ethernet(14) + IPv4(20) +
+/// TCP(20) = 54 bytes, padded up to the 60-byte Ethernet minimum. Data segments are larger.
+const CONTROL_FRAME_MAX: usize = 64;
 
-/// Enqueue a received frame, dropping the oldest if the queue is full.
+/// Enqueue a received frame. When the queue is full, evict the oldest *payload-less* frame (a bare
+/// ACK/FIN) in preference to a data-carrying one, so a burst of unconsumed control frames from one
+/// connection cannot drop a data segment another connection is still reading. Only if every queued
+/// frame carries data do we fall back to dropping the oldest.
 fn push_rx(frame: Vec<u8>) {
     let mut q = RX_QUEUE.lock();
     if q.len() >= MAX_RX_QUEUE {
-        q.pop_front();
+        let victim = q
+            .iter()
+            .position(|f| f.len() <= CONTROL_FRAME_MAX)
+            .unwrap_or(0);
+        q.remove(victim);
     }
     q.push_back(frame);
 }

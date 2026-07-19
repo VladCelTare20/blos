@@ -88,6 +88,19 @@ make it real, fast, and stable.**
     the current version on every boot. `sync` (syscall 28 + `/bin/sync`) flushes the
     overlay; `blos::boot_filesystem()` restores it at boot then re-installs the base.
     A program installed at runtime survives a reboot **and runs**. (`tests/persist.rs`)
-- **Next: M4 — package manager (`pkg`)** over the `serve`/`get` transport: a package
-  format (ELF + manifest: name/version/deps/sha256), `pkg install/remove/list`,
-  checksum-verify, install to `/bin`, auto-`sync`, record a manifest.
+- **M4 — package manager (`pkg`): DONE.** `pkg install/remove/list/info` over a network
+  repository served by `repod`. A package's bytes are verified against the **SHA-256 +
+  size** recorded in the repository index *before* they touch `/bin` — a corrupted or
+  tampered package is refused, never installed. SHA-256 is a kernel primitive
+  (`src/crypto.rs`, NIST known-answer tested; `SYS_SHA256`). Installs are recorded under
+  `/var/pkg` and persisted with `sync`, so they survive a reboot. New syscalls:
+  `sha256`, `mkdir`, `unlink`. (`tests/pkg.rs` — installs + runs a verified package,
+  rejects a tampered one.)
+  - *Kernel bug found + fixed while building this:* the userspace socket table used
+    global slot-index handles, and `send`/`recv` took a socket out of the table during
+    I/O — so two processes doing concurrent TCP on different cores could be handed the
+    **same handle** and starve each other. Now handles are globally unique + never
+    reused (`src/net/socket.rs`). Also enlarged the RX queue and made eviction drop bare
+    ACK/FIN frames before data segments (`src/net/mod.rs`).
+- **Next: M5 — program environment / libc** (cwd, env vars, signals, richer file syscalls
+  like stat/rename, a stable versioned ABI).

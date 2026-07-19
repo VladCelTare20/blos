@@ -54,6 +54,9 @@ pub const SYS_DUP: u64 = 25;
 pub const SYS_DUP2: u64 = 26;
 pub const SYS_PIPE: u64 = 27;
 pub const SYS_SYNC: u64 = 28;
+pub const SYS_SHA256: u64 = 29;
+pub const SYS_MKDIR: u64 = 30;
+pub const SYS_UNLINK: u64 = 31;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -705,6 +708,38 @@ fn sys_sync() -> u64 {
     crate::blockfs::save().map_or(u64::MAX, |n| n as u64)
 }
 
+/// `sha256(data, len, out)` → hash `data` with SHA-256 and write the 32-byte digest to `out`.
+/// Returns 0, or `u64::MAX` if either buffer is out of range. Lets `pkg` verify a download's
+/// integrity against the kernel's known-answer-tested implementation ([`crate::crypto`]).
+fn sys_sha256(data_ptr: u64, data_len: u64, out_ptr: u64) -> u64 {
+    let Some(data) = user_bytes(data_ptr, data_len) else {
+        return u64::MAX;
+    };
+    let Some(out) = user_bytes_mut(out_ptr, 32) else {
+        return u64::MAX;
+    };
+    out.copy_from_slice(&crate::crypto::sha256(data));
+    0
+}
+
+/// `mkdir(path, path_len)` → create the directory at `path`, including any missing parents (like
+/// `mkdir -p`). Returns 0, or `u64::MAX` on a bad path.
+fn sys_mkdir(path_ptr: u64, path_len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    crate::fs::mkdir_all(path).map_or(u64::MAX, |()| 0)
+}
+
+/// `unlink(path, path_len)` → remove the file or empty directory at `path`. Returns 0, or
+/// `u64::MAX` if it does not exist (or a directory is not empty).
+fn sys_unlink(path_ptr: u64, path_len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    crate::fs::remove(path).map_or(u64::MAX, |()| 0)
+}
+
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
 /// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
 fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
@@ -1039,6 +1074,9 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_DUP2 => sys_dup2(frame.rdi, frame.rsi),
         SYS_PIPE => sys_pipe(frame.rdi),
         SYS_SYNC => sys_sync(),
+        SYS_SHA256 => sys_sha256(frame.rdi, frame.rsi, frame.rdx),
+        SYS_MKDIR => sys_mkdir(frame.rdi, frame.rsi),
+        SYS_UNLINK => sys_unlink(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

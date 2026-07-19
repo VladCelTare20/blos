@@ -58,6 +58,20 @@ pub static FILEOPS: &[u8] = include_bytes!(env!("USERLAND_FILEOPS"));
 pub static ENV: &[u8] = include_bytes!(env!("USERLAND_ENV"));
 /// Exercises environment variables (see `tests/env.rs`).
 pub static ENVTEST: &[u8] = include_bytes!(env!("USERLAND_ENVTEST"));
+/// The `wc` coreutil: count lines/words/bytes.
+pub static WC: &[u8] = include_bytes!(env!("USERLAND_WC"));
+/// The `grep` coreutil: print lines matching a substring.
+pub static GREP: &[u8] = include_bytes!(env!("USERLAND_GREP"));
+/// The `head` coreutil: print the first N lines.
+pub static HEAD: &[u8] = include_bytes!(env!("USERLAND_HEAD"));
+/// The `tail` coreutil: print the last N lines.
+pub static TAIL: &[u8] = include_bytes!(env!("USERLAND_TAIL"));
+/// The `sort` coreutil: sort lines.
+pub static SORT: &[u8] = include_bytes!(env!("USERLAND_SORT"));
+/// The `uniq` coreutil: collapse adjacent duplicate lines.
+pub static UNIQ: &[u8] = include_bytes!(env!("USERLAND_UNIQ"));
+/// The `cp` coreutil: copy a file.
+pub static CP: &[u8] = include_bytes!(env!("USERLAND_CP"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -89,6 +103,13 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/fileops", FILEOPS),
     ("/bin/env", ENV),
     ("/bin/envtest", ENVTEST),
+    ("/bin/wc", WC),
+    ("/bin/grep", GREP),
+    ("/bin/head", HEAD),
+    ("/bin/tail", TAIL),
+    ("/bin/sort", SORT),
+    ("/bin/uniq", UNIQ),
+    ("/bin/cp", CP),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

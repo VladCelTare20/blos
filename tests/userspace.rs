@@ -13,7 +13,10 @@ use bootloader::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
-const LOAD_VADDR: u64 = 0x40_0000;
+// Load the demo into the L4[1] user region the kernel never maps for itself (well clear of
+// `demo_hello`'s 0x80_0000_0000). A low address like 0x40_0000 collides with the kernel image
+// once enough userspace programs are embedded into it and it grows past there.
+const LOAD_VADDR: u64 = 0x80_1000_0000;
 const EXIT_CODE: u8 = 42;
 
 entry_point!(main);

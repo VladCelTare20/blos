@@ -110,6 +110,47 @@ pub fn read(fd: u64, buf: &mut [u8]) -> u64 {
     }
 }
 
+/// Read from `fd` into `buf` until end-of-input or `buf` is full; returns the number of bytes read.
+/// The workhorse for filter programs that slurp their whole input (a file or a pipe) before acting.
+pub fn read_all(fd: u64, buf: &mut [u8]) -> usize {
+    let mut off = 0;
+    while off < buf.len() {
+        let n = read(fd, &mut buf[off..]) as usize;
+        if n == 0 {
+            break;
+        }
+        off += n;
+    }
+    off
+}
+
+/// A large scratch buffer in static (BSS) memory — for filter programs that slurp their whole
+/// input without putting a big array on the small user stack. Single-use per program: the caller
+/// holds the one outstanding borrow (this program is single-threaded and non-reentrant).
+pub fn scratch() -> &'static mut [u8] {
+    const CAP: usize = 128 * 1024;
+    static mut SCRATCH: [u8; CAP] = [0; CAP];
+    // SAFETY: single-threaded, non-reentrant userspace program; only one live borrow at a time.
+    unsafe { &mut *core::ptr::addr_of_mut!(SCRATCH) }
+}
+
+/// Read a filter program's input into `buf`: the file at `path` if one was given, otherwise
+/// standard input (a pipe or the console). Returns the number of bytes read. The common front end
+/// for the text coreutils, which all work as `cmd [file]` or `… | cmd`.
+pub fn input(path: Option<&str>, buf: &mut [u8]) -> usize {
+    match path {
+        Some(p) => match open(p, O_READ) {
+            Some(fd) => {
+                let n = read_all(fd, buf);
+                close(fd);
+                n
+            }
+            None => 0,
+        },
+        None => read_all(0, buf),
+    }
+}
+
 /// Open `path` with `flags` (`O_*`); returns the new descriptor, or `None` on error.
 pub fn open(path: &str, flags: u64) -> Option<u64> {
     let fd = syscall(SYS_OPEN, path.as_ptr() as u64, path.len() as u64, flags, 0);

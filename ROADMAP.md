@@ -115,6 +115,12 @@ make it real, fast, and stable.**
   - *Deferred (deliberately):* real **signals** (`kill`/handlers/masks) — a proper design
     for a preemptive kernel is a milestone of its own; exit-status + wait already cover the
     SIGCHLD-style need. A `SYS_UNAME`/version syscall can cap the "versioned ABI" later.
-- **Next: M6 — usability & multi-user** (more coreutils: grep/wc/head/tail/cp/find/sort;
-  a small text editor; users/login; a minimal init/service manager; TTY line-editing +
-  history + tab-completion).
+- **M6 — usability: IN PROGRESS.**
+  - *Text coreutils* (`tests/textutils.rs`): `wc`, `grep`, `head`, `tail`, `sort`, `uniq`,
+    `cp` — pure userspace filters composing over the fd/pipe layer (no new kernel surface),
+    driven through `sh -c` with pipes + redirection. Big input buffers live in static (BSS)
+    memory via `rt::scratch()`, keeping the user stack small. (Also fixed a latent bug: the
+    legacy `userspace.rs` demo loaded at 0x40_0000, which collides with the kernel image once
+    enough programs are embedded and it grows past there — moved to the L4[1] user region.)
+  - *Remaining M6:* a small text editor; users/login; a minimal init/service manager; TTY
+    line-editing with history + tab-completion.

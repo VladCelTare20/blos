@@ -10,7 +10,8 @@ use std::process::Command;
 const PROGRAMS: &[&str] = &[
     "hello", "sh", "mkfile", "echo", "cat", "ls", "write", "ping", "nslookup", "fetch", "httpd",
     "nettest", "sysct", "argvtest", "forktest", "fdtest", "pipetest", "serve", "get", "sync",
-    "repod", "pkg", "cwdtest", "stat", "mv", "fileops", "env", "envtest",
+    "repod", "pkg", "cwdtest", "stat", "mv", "fileops", "env", "envtest", //
+    "wc", "grep", "head", "tail", "sort", "uniq", "cp",
 ];
 
 fn main() {

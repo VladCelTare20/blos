@@ -79,7 +79,9 @@ const MAX_SYSCALL_BUF: u64 = 1 << 20;
 pub const USER_L4_INDEX: usize = 1;
 /// Conventional load address for the built-in demo programs (a static, non-PIE layout).
 pub const DEMO_LOAD_ADDR: u64 = 0x80_0000_0000;
-/// Where a loaded program's user stack tops out (also under L4[1]), and its size.
+/// Where a loaded program's user stack tops out (also under L4[1]), and its size. Programs keep
+/// large working buffers in static (BSS) memory rather than on the stack (see `pkg` and the text
+/// coreutils), so a modest stack suffices.
 const USER_STACK_TOP: u64 = 0x0000_00F0_0000_0000;
 const USER_STACK_PAGES: u64 = 16;
 

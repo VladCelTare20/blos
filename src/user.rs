@@ -52,6 +52,7 @@ pub const SYS_READ: u64 = 23;
 pub const SYS_LSEEK: u64 = 24;
 pub const SYS_DUP: u64 = 25;
 pub const SYS_DUP2: u64 = 26;
+pub const SYS_PIPE: u64 = 27;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -680,6 +681,19 @@ fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
     crate::fd::dup2(pid, oldfd as usize, newfd as usize).map_or(u64::MAX, |n| n as u64)
 }
 
+/// `pipe(fds)` → create a pipe and write its `[read_fd, write_fd]` (two little-endian u64s) into
+/// the 16-byte user buffer at `fds`. Returns 0, or `u64::MAX` if the buffer is bad.
+fn sys_pipe(fds_ptr: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    let (read, write) = crate::fd::pipe(pid);
+    let Some(dst) = user_bytes_mut(fds_ptr, 16) else {
+        return u64::MAX;
+    };
+    dst[0..8].copy_from_slice(&(read as u64).to_le_bytes());
+    dst[8..16].copy_from_slice(&(write as u64).to_le_bytes());
+    0
+}
+
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
 /// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
 fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
@@ -1012,6 +1026,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_LSEEK => sys_lseek(frame.rdi, frame.rsi, frame.rdx),
         SYS_DUP => sys_dup(frame.rdi),
         SYS_DUP2 => sys_dup2(frame.rdi, frame.rsi),
+        SYS_PIPE => sys_pipe(frame.rdi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

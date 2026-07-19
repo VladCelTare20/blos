@@ -34,6 +34,8 @@ pub static ARGVTEST: &[u8] = include_bytes!(env!("USERLAND_ARGVTEST"));
 pub static FORKTEST: &[u8] = include_bytes!(env!("USERLAND_FORKTEST"));
 /// Exercises the file-descriptor layer (see `tests/fd.rs`).
 pub static FDTEST: &[u8] = include_bytes!(env!("USERLAND_FDTEST"));
+/// Exercises pipes across `fork` (see `tests/pipe.rs`).
+pub static PIPETEST: &[u8] = include_bytes!(env!("USERLAND_PIPETEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -53,6 +55,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/argvtest", ARGVTEST),
     ("/bin/forktest", FORKTEST),
     ("/bin/fdtest", FDTEST),
+    ("/bin/pipetest", PIPETEST),
 ];
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the

@@ -38,6 +38,7 @@ pub const SYS_READ: u64 = 23;
 pub const SYS_LSEEK: u64 = 24;
 pub const SYS_DUP: u64 = 25;
 pub const SYS_DUP2: u64 = 26;
+pub const SYS_PIPE: u64 = 27;
 
 // `open` flags.
 pub const O_READ: u64 = 1;
@@ -125,6 +126,14 @@ pub fn dup(fd: u64) -> Option<u64> {
 pub fn dup2(oldfd: u64, newfd: u64) -> Option<u64> {
     let n = syscall(SYS_DUP2, oldfd, newfd, 0, 0);
     (n != u64::MAX).then_some(n)
+}
+
+/// Create a pipe; returns `(read_fd, write_fd)`. Bytes written to the write end are read in order
+/// from the read end, which sees EOF once every write end is closed.
+pub fn pipe() -> Option<(u64, u64)> {
+    let mut fds = [0u64; 2];
+    let r = syscall(SYS_PIPE, fds.as_mut_ptr() as u64, 0, 0, 0);
+    (r != u64::MAX).then_some((fds[0], fds[1]))
 }
 
 /// Print a string to the console.

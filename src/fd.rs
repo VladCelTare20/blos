@@ -12,8 +12,9 @@
 //! done *outside* the lock via a snapshot-then-act pattern, so the table lock is never held across
 //! a yield.
 
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 use lazy_static::lazy_static;
@@ -39,8 +40,18 @@ enum Console {
     Err,
 }
 
-/// One open I/O object behind a descriptor.
-#[derive(Clone)]
+/// Shared state of a pipe: a byte FIFO plus how many read/write ends are currently open, so the
+/// reader sees EOF once every writer has closed and the writer sees a broken pipe once every reader
+/// has closed.
+struct PipeInner {
+    buf: VecDeque<u8>,
+    readers: usize,
+    writers: usize,
+}
+
+/// One open I/O object behind a descriptor. Not `#[derive(Clone)]`: a pipe end keeps a shared
+/// reference count that must be adjusted on clone (dup/fork) and drop (close/exit), so `Clone` and
+/// `Drop` are written by hand.
 enum Fd {
     /// The console: `In` reads a line of keyboard input; `Out`/`Err` write to the screen + serial.
     Console(Console),
@@ -51,6 +62,60 @@ enum Fd {
         writable: bool,
         append: bool,
     },
+    /// One end of a pipe: `write_end` distinguishes the write end from the read end; `inner` is the
+    /// FIFO shared with the other end (and with duped/inherited copies of this one).
+    Pipe {
+        inner: Arc<Mutex<PipeInner>>,
+        write_end: bool,
+    },
+}
+
+impl Clone for Fd {
+    fn clone(&self) -> Fd {
+        match self {
+            Fd::Console(c) => Fd::Console(*c),
+            Fd::File {
+                path,
+                offset,
+                writable,
+                append,
+            } => Fd::File {
+                path: path.clone(),
+                offset: *offset,
+                writable: *writable,
+                append: *append,
+            },
+            Fd::Pipe { inner, write_end } => {
+                // A new descriptor onto this pipe end: count it so EOF/broken-pipe detection stays
+                // correct across dup and fork inheritance.
+                {
+                    let mut p = inner.lock();
+                    if *write_end {
+                        p.writers += 1;
+                    } else {
+                        p.readers += 1;
+                    }
+                }
+                Fd::Pipe {
+                    inner: inner.clone(),
+                    write_end: *write_end,
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Fd {
+    fn drop(&mut self) {
+        if let Fd::Pipe { inner, write_end } = self {
+            let mut p = inner.lock();
+            if *write_end {
+                p.writers = p.writers.saturating_sub(1);
+            } else {
+                p.readers = p.readers.saturating_sub(1);
+            }
+        }
+    }
 }
 
 /// A process's descriptor table: descriptor number → open object (or a hole from a `close`).
@@ -189,12 +254,34 @@ pub fn dup2(pid: u64, oldfd: usize, newfd: usize) -> Option<usize> {
     })
 }
 
+/// `pipe()` → `(read_fd, write_fd)` in process `pid`'s table. Bytes written to the write end are
+/// read, in order, from the read end; the read end reports EOF once every write end is closed. Both
+/// ends survive `fork` (the child inherits copies), which is how shell pipelines connect stages.
+pub fn pipe(pid: u64) -> (usize, usize) {
+    let inner = Arc::new(Mutex::new(PipeInner {
+        buf: VecDeque::new(),
+        readers: 1, // the read descriptor we're about to install
+        writers: 1, // the write descriptor we're about to install
+    }));
+    with_table(pid, |tb| {
+        let read = tb.insert(Fd::Pipe {
+            inner: inner.clone(),
+            write_end: false,
+        });
+        let write = tb.insert(Fd::Pipe {
+            inner,
+            write_end: true,
+        });
+        (read, write)
+    })
+}
+
 /// `lseek(fd, off, whence)` → the new offset, or `None` on error / non-seekable descriptor.
 pub fn lseek(pid: u64, fd: usize, off: i64, whence: u64) -> Option<usize> {
     // Snapshot the file path + current offset (SEEK_END reads the file) outside the fs read.
     let (path, cur) = with_table(pid, |tb| match tb.get(fd)? {
         Fd::File { path, offset, .. } => Some((path.clone(), *offset)),
-        Fd::Console(_) => None,
+        Fd::Console(_) | Fd::Pipe { .. } => None, // consoles and pipes are not seekable
     })?;
     let base = match whence {
         SEEK_SET => 0i64,
@@ -217,11 +304,19 @@ pub fn read(pid: u64, fd: usize, buf: &mut [u8]) -> Option<usize> {
     enum Act {
         ConsoleIn,
         File(String, usize),
+        PipeRead(Arc<Mutex<PipeInner>>),
     }
     let act = with_table(pid, |tb| match tb.get(fd)? {
         Fd::Console(Console::In) => Some(Act::ConsoleIn),
         Fd::Console(_) => None, // stdout/stderr are not readable
         Fd::File { path, offset, .. } => Some(Act::File(path.clone(), *offset)),
+        Fd::Pipe {
+            inner,
+            write_end: false,
+        } => Some(Act::PipeRead(inner.clone())),
+        Fd::Pipe {
+            write_end: true, ..
+        } => None, // the write end is not readable
     })?;
     match act {
         Act::ConsoleIn => Some(crate::task::keyboard::read_line(buf)),
@@ -235,6 +330,26 @@ pub fn read(pid: u64, fd: usize, buf: &mut [u8]) -> Option<usize> {
             advance(pid, fd, n);
             Some(n)
         }
+        Act::PipeRead(inner) => {
+            // Cooperative blocking read: drain what's queued; if empty but a writer is still open,
+            // yield and retry; if empty and every writer has closed, that's EOF.
+            loop {
+                {
+                    let mut p = inner.lock();
+                    if !p.buf.is_empty() {
+                        let n = core::cmp::min(buf.len(), p.buf.len());
+                        for slot in buf.iter_mut().take(n) {
+                            *slot = p.buf.pop_front().unwrap();
+                        }
+                        return Some(n);
+                    }
+                    if p.writers == 0 || buf.is_empty() {
+                        return Some(0); // EOF (or a zero-length read)
+                    }
+                }
+                crate::sched::thread::yield_now();
+            }
+        }
     }
 }
 
@@ -247,6 +362,7 @@ pub fn write(pid: u64, fd: usize, data: &[u8]) -> Option<usize> {
             offset: usize,
             append: bool,
         },
+        PipeWrite(Arc<Mutex<PipeInner>>),
     }
     let act = with_table(pid, |tb| match tb.get(fd)? {
         Fd::Console(Console::In) => None,
@@ -264,6 +380,13 @@ pub fn write(pid: u64, fd: usize, data: &[u8]) -> Option<usize> {
             offset: *offset,
             append: *append,
         }),
+        Fd::Pipe {
+            inner,
+            write_end: true,
+        } => Some(Act::PipeWrite(inner.clone())),
+        Fd::Pipe {
+            write_end: false, ..
+        } => None, // the read end is not writable
     })?;
     match act {
         Act::ConsoleOut => {
@@ -271,6 +394,14 @@ pub fn write(pid: u64, fd: usize, data: &[u8]) -> Option<usize> {
                 crate::serial_print!("{s}");
                 crate::print!("{s}");
             }
+            Some(data.len())
+        }
+        Act::PipeWrite(inner) => {
+            let mut p = inner.lock();
+            if p.readers == 0 {
+                return None; // broken pipe: nobody left to read it
+            }
+            p.buf.extend(data.iter().copied());
             Some(data.len())
         }
         Act::File {

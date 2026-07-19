@@ -73,6 +73,10 @@ path = "src/bin/forktest.rs"
 name = "fdtest"
 path = "src/bin/fdtest.rs"
 
+[[bin]]
+name = "pipetest"
+path = "src/bin/pipetest.rs"
+
 [profile.dev]
 panic = "abort"
 opt-level = 1

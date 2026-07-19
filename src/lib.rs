@@ -22,6 +22,7 @@ pub mod ata;
 pub mod blockfs;
 pub mod config;
 pub mod crypto;
+pub mod diskfs;
 pub mod env;
 pub mod fd;
 pub mod fs;

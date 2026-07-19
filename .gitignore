@@ -1,4 +1,5 @@
 /target
 bootimage-*.bin
 disk.img
+disk2.img
 /userland/target

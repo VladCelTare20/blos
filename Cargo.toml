@@ -280,6 +280,10 @@ harness = false
 name = "login"
 harness = false
 
+[[test]]
+name = "diskfs"
+harness = false
+
 [package.metadata.bootimage]
 # `+x2apic` exposes x2APIC so the LAPIC uses its MSR interface (with the xAPIC MMIO path as
 # the automatic fallback on CPUs that lack it).
@@ -295,8 +299,10 @@ test-args = [
     "-smp", "cpus=4,sockets=2,cores=1,threads=2",
     "-numa", "node,cpus=0-1,nodeid=0,mem=64M",
     "-numa", "node,cpus=2-3,nodeid=1,mem=64M",
-    # A scratch IDE disk (primary slave, ATA drive 1) the block-device tests read/write.
+    # A scratch IDE disk (primary slave, ATA disk id 1) the block-device tests read/write.
     "-drive", "format=raw,file=disk.img,if=ide,index=1",
+    # A second scratch disk (secondary master, ATA disk id 2) the on-disk filesystem tests use.
+    "-drive", "format=raw,file=disk2.img,if=ide,index=2",
 ]
 test-success-exit-code = 33
 # Backstop against a wedged VM only. Every test bounds its own work with guest-relative

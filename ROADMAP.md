@@ -78,9 +78,16 @@ make it real, fast, and stable.**
 - **M2 — pipes + real shell: DONE.** `pipe()` (a ref-counted byte FIFO with
   EOF-on-close), and `/bin/sh` now runs `|` pipelines with `< > >>` redirection
   and `sh -c`. `cat` became a stdin filter. (`tests/pipe.rs`, `tests/shell_pipe.rs`)
-- **M3 — dynamic install/run: network install DONE.** `serve`/`get` transfer a
-  file over TCP length-prefixed + MTU-chunked (byte-exact, robust to the minimal
-  TCP's lack of flow control); BlOS downloads a real 11 KB ELF over the network
-  and runs it. (`tests/netinstall.rs`) *Remaining M3: persist installs across
-  reboot (blockfs auto-load).*
-- **Next: finish M3 persistence, then M4 — package manager (`pkg`).**
+- **M3 — dynamic install/run: DONE.** Two halves:
+  - *Network install* — `serve`/`get` transfer a file over TCP length-prefixed +
+    MTU-chunked (byte-exact, robust to the minimal TCP's lack of flow control);
+    BlOS downloads a real 11 KB ELF over the network and runs it. (`tests/netinstall.rs`)
+  - *Persistence* — a **base-image + writable-overlay** model (like squashfs +
+    overlayfs): the disk stores only what the user created/installed, never the
+    baked-in programs, so syncs are small and the kernel's own binaries are always
+    the current version on every boot. `sync` (syscall 28 + `/bin/sync`) flushes the
+    overlay; `blos::boot_filesystem()` restores it at boot then re-installs the base.
+    A program installed at runtime survives a reboot **and runs**. (`tests/persist.rs`)
+- **Next: M4 — package manager (`pkg`)** over the `serve`/`get` transport: a package
+  format (ELF + manifest: name/version/deps/sha256), `pkg install/remove/list`,
+  checksum-verify, install to `/bin`, auto-`sync`, record a manifest.

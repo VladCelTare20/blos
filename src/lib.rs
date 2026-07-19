@@ -101,6 +101,29 @@ pub fn enable_write_protect() {
     }
 }
 
+/// Bring the filesystem up for a boot: restore the persisted overlay from disk (a no-op on a
+/// fresh or diskless boot), then (re)install the kernel's own baked-in programs so system
+/// binaries are always the current version, and finally ensure the standard directories and a
+/// default `/etc/motd` exist (only creating the motd if the overlay didn't already carry one, so
+/// a user's edit survives). Returns the number of overlay bytes restored, if any.
+///
+/// Requires the heap, the block device, and the global mapper/allocator to be up. Shared by the
+/// kernel entry point and `tests/persist.rs`, so "what a boot does to the filesystem" lives in
+/// exactly one place.
+pub fn boot_filesystem() -> Option<usize> {
+    // A blank/foreign disk (NoImage) simply has nothing to restore; a real disk fault is swallowed
+    // too — the base install below still yields a working system, and callers that need to
+    // distinguish can probe `blockfs::available()` / `blockfs::load()` directly.
+    let restored = blockfs::available().then(|| blockfs::load().ok()).flatten();
+    userland::install();
+    let _ = fs::mkdir_all("/etc");
+    let _ = fs::mkdir_all("/tmp");
+    if !fs::exists("/etc/motd") {
+        let _ = fs::write("/etc/motd", b"Welcome to BlOS - a from-scratch Rust OS.\n");
+    }
+    restored
+}
+
 /// Park the CPU efficiently, waking only for interrupts. Never returns.
 pub fn hlt_loop() -> ! {
     loop {

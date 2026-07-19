@@ -95,3 +95,7 @@ path = "src/bin/serve.rs"
 [[bin]]
 name = "get"
 path = "src/bin/get.rs"
+
+[[bin]]
+name = "sync"
+path = "src/bin/sync.rs"

@@ -39,6 +39,7 @@ pub const SYS_LSEEK: u64 = 24;
 pub const SYS_DUP: u64 = 25;
 pub const SYS_DUP2: u64 = 26;
 pub const SYS_PIPE: u64 = 27;
+pub const SYS_SYNC: u64 = 28;
 
 // `open` flags.
 pub const O_READ: u64 = 1;
@@ -139,6 +140,13 @@ pub fn pipe() -> Option<(u64, u64)> {
 /// Print a string to the console.
 pub fn print(s: &str) {
     write(1, s.as_bytes());
+}
+
+/// Flush the filesystem's persistent overlay to disk so files created this session survive a
+/// reboot; returns the number of bytes written, or `None` if there is no disk (nothing persisted).
+pub fn sync() -> Option<u64> {
+    let n = syscall(SYS_SYNC, 0, 0, 0, 0);
+    (n != u64::MAX).then_some(n)
 }
 
 /// This process's id.

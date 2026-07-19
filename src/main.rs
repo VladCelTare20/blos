@@ -82,13 +82,17 @@ fn kernel_main(boot_info: &'static BootInfo) -> ! {
         }
     }
 
-    // Install the real userspace programs (compiled from the `userland/` crate) into /bin, plus
-    // a data file, then publish the mapper + frame allocator globally so the shell can load and
-    // run them (see the `exec` command).
-    blos::userland::install();
-    blos::fs::mkdir_all("/etc").ok();
-    blos::fs::write("/etc/motd", b"Welcome to BlOS - a from-scratch Rust OS.\n").ok();
+    // Publish the mapper + frame allocator globally so the shell (and boot filesystem restore) can
+    // load programs and reclaim frames.
     blos::memory::install_global(mapper, frame_allocator, boot_info.physical_memory_offset);
+
+    // Bring the filesystem up: restore anything the user installed in a previous boot from the
+    // disk, (re)install the kernel's own baked-in programs into /bin, and ensure the standard
+    // directories exist. Persisted installs survive reboot; system binaries stay current.
+    match blos::boot_filesystem() {
+        Some(n) => boot_log!("blockfs: restored {n} bytes of persisted files from disk"),
+        None => boot_log!("blockfs: no persisted image (fresh filesystem)"),
+    }
 
     boot_log!("BlOS: kernel initialized");
     println!("ready — {cores} cores.");

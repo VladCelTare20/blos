@@ -53,6 +53,7 @@ pub const SYS_LSEEK: u64 = 24;
 pub const SYS_DUP: u64 = 25;
 pub const SYS_DUP2: u64 = 26;
 pub const SYS_PIPE: u64 = 27;
+pub const SYS_SYNC: u64 = 28;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -694,6 +695,16 @@ fn sys_pipe(fds_ptr: u64) -> u64 {
     0
 }
 
+/// `sync()` → flush the filesystem's persistent overlay to disk (user data + installed programs);
+/// returns bytes written, or `u64::MAX` if there is no disk or the write failed. This is what makes
+/// a runtime install durable across reboot (see [`crate::boot_filesystem`]).
+fn sys_sync() -> u64 {
+    if !crate::blockfs::available() {
+        return u64::MAX;
+    }
+    crate::blockfs::save().map_or(u64::MAX, |n| n as u64)
+}
+
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
 /// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
 fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
@@ -1027,6 +1038,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_DUP => sys_dup(frame.rdi),
         SYS_DUP2 => sys_dup2(frame.rdi, frame.rsi),
         SYS_PIPE => sys_pipe(frame.rdi),
+        SYS_SYNC => sys_sync(),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

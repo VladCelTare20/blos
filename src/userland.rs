@@ -40,6 +40,8 @@ pub static PIPETEST: &[u8] = include_bytes!(env!("USERLAND_PIPETEST"));
 pub static SERVE: &[u8] = include_bytes!(env!("USERLAND_SERVE"));
 /// Downloads a file over TCP (the install-over-network client).
 pub static GET: &[u8] = include_bytes!(env!("USERLAND_GET"));
+/// Flushes the persistent overlay to disk so this session's files survive a reboot.
+pub static SYNC: &[u8] = include_bytes!(env!("USERLAND_SYNC"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -62,7 +64,16 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/pipetest", PIPETEST),
     ("/bin/serve", SERVE),
     ("/bin/get", GET),
+    ("/bin/sync", SYNC),
 ];
+
+/// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base
+/// image**: they are (re)written fresh from the kernel on every boot ([`install`]), so the
+/// persistent overlay ([`crate::blockfs`]) deliberately excludes them — the disk stores only what
+/// the user created or installed, and a kernel upgrade's newer binaries always win.
+pub fn is_base(path: &str) -> bool {
+    PROGRAMS.iter().any(|&(p, _)| p == path)
+}
 
 /// Write every embedded program into the filesystem under `/bin`. Call once, after the
 /// filesystem is up, so programs can be run by path.

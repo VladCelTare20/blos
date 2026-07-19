@@ -9,9 +9,17 @@ use crate::ata::{self, SECTOR_SIZE};
 use crate::fs;
 use alloc::string::String;
 use alloc::vec::Vec;
+use spin::Mutex;
 
 const MAGIC: u32 = 0x424C_4653; // "BLFS"
 const DRIVE: u8 = 1;
+
+/// Serializes access to the scratch disk. The ATA controller is a single shared device with no
+/// per-op locking of its own, so two cores running a `save`/`load` at once (now possible via the
+/// `sync` syscall) would interleave their PIO sequences and corrupt the image. Every disk
+/// operation runs under this lock, with interrupts masked so the (short) critical section can't be
+/// preempted while held.
+static DISK: Mutex<()> = Mutex::new(());
 
 /// Persistence errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -70,11 +78,29 @@ fn deserialize(b: &[u8]) -> Option<Vec<(String, Option<Vec<u8>>)>> {
     Some(out)
 }
 
-/// Persist the current filesystem to disk. Returns the number of bytes written.
-pub fn save() -> Result<usize, BlockFsError> {
-    let snapshot = fs::snapshot();
-    let blob = serialize(&snapshot);
+/// The persistent **overlay**: a snapshot of everything *except* the kernel's baked-in base
+/// programs (see [`crate::userland::is_base`]). Those are re-installed fresh from the kernel on
+/// every boot, so persisting them would just store stale, redundant copies; the overlay captures
+/// only what the user created or installed on top of the base image.
+fn overlay() -> Vec<(String, Option<Vec<u8>>)> {
+    fs::snapshot()
+        .into_iter()
+        .filter(|(path, _)| !crate::userland::is_base(path))
+        .collect()
+}
 
+/// Persist the filesystem overlay (user data + installed programs) to disk, returning the number
+/// of bytes written. Safe to call concurrently — the disk lock serializes it against any other
+/// `save`/`load`.
+pub fn save() -> Result<usize, BlockFsError> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = DISK.lock();
+        write_blob(&serialize(&overlay()))
+    })
+}
+
+/// Write a serialized blob to disk: sector 0 is a `magic` + length header, the blob follows.
+fn write_blob(blob: &[u8]) -> Result<usize, BlockFsError> {
     let mut header = [0u8; SECTOR_SIZE];
     header[0..4].copy_from_slice(&MAGIC.to_be_bytes());
     header[4..8].copy_from_slice(&(blob.len() as u32).to_be_bytes());
@@ -88,12 +114,13 @@ pub fn save() -> Result<usize, BlockFsError> {
     Ok(blob.len())
 }
 
-/// Load the filesystem from disk, replacing the current contents. Returns bytes read.
-pub fn load() -> Result<usize, BlockFsError> {
+/// Read the on-disk blob back, validating the header. `Ok(None)` means no valid image is present
+/// (blank or foreign disk); `Err` is a real disk fault.
+fn read_blob() -> Result<Option<Vec<u8>>, BlockFsError> {
     let mut header = [0u8; SECTOR_SIZE];
     ata::read_sector(DRIVE, 0, &mut header)?;
     if header[0..4] != MAGIC.to_be_bytes() {
-        return Err(BlockFsError::NoImage);
+        return Ok(None);
     }
     let len = u32::from_be_bytes(header[4..8].try_into().unwrap()) as usize;
 
@@ -106,10 +133,20 @@ pub fn load() -> Result<usize, BlockFsError> {
         blob.extend_from_slice(&sec[..take]);
         lba += 1;
     }
+    Ok(Some(blob))
+}
 
-    let entries = deserialize(&blob).ok_or(BlockFsError::Corrupt)?;
-    fs::restore(&entries);
-    Ok(len)
+/// Load the persisted image from disk, **replacing** the current filesystem contents. Returns
+/// bytes read, or [`BlockFsError::NoImage`] if the disk holds no valid image. This is the full,
+/// wipe-and-restore load; boot restores the overlay *on top of* the freshly-installed base via
+/// [`crate::boot_filesystem`], which calls this before re-installing the base programs.
+pub fn load() -> Result<usize, BlockFsError> {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let blob = read_blob()?.ok_or(BlockFsError::NoImage)?;
+        let entries = deserialize(&blob).ok_or(BlockFsError::Corrupt)?;
+        fs::restore(&entries);
+        Ok(blob.len())
+    })
 }
 
 /// Whether the scratch disk is present to persist to.

@@ -70,3 +70,12 @@ soak tests. **Fast and unbreakable.**
 Start at M1 and go cornerstone by cornerstone, each committed. **M1–M4 reach
 "install and run software you didn't compile in"; M5–M6 make it pleasant; M7–M9
 make it real, fast, and stable.**
+
+## Progress
+- **M1 — file descriptors: DONE.** Per-process fd table; open/read/write/lseek/
+  close/dup/dup2; fd 0/1/2 = stdin/stdout/stderr; console + files unified;
+  fork/spawn inherit the table. (`tests/fd.rs`)
+- **M2 — pipes + real shell: DONE.** `pipe()` (a ref-counted byte FIFO with
+  EOF-on-close), and `/bin/sh` now runs `|` pipelines with `< > >>` redirection
+  and `sh -c`. `cat` became a stdin filter. (`tests/pipe.rs`, `tests/shell_pipe.rs`)
+- **Next: M3 — dynamic programs (run ELFs from disk/net + persist installs).**

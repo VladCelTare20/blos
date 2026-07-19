@@ -7,7 +7,7 @@
 
 use blos::QemuExitCode;
 use blos::{acpi, allocator, apic, exit_qemu, memory, net, serial_print, serial_println};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
@@ -16,18 +16,23 @@ fn rdtsc() -> u64 {
     unsafe { core::arch::x86_64::_rdtsc() }
 }
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("net::e1000_arp_and_ping_gateway...\t");
 
     blos::init();
-    let phys_mem_offset = boot_info.physical_memory_offset;
+    let phys_mem_offset = boot_info.physical_memory_offset.into_option().unwrap();
     let mut mapper = unsafe { memory::init(VirtAddr::new(phys_mem_offset)) };
     let mut frame_allocator =
-        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap init failed");
-    let acpi = acpi::discover(boot_info.physical_memory_offset).expect("ACPI discovery failed");
+    let acpi = acpi::discover_at(
+        boot_info.physical_memory_offset.into_option().unwrap(),
+        boot_info.rsdp_addr.into_option(),
+    )
+    .expect("ACPI discovery failed");
     apic::init(&acpi, &mut mapper, &mut frame_allocator); // calibrates TSC (for timeouts)
 
     // Bring up the NIC.

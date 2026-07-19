@@ -3,10 +3,28 @@
 //! never elides or reorders writes to memory-mapped I/O.
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 use lazy_static::lazy_static;
 use spin::Mutex;
 use volatile::Volatile;
 use x86_64::instructions::interrupts;
+
+/// Whether a real, mapped text console is available. It is **false** during early UEFI boot: the
+/// bootloader hands us a linear framebuffer, not the legacy `0xb8000` text buffer (which is
+/// unmapped), so every rendering entry point below short-circuits until a console is brought up.
+/// Stage 2 replaces this driver with a framebuffer console and flips this on. Serial logging is
+/// independent and always works.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable text-console rendering (see [`ACTIVE`]).
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::Relaxed);
+}
+
+#[inline]
+fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
+}
 
 /// The 16 VGA text-mode colors.
 #[allow(dead_code)]
@@ -198,6 +216,9 @@ macro_rules! println {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
+    if !active() {
+        return;
+    }
     // Hold the lock with interrupts disabled so a print from an IRQ can't deadlock.
     interrupts::without_interrupts(|| {
         WRITER.lock().write_fmt(args).unwrap();
@@ -206,11 +227,17 @@ pub fn _print(args: fmt::Arguments) {
 
 /// Clear the screen (interrupt-safe convenience wrapper over [`Writer::clear_screen`]).
 pub fn clear_screen() {
+    if !active() {
+        return;
+    }
     interrupts::without_interrupts(|| WRITER.lock().clear_screen());
 }
 
 /// Erase the previous character (interrupt-safe wrapper over [`Writer::backspace`]).
 pub fn backspace() {
+    if !active() {
+        return;
+    }
     interrupts::without_interrupts(|| WRITER.lock().backspace());
 }
 
@@ -220,6 +247,9 @@ pub const SCREEN_COLS: usize = BUFFER_WIDTH;
 
 /// Render a full screen from `cells` (interrupt-safe wrapper over [`Writer::blit`]).
 pub fn blit(cells: &[u8]) {
+    if !active() {
+        return;
+    }
     interrupts::without_interrupts(|| WRITER.lock().blit(cells));
 }
 
@@ -228,6 +258,9 @@ pub fn blit(cells: &[u8]) {
 /// place the blinking cursor wherever its own cursor logically is.
 pub fn set_cursor(row: usize, col: usize) {
     use x86_64::instructions::port::Port;
+    if !active() {
+        return;
+    }
     let pos = (row.min(BUFFER_HEIGHT - 1) * BUFFER_WIDTH + col.min(BUFFER_WIDTH - 1)) as u16;
     // SAFETY: 0x3D4/0x3D5 are the VGA CRTC index/data ports; writing the cursor-location
     // registers (0x0E/0x0F) only moves the blinking cursor.
@@ -241,33 +274,6 @@ pub fn set_cursor(row: usize, col: usize) {
     });
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test_case]
-    fn println_simple() {
-        println!("println_simple output");
-    }
-
-    #[test_case]
-    fn println_many() {
-        for _ in 0..200 {
-            println!("println_many output");
-        }
-    }
-
-    #[test_case]
-    fn println_output_lands_in_buffer() {
-        use core::fmt::Write;
-        let s = "Some test string that fits on a single line";
-        interrupts::without_interrupts(|| {
-            let mut writer = WRITER.lock();
-            writeln!(writer, "\n{}", s).expect("writeln failed");
-            for (i, c) in s.chars().enumerate() {
-                let screen_char = writer.buffer.chars[BUFFER_HEIGHT - 2][i].read();
-                assert_eq!(char::from(screen_char.ascii_character), c);
-            }
-        });
-    }
-}
+// The legacy VGA text buffer at 0xb8000 does not exist under UEFI (the firmware gives us a linear
+// framebuffer instead), so the old buffer-content unit tests were removed. A framebuffer console
+// with its own tests replaces this driver in Stage 2.

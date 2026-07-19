@@ -10,17 +10,18 @@
 
 use blos::process::Process;
 use blos::{allocator, exit_qemu, fs, memory, serial_print, serial_println, user, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     blos::init();
-    let phys_offset = boot_info.physical_memory_offset;
+    let phys_offset = boot_info.physical_memory_offset.into_option().unwrap();
     let mut mapper = unsafe { memory::init(VirtAddr::new(phys_offset)) };
-    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut fa).expect("heap init failed");
 
     let base = user::DEMO_LOAD_ADDR;

@@ -9,7 +9,7 @@
 #![no_main]
 
 use blos::{allocator, exit_qemu, fs, memory, serial_print, serial_println, user, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
@@ -19,16 +19,17 @@ use x86_64::VirtAddr;
 const LOAD_VADDR: u64 = 0x80_1000_0000;
 const EXIT_CODE: u8 = 42;
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("user::elf_ring3_syscall_exit...\t");
 
     blos::init();
-    let phys_offset = boot_info.physical_memory_offset;
+    let phys_offset = boot_info.physical_memory_offset.into_option().unwrap();
     let mut mapper = unsafe { memory::init(VirtAddr::new(phys_offset)) };
     let mut frame_allocator =
-        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap init failed");
 
     // Build and load a tiny userspace program.

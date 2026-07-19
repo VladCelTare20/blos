@@ -24,7 +24,7 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 name = "blos"
 version = "0.1.0"
 dependencies = [
- "bootloader",
+ "bootloader_api",
  "conquer-once",
  "crossbeam-queue",
  "futures-util",
@@ -39,10 +39,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "bootloader"
-version = "0.9.35"
+name = "bootloader_api"
+version = "0.11.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22d5a0b9e11dd5bee9d24a68885de6dc7ed367f897323b1c1286150fd469374"
+checksum = "895bece39f47cd2063425b9361c0be662c7e2cf0922471ea16312d853600feb3"
 
 [[package]]
 name = "conquer-once"

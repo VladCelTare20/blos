@@ -5,12 +5,12 @@
 
 use blos::ata::{self, SECTOR_SIZE};
 use blos::{exit_qemu, serial_print, serial_println, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(_boot_info: &'static BootInfo) -> ! {
+fn main(_boot_info: &'static mut BootInfo) -> ! {
     serial_print!("ata::read_boot_and_scratch_roundtrip...\t");
     blos::init();
 

@@ -7,22 +7,24 @@
 use blos::process::Process;
 use blos::QemuExitCode;
 use blos::{acpi, allocator, apic, exit_qemu, memory, serial_print, serial_println, user};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("userland::runs_a_real_rust_program...\t");
 
     blos::init();
-    let phys_offset = boot_info.physical_memory_offset;
+    let phys_offset = boot_info.physical_memory_offset.into_option().unwrap();
     let mut mapper = unsafe { memory::init(VirtAddr::new(phys_offset)) };
-    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut fa).expect("heap init failed");
     // The program calls getcpu(), so the LAPIC must be up (as it is in a real boot).
-    let acpi = acpi::discover(phys_offset).expect("ACPI discovery failed");
+    let acpi = acpi::discover_at(phys_offset, boot_info.rsdp_addr.into_option())
+        .expect("ACPI discovery failed");
     apic::init(&acpi, &mut mapper, &mut fa);
 
     let proc = Process::load(blos::userland::HELLO, &mut fa, phys_offset).expect("load hello ELF");

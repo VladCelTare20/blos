@@ -7,10 +7,12 @@
 #![reexport_test_harness_main = "test_main"]
 
 use blos::println;
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+entry_point!(kmain, config = &blos::BOOT_CONFIG);
+
+fn kmain(_boot_info: &'static mut BootInfo) -> ! {
     test_main();
     blos::hlt_loop();
 }

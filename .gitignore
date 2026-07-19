@@ -4,3 +4,4 @@ disk.img
 disk2.img
 /userland/target
 disk3.img
+/boot-runner/target

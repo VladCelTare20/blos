@@ -7,12 +7,14 @@
 #![feature(abi_x86_interrupt)]
 
 use blos::{exit_qemu, serial_print, serial_println, QemuExitCode};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use lazy_static::lazy_static;
 use x86_64::structures::idt::{InterruptDescriptorTable, InterruptStackFrame};
 
-#[no_mangle]
-pub extern "C" fn _start() -> ! {
+entry_point!(kmain, config = &blos::BOOT_CONFIG);
+
+fn kmain(_boot_info: &'static mut BootInfo) -> ! {
     serial_print!("stack_overflow::stack_overflow...\t");
 
     blos::gdt::init();

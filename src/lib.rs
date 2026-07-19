@@ -48,6 +48,27 @@ pub mod userland;
 pub mod vga_buffer;
 pub mod watchdog;
 
+pub use bootloader_api::{entry_point, BootInfo};
+
+/// The compile-time bootloader configuration baked into every kernel/test binary (via
+/// [`entry_point!`]). Two things matter:
+///
+/// * **`physical_memory = Dynamic`** — map all physical RAM at a bootloader-chosen offset, exactly
+///   as the old `map_physical_memory` feature did, so the kernel can reach any frame.
+/// * **`dynamic_range_start = 0xFFFF_8000_0000_0000`** — confine *all* of the bootloader's own
+///   dynamic mappings (physical-memory window, kernel stack, boot info, framebuffer) to the higher
+///   half. The kernel image is a low-linked non-PIE executable (L4[0]); forcing everything else
+///   high leaves the lower-half slot **L4[1] (`0x80_0000_0000`) free** — the region per-process
+///   userland address spaces claim (see [`process`]). The boot path asserts L4[1] is empty.
+pub const BOOT_CONFIG: bootloader_api::BootloaderConfig = {
+    let mut c = bootloader_api::BootloaderConfig::new_default();
+    c.mappings.physical_memory = Some(bootloader_api::config::Mapping::Dynamic);
+    c.mappings.dynamic_range_start = Some(0xFFFF_8000_0000_0000);
+    c.mappings.dynamic_range_end = Some(0xFFFF_FFFF_FFFF_F000);
+    c.kernel_stack_size = 512 * 1024;
+    c
+};
+
 /// Exit codes handed to QEMU's `isa-debug-exit` device. QEMU reports the process
 /// exit status as `(code << 1) | 1`, so `Success` surfaces as host exit code 33.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,24 +185,26 @@ pub fn test_panic_handler(info: &PanicInfo) -> ! {
     exit_qemu(QemuExitCode::Failed);
 }
 
-/// Entry point used when the crate itself is built as a test binary (`cargo test`).
-/// Brings up interrupts, paging, and the heap so unit tests can allocate.
+// Entry point used when the crate itself is built as a test binary (`cargo test`):
+// `test_kernel_main` brings up interrupts, paging, and the heap so unit tests can allocate.
 #[cfg(test)]
-use bootloader::{entry_point, BootInfo};
+entry_point!(test_kernel_main, config = &BOOT_CONFIG);
 
 #[cfg(test)]
-entry_point!(test_kernel_main);
-
-#[cfg(test)]
-fn test_kernel_main(boot_info: &'static BootInfo) -> ! {
+fn test_kernel_main(boot_info: &'static mut BootInfo) -> ! {
     use x86_64::VirtAddr;
+    let boot_info: &'static BootInfo = boot_info;
     init();
-    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
-    let mut mapper = unsafe { memory::init(phys_mem_offset) };
+    let phys_off = boot_info
+        .physical_memory_offset
+        .into_option()
+        .expect("no physical-memory mapping");
+    let mut mapper = unsafe { memory::init(VirtAddr::new(phys_off)) };
     let mut frame_allocator =
-        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap init failed");
-    let acpi = acpi::discover(boot_info.physical_memory_offset).expect("ACPI discovery failed");
+    let acpi = acpi::discover_at(phys_off, boot_info.rsdp_addr.into_option())
+        .expect("ACPI discovery failed");
     apic::init(&acpi, &mut mapper, &mut frame_allocator);
     x86_64::instructions::interrupts::enable();
     test_main();

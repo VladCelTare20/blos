@@ -5,7 +5,7 @@
 //! mapped at a fixed virtual offset (`BootInfo::physical_memory_offset`). That lets
 //! us reach any page table frame by adding the offset to its physical address.
 
-use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
+use bootloader_api::info::{MemoryRegionKind, MemoryRegions};
 use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
@@ -51,7 +51,7 @@ unsafe fn active_level_4_table(physical_memory_offset: VirtAddr) -> &'static mut
 /// map. Freed frames (e.g. from an exited process's page tables and pages) are returned to a free
 /// list and reused before the bump pointer advances, so process churn no longer leaks memory.
 pub struct BootInfoFrameAllocator {
-    memory_map: &'static MemoryMap,
+    memory_regions: &'static MemoryRegions,
     /// Index of the usable region currently being handed out.
     region_idx: usize,
     /// Next frame's physical address within that region.
@@ -63,12 +63,12 @@ pub struct BootInfoFrameAllocator {
 
 impl BootInfoFrameAllocator {
     /// # Safety
-    /// The caller must guarantee that `memory_map` is valid and that all frames it
+    /// The caller must guarantee that `memory_regions` is valid and that all frames it
     /// marks `Usable` really are unused — otherwise handed-out frames could alias
     /// live memory.
-    pub unsafe fn init(memory_map: &'static MemoryMap) -> Self {
+    pub unsafe fn init(memory_regions: &'static MemoryRegions) -> Self {
         BootInfoFrameAllocator {
-            memory_map,
+            memory_regions,
             region_idx: 0,
             next_addr: 0,
             free_list: alloc::vec::Vec::new(),
@@ -80,17 +80,15 @@ impl BootInfoFrameAllocator {
     pub fn bump_frames_used(&self) -> u64 {
         let mut total = 0u64;
         for (i, region) in self
-            .memory_map
+            .memory_regions
             .iter()
-            .filter(|r| r.region_type == MemoryRegionType::Usable)
+            .filter(|r| r.kind == MemoryRegionKind::Usable)
             .enumerate()
         {
             if i < self.region_idx {
-                total += (region.range.end_addr() - region.range.start_addr()) / 4096;
+                total += (region.end - region.start) / 4096;
             } else if i == self.region_idx {
-                total += (self.next_addr.max(region.range.start_addr())
-                    - region.range.start_addr())
-                    / 4096;
+                total += (self.next_addr.max(region.start) - region.start) / 4096;
                 break;
             }
         }
@@ -108,12 +106,12 @@ unsafe impl FrameAllocator<Size4KiB> for BootInfoFrameAllocator {
         }
         loop {
             let region = self
-                .memory_map
+                .memory_regions
                 .iter()
-                .filter(|r| r.region_type == MemoryRegionType::Usable)
+                .filter(|r| r.kind == MemoryRegionKind::Usable)
                 .nth(self.region_idx)?;
-            let start = region.range.start_addr();
-            let end = region.range.end_addr();
+            let start = region.start;
+            let end = region.end;
             if self.next_addr < start {
                 self.next_addr = start;
             }

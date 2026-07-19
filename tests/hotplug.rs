@@ -8,7 +8,7 @@
 
 use blos::{acpi, allocator, apic, exit_qemu, memory, percpu, sched};
 use blos::{serial_print, serial_println, smp, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use x86_64::VirtAddr;
@@ -43,18 +43,23 @@ extern "C" fn worker() -> ! {
     sched::thread::exit();
 }
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("hotplug::offline_drains_then_online_resumes...\t");
 
     blos::init();
-    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
+    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset.into_option().unwrap());
     let mut mapper = unsafe { memory::init(phys_mem_offset) };
     let mut frame_allocator =
-        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut frame_allocator).expect("heap init failed");
-    let acpi = acpi::discover(boot_info.physical_memory_offset).expect("ACPI discovery failed");
+    let acpi = acpi::discover_at(
+        boot_info.physical_memory_offset.into_option().unwrap(),
+        boot_info.rsdp_addr.into_option(),
+    )
+    .expect("ACPI discovery failed");
     apic::init(&acpi, &mut mapper, &mut frame_allocator);
     x86_64::instructions::interrupts::enable();
 
@@ -74,7 +79,7 @@ fn main(boot_info: &'static BootInfo) -> ! {
         &acpi,
         &mut mapper,
         &mut frame_allocator,
-        boot_info.physical_memory_offset,
+        boot_info.physical_memory_offset.into_option().unwrap(),
     );
 
     // Spread workers across the online cores, then let them run.

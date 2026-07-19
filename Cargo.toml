@@ -24,7 +24,7 @@ test = false
 bench = false
 
 [dependencies]
-bootloader = { version = "0.9.35", features = ["map_physical_memory"] }
+bootloader_api = "0.11"
 volatile = "0.2.6"
 spin = "0.9"
 x86_64 = "0.15"
@@ -33,6 +33,7 @@ pic8259 = "0.11"
 pc-keyboard = "0.8"
 linked_list_allocator = "0.10"
 lazy_static = { version = "1", features = ["spin_no_std"] }
+font8x8 = { version = "0.3.1", default-features = false }
 
 [dependencies.crossbeam-queue]
 version = "0.3"
@@ -47,6 +48,11 @@ default-features = false
 version = "0.3"
 default-features = false
 features = ["alloc"]
+
+# Integration tests are separate crates: they need `bootloader_api` nameable so the `entry_point!`
+# macro (which expands to `bootloader_api::…` paths) resolves, and to reference `BootInfo`.
+[dev-dependencies]
+bootloader_api = "0.11"
 
 [[test]]
 name = "stack_overflow"
@@ -300,50 +306,21 @@ harness = false
 name = "seccomp"
 harness = false
 
-[package.metadata.bootimage]
-# `+x2apic` exposes x2APIC so the LAPIC uses its MSR interface (with the xAPIC MMIO path as
-# the automatic fallback on CPUs that lack it).
-test-args = [
-    "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
-    "-serial", "stdio",
-    "-display", "none",
-    "-cpu", "qemu64,+x2apic",
-    # 4 logical CPUs as 2 physical cores × 2 SMT threads, on 2 NUMA nodes — gives the
-    # topology detector real structure (siblings, LLC domains, nodes) to find and order by.
-    # NUMA nodes must account for all RAM, so pin it and split it evenly.
-    "-m", "128M",
-    "-smp", "cpus=4,sockets=2,cores=1,threads=2",
-    "-numa", "node,cpus=0-1,nodeid=0,mem=64M",
-    "-numa", "node,cpus=2-3,nodeid=1,mem=64M",
-    # A scratch IDE disk (primary slave, ATA disk id 1) the block-device tests read/write.
-    "-drive", "format=raw,file=disk.img,if=ide,index=1",
-    # A second scratch disk (secondary master, ATA disk id 2) the on-disk filesystem tests use.
-    "-drive", "format=raw,file=disk2.img,if=ide,index=2",
-    # An AHCI (SATA) controller with a disk on port 0, for the DMA-based `ahci` driver test.
-    "-device", "ich9-ahci,id=ahci0",
-    "-drive", "id=sata0,format=raw,file=disk3.img,if=none",
-    "-device", "ide-hd,drive=sata0,bus=ahci0.0",
-]
-test-success-exit-code = 33
-# Backstop against a wedged VM only. Every test bounds its own work with guest-relative
-# deadlines (spin counts, not wall-clock ticks), so a healthy run finishes in a few seconds
-# regardless of host load; this timeout only fires if the guest makes no progress at all.
-test-timeout = 120
-run-args = [
-    "-serial", "stdio",
-    "-cpu", "qemu64,+x2apic",
-    "-m", "128M",
-    "-smp", "cpus=4,sockets=2,cores=1,threads=2",
-    "-numa", "node,cpus=0-1,nodeid=0,mem=64M",
-    "-numa", "node,cpus=2-3,nodeid=1,mem=64M",
-    # A persistent scratch disk (primary slave, ATA drive 1) so files installed at runtime — a
-    # program downloaded with `get`, then `sync`ed — survive a reboot (see `blockfs` / M3).
-    "-drive", "format=raw,file=disk.img,if=ide,index=1",
-    # An AHCI (SATA) controller with a disk, so the running OS brings up the DMA storage driver.
-    "-device", "ich9-ahci,id=ahci0",
-    "-drive", "id=sata0,format=raw,file=disk3.img,if=none",
-    "-device", "ide-hd,drive=sata0,bus=ahci0.0",
-]
+[[test]]
+name = "framebuffer"
+harness = false
+
+[[test]]
+name = "xhci"
+harness = false
+
+[[test]]
+name = "aslr"
+harness = false
+
+# The QEMU device set + OVMF firmware + success-code/timeout handling now live in the boot runner
+# (`boot-runner/`, set as cargo's `target.runner` in `.cargo/config.toml`), which boots each ELF as
+# a UEFI image instead of a legacy BIOS bootimage.
 
 [profile.dev]
 panic = "abort"

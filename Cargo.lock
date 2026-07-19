@@ -24,9 +24,10 @@ checksum = "b588b76d00fde79687d7646a9b5bdf3cc0f655e0bbd080335a95d7e96f3587da"
 name = "blos"
 version = "0.1.0"
 dependencies = [
- "bootloader",
+ "bootloader_api",
  "conquer-once",
  "crossbeam-queue",
+ "font8x8",
  "futures-util",
  "lazy_static",
  "linked_list_allocator",
@@ -39,10 +40,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "bootloader"
-version = "0.9.35"
+name = "bootloader_api"
+version = "0.11.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e22d5a0b9e11dd5bee9d24a68885de6dc7ed367f897323b1c1286150fd469374"
+checksum = "895bece39f47cd2063425b9361c0be662c7e2cf0922471ea16312d853600feb3"
 
 [[package]]
 name = "conquer-once"
@@ -79,6 +80,12 @@ name = "crossbeam-utils"
 version = "0.8.22"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "61803da095bee82a81bb1a452ecc25d3b2f1416d1897eb86430c6159ef717c17"
+
+[[package]]
+name = "font8x8"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "875488b8711a968268c7cf5d139578713097ca4635a76044e8fe8eedf831d07e"
 
 [[package]]
 name = "futures-core"

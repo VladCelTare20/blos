@@ -2,7 +2,11 @@
 target = "x86_64-blos.json"
 
 [target.'cfg(target_os = "none")']
-runner = "bootimage runner"
+# UEFI boot: build a UEFI disk image (bootloader 0.11) from the kernel/test ELF and run it under
+# QEMU + OVMF. The runner is a host binary built out-of-tree (it must not inherit this dir's
+# build-std config); rebuild it with:  cd /root && cargo build --release --manifest-path
+# /root/blos/boot-runner/Cargo.toml
+runner = "/root/blos/boot-runner/target/release/boot-runner"
 
 [unstable]
 build-std = ["core", "compiler_builtins", "alloc"]

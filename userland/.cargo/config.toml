@@ -1,13 +1,18 @@
-# Build user programs as freestanding, static, position-dependent x86-64 ELFs the kernel loads.
+# Build user programs as freestanding, **position-independent** x86-64 ELFs (PIE / ET_DYN). The
+# kernel's ELF loader relocates each one to a randomized base at exec time (ASLR); PIE code is
+# RIP-relative and its absolute references become R_X86_64_RELATIVE relocations the loader applies.
 [build]
 target = "x86_64-unknown-none"
 rustflags = [
-    "-C", "relocation-model=static",
-    # The conventional user load address (L4 slot 1) is above 4 GiB, so absolute references
-    # need 64-bit relocations — the large code model. Applies to build-std too.
-    "-C", "code-model=large",
+    "-C", "relocation-model=pic",
     "-C", "link-arg=-Tuser.ld",
-    "-C", "link-arg=-no-pie",
+    "-C", "link-arg=-pie",
+    "-C", "link-arg=--no-dynamic-linker",
+    # Emit relative relocations packed classically (.rela.dyn), not the newer RELR format, so the
+    # loader only has to understand R_X86_64_RELATIVE entries.
+    "-C", "link-arg=-z",
+    "-C", "link-arg=norelro",
+    "-C", "link-arg=--pack-dyn-relocs=none",
 ]
 
 [unstable]

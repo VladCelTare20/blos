@@ -8,7 +8,7 @@
 
 use blos::{acpi, allocator, apic, exit_qemu, fs, memory, percpu, sched, smp, task, user};
 use blos::{serial_print, serial_println, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
@@ -39,17 +39,19 @@ fn key_esc() {
     task::keyboard::inject_scancode(0x01);
 }
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("edit::type_navigate_insert_and_save...\t");
 
     blos::init();
-    let phys_offset = boot_info.physical_memory_offset;
+    let phys_offset = boot_info.physical_memory_offset.into_option().unwrap();
     let mut mapper = unsafe { memory::init(VirtAddr::new(phys_offset)) };
-    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut fa).expect("heap init failed");
-    let acpi = acpi::discover(phys_offset).expect("ACPI discovery failed");
+    let acpi = acpi::discover_at(phys_offset, boot_info.rsdp_addr.into_option())
+        .expect("ACPI discovery failed");
     apic::init(&acpi, &mut mapper, &mut fa);
 
     let num_cpus = acpi.cpu_apic_ids.len();

@@ -15,21 +15,27 @@
 extern crate alloc;
 
 use blos::{ahci, allocator, exit_qemu, memory, serial_print, serial_println, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("ahci::dma_roundtrip...\t");
 
     blos::init();
-    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
+    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset.into_option().unwrap());
     let mapper = unsafe { memory::init(phys_mem_offset) };
-    let frame_allocator = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    let frame_allocator =
+        unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     // The driver allocates DMA frames through the global memory manager, exactly as at boot.
-    memory::install_global(mapper, frame_allocator, boot_info.physical_memory_offset);
+    memory::install_global(
+        mapper,
+        frame_allocator,
+        boot_info.physical_memory_offset.into_option().unwrap(),
+    );
     memory::with_global(|m, fa, _| allocator::init_heap(m, fa).expect("heap init failed"));
 
     assert!(

@@ -1,0 +1,12 @@
+[package]
+name = "boot-runner"
+version = "0.1.0"
+edition = "2021"
+description = "Builds a UEFI disk image from a BlOS kernel/test ELF (bootloader 0.11) and boots it under QEMU+OVMF. Cargo's target.runner for the kernel."
+
+[[bin]]
+name = "boot-runner"
+path = "src/main.rs"
+
+[dependencies]
+bootloader = "0.11"

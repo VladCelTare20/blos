@@ -10,19 +10,20 @@
 extern crate alloc;
 
 use blos::{allocator, diskfs, exit_qemu, memory, serial_print, serial_println, QemuExitCode};
-use bootloader::{entry_point, BootInfo};
+use bootloader_api::{entry_point, BootInfo};
 use core::panic::PanicInfo;
 use x86_64::VirtAddr;
 
-entry_point!(main);
+entry_point!(main, config = &blos::BOOT_CONFIG);
 
-fn main(boot_info: &'static BootInfo) -> ! {
+fn main(boot_info: &'static mut BootInfo) -> ! {
+    let boot_info: &'static BootInfo = boot_info;
     serial_print!("diskfs::real_on_disk_filesystem...\t");
 
     blos::init();
-    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset);
+    let phys_mem_offset = VirtAddr::new(boot_info.physical_memory_offset.into_option().unwrap());
     let mut mapper = unsafe { memory::init(phys_mem_offset) };
-    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_map) };
+    let mut fa = unsafe { memory::BootInfoFrameAllocator::init(&boot_info.memory_regions) };
     allocator::init_heap(&mut mapper, &mut fa).expect("heap init failed");
 
     assert!(diskfs::available(), "diskfs disk (id 2) not attached");

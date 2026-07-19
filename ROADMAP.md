@@ -180,5 +180,20 @@ make it real, fast, and stable.**
     position-independent userland toolchain first) and **kernel stack canaries** (low ROI in a
     single-address-space kernel; the fuzzer + W^X + pointer-validation already close the practical
     userspace→kernel attack surface).
-- **Deferred across M8/M9:** the UEFI/framebuffer/USB boot rewrite (own milestone) and a
-  position-independent userland (prerequisite for ASLR).
+- **The M8/M9 deferrals are now DONE** (built as four sequential, verified stages, `feature/uefi-framebuffer-usb`):
+  - **Stage 1 — UEFI boot.** Migrated the whole kernel + all 66 tests off legacy BIOS
+    (`bootloader` 0.9 / `bootimage`) to **UEFI** via `bootloader_api` 0.11 + a custom OVMF test
+    runner (`boot-runner/`). All bootloader mappings are forced to the higher half so the userland
+    slot L4[1] stays free; memory/ACPI ported to `MemoryRegions`/`rsdp_addr`.
+  - **Stage 2 — framebuffer console.** `vga_buffer` rewritten from a VGA text driver into a
+    framebuffer console (embedded 8×8 font, scaling, cursor, fast memory-move scrolling); boots to
+    the banner + shell on screen. Verified by reading pixels back and by screenshot.
+  - **Stage 3 — USB HID keyboard.** A from-scratch **xHCI** (USB 3) driver (`src/xhci.rs`):
+    controller bring-up, command/event rings, port reset, slot enable, address device, EP0 control
+    transfers to read descriptors + set boot protocol, interrupt-endpoint config, and HID-report →
+    PS/2-scancode translation into the keyboard queue. Verified by enumeration test + live typing.
+  - **Stage 4 — ASLR.** Userland rebuilt **position-independent** (PIE); `load_elf` relocates each
+    program to a random base in L4[1] (RDTSC-seeded, ~22 bits) and applies its R_X86_64_RELATIVE
+    relocations. Verified: the same program loads at different addresses each exec.
+  - *Still deferred (honest):* USB **mouse**/hub/mass-storage (only the HID keyboard is driven);
+    NVMe; SMP-parallel USB IRQ delivery (we poll). None block "a usable OS you install things on".

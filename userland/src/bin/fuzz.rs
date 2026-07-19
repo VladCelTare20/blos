@@ -24,6 +24,14 @@ use rt::{
     SYS_SETENV, SYS_SHA256, SYS_STAT, SYS_TCP_CLOSE, SYS_UNLINK, SYS_WRITE, SYS_WRITEFILE,
 };
 
+/// Emit a progress note on stderr (fd 2 → console/serial), so a hang is locatable in the log.
+fn note(s: &str) {
+    // SAFETY: `s` is a &str literal in mapped read-only memory; a plain write to fd 2.
+    unsafe {
+        raw_syscall(SYS_WRITE, 2, s.as_ptr() as u64, s.len() as u64, 0);
+    }
+}
+
 /// A cheap deterministic PRNG (xorshift64) — reproducible, so a failure is reproducible.
 fn xorshift(mut x: u64) -> u64 {
     x ^= x << 13;
@@ -71,6 +79,7 @@ fn main() -> u64 {
         }
     }
 
+    note("fuzz: part 1 done\n");
     // --- Part 2: scalar syscalls with garbage fd/handle values must return errors, not corrupt
     // the fd/socket tables. These are non-blocking table lookups. ---
     let mut rng = 0x1234_5678_9abc_def0u64;
@@ -87,15 +96,19 @@ fn main() -> u64 {
         }
     }
 
-    // --- Part 3: unimplemented syscall numbers must return ENOSYS, never crash. ---
+    note("fuzz: part 2 done\n");
+    // --- Part 3: unimplemented syscall numbers must return ENOSYS, never crash. Start *above* the
+    // highest implemented syscall (SYS_SECCOMP = 45); never fuzz seccomp itself — installing a
+    // random, irreversible filter would sandbox (and then kill) this very process. ---
     for _ in 0..1000 {
         rng = xorshift(rng);
-        let nr = 45 + (rng % 300); // above the highest implemented syscall (44)
-                                   // SAFETY: an unknown number hits the dispatch's default arm; arguments are ignored.
+        let nr = 46 + (rng % 300);
+        // SAFETY: an unknown number hits the dispatch's default arm; arguments are ignored.
         unsafe {
             raw_syscall(nr, rng, rng >> 11, rng >> 23, rng >> 37);
         }
     }
+    note("fuzz: part 3 done\n");
 
     // --- Part 4: still alive and correctly served? Prove it, then drop a marker for the harness. ---
     let pid = getpid();

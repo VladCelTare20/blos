@@ -215,10 +215,21 @@ fn parse_madt(phys: Phys, madt: u64) -> AcpiInfo {
 
 /// Discover the SMP-relevant ACPI information, or `None` if no valid RSDP/MADT is found.
 pub fn discover(physical_memory_offset: u64) -> Option<AcpiInfo> {
+    discover_at(physical_memory_offset, None)
+}
+
+/// As [`discover`], but using the RSDP physical address the bootloader handed us when it has one.
+/// This is **required under UEFI**, where firmware places the RSDP outside the legacy EBDA / BIOS
+/// ROM window that [`find_rsdp`] scans — so the scan finds nothing. When `rsdp_addr` is `None` we
+/// fall back to the scan (the legacy BIOS path).
+pub fn discover_at(physical_memory_offset: u64, rsdp_addr: Option<u64>) -> Option<AcpiInfo> {
     let phys = Phys {
         offset: physical_memory_offset,
     };
-    let rsdp = find_rsdp(phys)?;
+    let rsdp = match rsdp_addr {
+        Some(addr) => addr,
+        None => find_rsdp(phys)?,
+    };
     let root = root_table(phys, rsdp);
     let madt = find_table(phys, &root, b"APIC")?;
     let mut info = parse_madt(phys, madt);

@@ -59,6 +59,11 @@ pub const SYS_MKDIR: u64 = 30;
 pub const SYS_UNLINK: u64 = 31;
 pub const SYS_CHDIR: u64 = 32;
 pub const SYS_GETCWD: u64 = 33;
+pub const SYS_STAT: u64 = 34;
+pub const SYS_RENAME: u64 = 35;
+pub const SYS_GETENV: u64 = 36;
+pub const SYS_SETENV: u64 = 37;
+pub const SYS_ENVLIST: u64 = 38;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -778,6 +783,83 @@ fn sys_getcwd(buf_ptr: u64, buf_cap: u64) -> u64 {
     bytes.len() as u64
 }
 
+/// `stat(path, path_len, out)` → write `path`'s metadata into the 24-byte buffer `out`
+/// (`[0]` = 1 for a directory else 0; `[8..16]` = size, little-endian; `[16..24]` = mtime). Returns
+/// 0, or `u64::MAX` if the path doesn't exist or the buffer is bad.
+fn sys_stat(path_ptr: u64, path_len: u64, out_ptr: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let Ok(md) = crate::fs::stat(&path) else {
+        return u64::MAX;
+    };
+    let Some(dst) = user_bytes_mut(out_ptr, 24) else {
+        return u64::MAX;
+    };
+    dst.fill(0);
+    dst[0] = (md.kind == crate::fs::FileKind::Dir) as u8;
+    dst[8..16].copy_from_slice(&(md.size as u64).to_le_bytes());
+    dst[16..24].copy_from_slice(&md.mtime.to_le_bytes());
+    0
+}
+
+/// `getenv(name, name_len, buf, buf_cap)` → write the value of environment variable `name` into
+/// `buf`; returns its length, or `u64::MAX` if the variable is unset (or doesn't fit).
+fn sys_getenv(name_ptr: u64, name_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
+    let Some(name) = user_path(name_ptr, name_len) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    let Some(value) = crate::env::get_var(pid, name) else {
+        return u64::MAX;
+    };
+    let bytes = value.as_bytes();
+    if bytes.len() as u64 > buf_cap {
+        return u64::MAX;
+    }
+    let Some(dst) = user_bytes_mut(buf_ptr, bytes.len() as u64) else {
+        return u64::MAX;
+    };
+    dst.copy_from_slice(bytes);
+    bytes.len() as u64
+}
+
+/// `setenv(name, name_len, val, val_len)` → set environment variable `name` to `val`. Returns 0,
+/// or `u64::MAX` on a bad argument.
+fn sys_setenv(name_ptr: u64, name_len: u64, val_ptr: u64, val_len: u64) -> u64 {
+    let (Some(name), Some(val)) = (user_path(name_ptr, name_len), user_path(val_ptr, val_len))
+    else {
+        return u64::MAX;
+    };
+    crate::env::set_var(crate::sched::thread::current_user_pid(), name, val);
+    0
+}
+
+/// `envlist(buf, buf_cap)` → write every environment variable as `NAME=value\n` lines into `buf`;
+/// returns the bytes written (truncated to `buf_cap`).
+fn sys_envlist(buf_ptr: u64, buf_cap: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    let lines = crate::env::env_lines(pid);
+    let n = core::cmp::min(lines.len() as u64, buf_cap);
+    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
+        return 0;
+    };
+    dst.copy_from_slice(&lines.as_bytes()[..n as usize]);
+    n
+}
+
+/// `rename(from, from_len, to, to_len)` → move/rename `from` to `to` (both resolved against the
+/// process cwd). Returns 0, or `u64::MAX` on error (missing source, clobbering a directory, …).
+fn sys_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> u64 {
+    let (Some(from), Some(to)) = (user_path(from_ptr, from_len), user_path(to_ptr, to_len)) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    let (from, to) = (crate::env::resolve(pid, from), crate::env::resolve(pid, to));
+    crate::fs::rename(&from, &to).map_or(u64::MAX, |()| 0)
+}
+
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
 /// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
 fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
@@ -1125,6 +1207,11 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_UNLINK => sys_unlink(frame.rdi, frame.rsi),
         SYS_CHDIR => sys_chdir(frame.rdi, frame.rsi),
         SYS_GETCWD => sys_getcwd(frame.rdi, frame.rsi),
+        SYS_STAT => sys_stat(frame.rdi, frame.rsi, frame.rdx),
+        SYS_RENAME => sys_rename(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_GETENV => sys_getenv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_SETENV => sys_setenv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_ENVLIST => sys_envlist(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

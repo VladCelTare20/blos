@@ -45,6 +45,11 @@ pub const SYS_MKDIR: u64 = 30;
 pub const SYS_UNLINK: u64 = 31;
 pub const SYS_CHDIR: u64 = 32;
 pub const SYS_GETCWD: u64 = 33;
+pub const SYS_STAT: u64 = 34;
+pub const SYS_RENAME: u64 = 35;
+pub const SYS_GETENV: u64 = 36;
+pub const SYS_SETENV: u64 = 37;
+pub const SYS_ENVLIST: u64 = 38;
 
 // `open` flags.
 pub const O_READ: u64 = 1;
@@ -187,6 +192,76 @@ pub fn chdir(path: &str) -> bool {
 /// Write the absolute working directory into `buf`; returns its length (0 if it doesn't fit).
 pub fn getcwd(buf: &mut [u8]) -> usize {
     syscall(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) as usize
+}
+
+/// Metadata for a filesystem object, from [`stat`].
+pub struct Stat {
+    /// Whether the object is a directory (else a file).
+    pub is_dir: bool,
+    /// Size in bytes (files) or number of entries (directories).
+    pub size: u64,
+    /// Last-modification time (Unix seconds).
+    pub mtime: u64,
+}
+
+/// Metadata for `path`, or `None` if it doesn't exist.
+pub fn stat(path: &str) -> Option<Stat> {
+    let mut buf = [0u8; 24];
+    let r = syscall(
+        SYS_STAT,
+        path.as_ptr() as u64,
+        path.len() as u64,
+        buf.as_mut_ptr() as u64,
+        0,
+    );
+    if r == u64::MAX {
+        return None;
+    }
+    Some(Stat {
+        is_dir: buf[0] != 0,
+        size: u64::from_le_bytes(buf[8..16].try_into().unwrap()),
+        mtime: u64::from_le_bytes(buf[16..24].try_into().unwrap()),
+    })
+}
+
+/// Rename or move `from` to `to`; returns whether it succeeded.
+pub fn rename(from: &str, to: &str) -> bool {
+    syscall(
+        SYS_RENAME,
+        from.as_ptr() as u64,
+        from.len() as u64,
+        to.as_ptr() as u64,
+        to.len() as u64,
+    ) != u64::MAX
+}
+
+/// Read the value of environment variable `name` into `buf`; returns its length, or `None` if the
+/// variable is unset (or its value doesn't fit).
+pub fn getenv(name: &str, buf: &mut [u8]) -> Option<usize> {
+    let n = syscall(
+        SYS_GETENV,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        buf.as_mut_ptr() as u64,
+        buf.len() as u64,
+    );
+    (n != u64::MAX).then_some(n as usize)
+}
+
+/// Set environment variable `name` to `value` (inherited by programs this process launches).
+pub fn setenv(name: &str, value: &str) {
+    syscall(
+        SYS_SETENV,
+        name.as_ptr() as u64,
+        name.len() as u64,
+        value.as_ptr() as u64,
+        value.len() as u64,
+    );
+}
+
+/// Write all environment variables as `NAME=value\n` lines into `buf`; returns the bytes written.
+pub fn envlist(buf: &mut [u8]) -> usize {
+    syscall(SYS_ENVLIST, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) as usize
 }
 
 /// Join a directory and a single name into `"<dir>/<name>"`, written into `buf` — a no-alloc path

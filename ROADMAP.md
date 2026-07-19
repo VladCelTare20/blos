@@ -102,5 +102,19 @@ make it real, fast, and stable.**
     **same handle** and starve each other. Now handles are globally unique + never
     reused (`src/net/socket.rs`). Also enlarged the RX queue and made eviction drop bare
     ACK/FIN frames before data segments (`src/net/mod.rs`).
-- **Next: M5 — program environment / libc** (cwd, env vars, signals, richer file syscalls
-  like stat/rename, a stable versioned ABI).
+- **M5 — program environment: mostly DONE.**
+  - *Working directory* (`tests/cwd.rs`): per-process cwd (`src/env.rs`), inherited by a
+    child, dropped on exit; every path-taking syscall resolves relative paths against it
+    (`fs::normalize_path`, unit-tested). `SYS_CHDIR`/`SYS_GETCWD`; `/bin/sh` `cd`/`pwd`.
+  - *File metadata + move* (`tests/fileops.rs`): `SYS_STAT` (kind/size/mtime) and
+    `SYS_RENAME` (`fs::rename` — move, overwrite a file, guarded against clobbering a
+    directory or moving into its own subtree); `/bin/stat`, `/bin/mv`.
+  - *Environment variables* (`tests/env.rs`): per-process env (`src/env.rs`), inherited by
+    children but isolated per process; `SYS_GETENV`/`SYS_SETENV`/`SYS_ENVLIST`; `/bin/env`
+    and `/bin/sh` `export NAME=value`.
+  - *Deferred (deliberately):* real **signals** (`kill`/handlers/masks) — a proper design
+    for a preemptive kernel is a milestone of its own; exit-status + wait already cover the
+    SIGCHLD-style need. A `SYS_UNAME`/version syscall can cap the "versioned ABI" later.
+- **Next: M6 — usability & multi-user** (more coreutils: grep/wc/head/tail/cp/find/sort;
+  a small text editor; users/login; a minimal init/service manager; TTY line-editing +
+  history + tab-completion).

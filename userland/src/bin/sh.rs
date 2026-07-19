@@ -7,7 +7,7 @@
 #![no_main]
 
 use rt::{
-    args, chdir, close, dup, dup2, entry, getcwd, open, pipe, print, println, read_line,
+    args, chdir, close, dup, dup2, entry, getcwd, open, pipe, print, println, read_line, setenv,
     spawn_args, wait, O_APPEND, O_CREATE, O_READ, O_TRUNC, O_WRITE,
 };
 
@@ -40,7 +40,7 @@ fn main() -> u64 {
         }
         if cmd == "help" {
             println!("  pipelines: cmd1 | cmd2 | ...    redirection: > file, >> file, < file");
-            println!("  built-ins: cd [dir], pwd, help, exit");
+            println!("  built-ins: cd [dir], pwd, export NAME=value, help, exit");
             continue;
         }
         // `cd` and `pwd` are built-ins: they must run in the shell itself, since they change (or
@@ -56,6 +56,14 @@ fn main() -> u64 {
             let target = if target.is_empty() { "/" } else { target };
             if !chdir(target) {
                 println!("cd: {target}: no such directory");
+            }
+            continue;
+        }
+        // `export NAME=value` sets an environment variable in the shell → inherited by children.
+        if let Some(kv) = cmd.strip_prefix("export ") {
+            match kv.trim().split_once('=') {
+                Some((name, value)) => setenv(name.trim(), value.trim()),
+                None => println!("usage: export NAME=value"),
             }
             continue;
         }

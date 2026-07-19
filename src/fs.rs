@@ -316,13 +316,48 @@ impl Ramfs {
                 return Err(FsError::NotEmpty);
             }
         }
-        if let Some(node) = self.nodes.get_mut(&pid) {
+        self.unlink_name(pid, &name);
+        self.nodes.remove(&id);
+        Ok(())
+    }
+
+    /// Detach `name` from directory `dir`'s child map, leaving the node it pointed to intact (used
+    /// by `remove`, which then deletes the node, and by `rename`, which re-links it elsewhere).
+    fn unlink_name(&mut self, dir: NodeId, name: &str) {
+        if let Some(node) = self.nodes.get_mut(&dir) {
             if let NodeKind::Dir(children) = &mut node.kind {
-                children.remove(&name);
+                children.remove(name);
                 node.mtime = now();
             }
         }
-        self.nodes.remove(&id);
+    }
+
+    /// Rename/move the node at `from` to `to`. Overwrites an existing *file* at `to`; refuses to
+    /// clobber a directory, and refuses to move a directory into its own subtree (which would
+    /// orphan it). `from`/`to` are expected to be canonical absolute paths.
+    pub fn rename(&mut self, from: &str, to: &str) -> Result<(), FsError> {
+        let id = self.resolve(from)?; // the node to move (also validates `from` exists)
+        let from_trim = from.trim_end_matches('/');
+        if to == from_trim || to.starts_with(&alloc::format!("{from_trim}/")) {
+            return Err(FsError::InvalidPath); // into itself / a descendant
+        }
+        let (fpid, fname) = self.parent_dir(from)?;
+        let (tpid, tname) = self.parent_dir(to)?;
+        if let Some(existing) = self.child(tpid, &tname) {
+            if existing == id {
+                return Ok(()); // renaming onto itself
+            }
+            if matches!(
+                self.nodes.get(&existing).map(|n| &n.kind),
+                Some(NodeKind::Dir(_))
+            ) {
+                return Err(FsError::AlreadyExists); // don't overwrite a directory
+            }
+            self.unlink_name(tpid, &tname);
+            self.nodes.remove(&existing);
+        }
+        self.unlink_name(fpid, &fname);
+        self.link(tpid, tname, id);
         Ok(())
     }
 
@@ -437,6 +472,10 @@ pub fn exists(path: &str) -> bool {
 pub fn remove(path: &str) -> Result<(), FsError> {
     FS.write().remove(path)
 }
+/// Rename/move `from` to `to` (canonical absolute paths).
+pub fn rename(from: &str, to: &str) -> Result<(), FsError> {
+    FS.write().rename(from, to)
+}
 /// A tree-ordered snapshot of the whole filesystem (for persistence).
 pub fn snapshot() -> Vec<(String, Option<Vec<u8>>)> {
     FS.read().snapshot()
@@ -550,5 +589,30 @@ mod tests {
         assert_eq!(fs.append("/log", b"a").unwrap(), 1);
         assert_eq!(fs.append("/log", b"bc").unwrap(), 3);
         assert_eq!(fs.read("/log").unwrap(), b"abc");
+    }
+
+    #[test_case]
+    fn rename_moves_and_overwrites() {
+        let mut fs = Ramfs::new();
+        fs.mkdir_all("/a/b").unwrap();
+        fs.write("/a/x", b"one").unwrap();
+        // Move within a directory.
+        fs.rename("/a/x", "/a/y").unwrap();
+        assert!(!fs.exists("/a/x"));
+        assert_eq!(fs.read("/a/y").unwrap(), b"one");
+        // Move across directories.
+        fs.rename("/a/y", "/a/b/z").unwrap();
+        assert_eq!(fs.read("/a/b/z").unwrap(), b"one");
+        // Overwrite an existing file.
+        fs.write("/a/keep", b"new").unwrap();
+        fs.rename("/a/keep", "/a/b/z").unwrap();
+        assert_eq!(fs.read("/a/b/z").unwrap(), b"new");
+        assert!(!fs.exists("/a/keep"));
+        // Errors: source missing, clobbering a directory, into own subtree.
+        assert_eq!(fs.rename("/a/nope", "/a/q"), Err(FsError::NotFound));
+        fs.mkdir("/a/dir").unwrap();
+        fs.write("/a/f", b"f").unwrap();
+        assert_eq!(fs.rename("/a/f", "/a/dir"), Err(FsError::AlreadyExists));
+        assert_eq!(fs.rename("/a", "/a/b/self"), Err(FsError::InvalidPath));
     }
 }

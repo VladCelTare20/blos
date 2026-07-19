@@ -14,11 +14,49 @@ use spin::Mutex;
 lazy_static! {
     /// Each process's current working directory, by pid. A pid with no entry defaults to `/`.
     static ref CWD: Mutex<BTreeMap<u64, String>> = Mutex::new(BTreeMap::new());
+    /// Each process's environment variables (name → value), by pid.
+    static ref ENV: Mutex<BTreeMap<u64, BTreeMap<String, String>>> = Mutex::new(BTreeMap::new());
 }
 
 /// Run `f` with the cwd map locked and interrupts off (see the module note).
 fn with_cwd<R>(f: impl FnOnce(&mut BTreeMap<u64, String>) -> R) -> R {
     x86_64::instructions::interrupts::without_interrupts(|| f(&mut CWD.lock()))
+}
+
+/// Run `f` with the environment map locked and interrupts off.
+fn with_env<R>(f: impl FnOnce(&mut BTreeMap<u64, BTreeMap<String, String>>) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| f(&mut ENV.lock()))
+}
+
+/// The value of process `pid`'s environment variable `name`, if set.
+pub fn get_var(pid: u64, name: &str) -> Option<String> {
+    with_env(|e| e.get(&pid)?.get(name).cloned())
+}
+
+/// Set process `pid`'s environment variable `name` to `value` (creating the process's environment
+/// on first use).
+pub fn set_var(pid: u64, name: &str, value: &str) {
+    with_env(|e| {
+        e.entry(pid)
+            .or_default()
+            .insert(name.to_string(), value.to_string());
+    });
+}
+
+/// Every environment variable of process `pid` as `NAME=value` lines, sorted by name.
+pub fn env_lines(pid: u64) -> String {
+    with_env(|e| {
+        let mut out = String::new();
+        if let Some(vars) = e.get(&pid) {
+            for (k, v) in vars {
+                out.push_str(k);
+                out.push('=');
+                out.push_str(v);
+                out.push('\n');
+            }
+        }
+        out
+    })
 }
 
 /// Process `pid`'s current working directory (an absolute path; `/` if it has none set).
@@ -47,19 +85,27 @@ pub fn resolve(pid: u64, path: &str) -> String {
     fs::normalize_path(&get_cwd(pid), path)
 }
 
-/// Give child process `child` a copy of `parent`'s working directory. Called before the child
-/// runs, so it starts where its parent was — the basis for `cd` in a shell affecting the programs
-/// it launches.
+/// Give child process `child` a copy of `parent`'s working directory *and* environment variables.
+/// Called before the child runs, so it starts where its parent was with the same environment — the
+/// basis for `cd`/`export` in a shell affecting the programs it launches.
 pub fn inherit(parent: u64, child: u64) {
     let cwd = get_cwd(parent);
     with_cwd(|c| {
         c.insert(child, cwd);
     });
+    with_env(|e| {
+        if let Some(vars) = e.get(&parent).cloned() {
+            e.insert(child, vars);
+        }
+    });
 }
 
-/// Drop process `pid`'s environment (called on exit).
+/// Drop process `pid`'s environment (cwd + variables) — called on exit.
 pub fn exit_process(pid: u64) {
     with_cwd(|c| {
         c.remove(&pid);
+    });
+    with_env(|e| {
+        e.remove(&pid);
     });
 }

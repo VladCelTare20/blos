@@ -48,6 +48,16 @@ pub static REPOD: &[u8] = include_bytes!(env!("USERLAND_REPOD"));
 pub static PKG: &[u8] = include_bytes!(env!("USERLAND_PKG"));
 /// Exercises the per-process working directory (see `tests/cwd.rs`).
 pub static CWDTEST: &[u8] = include_bytes!(env!("USERLAND_CWDTEST"));
+/// The `stat` program: prints a file's type, size, and mtime.
+pub static STAT: &[u8] = include_bytes!(env!("USERLAND_STAT"));
+/// The `mv` program: renames/moves a file.
+pub static MV: &[u8] = include_bytes!(env!("USERLAND_MV"));
+/// Exercises `stat`/`rename` (see `tests/fileops.rs`).
+pub static FILEOPS: &[u8] = include_bytes!(env!("USERLAND_FILEOPS"));
+/// The `env` program: prints the environment variables.
+pub static ENV: &[u8] = include_bytes!(env!("USERLAND_ENV"));
+/// Exercises environment variables (see `tests/env.rs`).
+pub static ENVTEST: &[u8] = include_bytes!(env!("USERLAND_ENVTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -74,6 +84,11 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/repod", REPOD),
     ("/bin/pkg", PKG),
     ("/bin/cwdtest", CWDTEST),
+    ("/bin/stat", STAT),
+    ("/bin/mv", MV),
+    ("/bin/fileops", FILEOPS),
+    ("/bin/env", ENV),
+    ("/bin/envtest", ENVTEST),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

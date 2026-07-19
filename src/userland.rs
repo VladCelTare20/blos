@@ -84,6 +84,8 @@ pub static INIT: &[u8] = include_bytes!(env!("USERLAND_INIT"));
 pub static FUZZ: &[u8] = include_bytes!(env!("USERLAND_FUZZ"));
 /// `/bin/sectest` — exercises the seccomp-style syscall filter.
 pub static SECTEST: &[u8] = include_bytes!(env!("USERLAND_SECTEST"));
+/// `/bin/aslrprobe` — reports its own randomized load address (for the ASLR test).
+pub static ASLRPROBE: &[u8] = include_bytes!(env!("USERLAND_ASLRPROBE"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -128,6 +130,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/init", INIT),
     ("/bin/fuzz", FUZZ),
     ("/bin/sectest", SECTEST),
+    ("/bin/aslrprobe", ASLRPROBE),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

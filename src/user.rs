@@ -1460,10 +1460,30 @@ pub fn load_elf(
     if rd_u16(elf, 18) != 0x3E {
         return None; // not x86-64
     }
-    let entry = rd_u64(elf, 24);
     let phoff = rd_u64(elf, 32) as usize;
     let phentsize = rd_u16(elf, 54) as usize;
     let phnum = rd_u16(elf, 56) as usize;
+
+    // ASLR: a position-independent executable (ET_DYN = 3) is relocated to a **random base inside
+    // the user window (L4[1])** — we shift every address by `delta` and apply its
+    // R_X86_64_RELATIVE relocations. `delta` is chosen so the image's lowest page lands at a random
+    // page-aligned address in L4[1], well clear of the stack; a program must never land in L4[0]
+    // (whose page tables are shared with the kernel and every other process). A fixed executable
+    // (ET_EXEC = 2, the hand-assembled demos) loads at its link address (delta 0).
+    let is_pie = rd_u16(elf, 16) == 3;
+    let delta = if is_pie {
+        let mut min_v = u64::MAX;
+        for i in 0..phnum {
+            let ph = phoff + i * phentsize;
+            if ph + 56 <= elf.len() && rd_u32(elf, ph) == 1 {
+                min_v = min_v.min(rd_u64(elf, ph + 16));
+            }
+        }
+        aslr_base().wrapping_sub(min_v & !0xFFF)
+    } else {
+        0
+    };
+    let entry = rd_u64(elf, 24) + delta;
 
     for i in 0..phnum {
         let ph = phoff + i * phentsize;
@@ -1472,7 +1492,7 @@ pub fn load_elf(
         }
         let pflags = rd_u32(elf, ph + 4);
         let offset = rd_u64(elf, ph + 8) as usize;
-        let vaddr = rd_u64(elf, ph + 16);
+        let vaddr = rd_u64(elf, ph + 16) + delta;
         let filesz = rd_u64(elf, ph + 32) as usize;
         let memsz = rd_u64(elf, ph + 40);
 
@@ -1512,6 +1532,11 @@ pub fn load_elf(
         }
     }
 
+    // Apply the PIE's relocations against the chosen base (no-op for a fixed ET_EXEC image).
+    if is_pie {
+        apply_relocations(elf, mapper, phys_offset, delta)?;
+    }
+
     // A user stack just below USER_STACK_TOP — writable and non-executable (W^X).
     let stack_base = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
     let stack_flags = PageTableFlags::PRESENT
@@ -1529,6 +1554,123 @@ pub fn load_elf(
     // Lay out argc/argv on the freshly mapped stack; the returned rsp is where `_start` reads them.
     let stack_top = build_arg_stack(mapper, phys_offset, args);
     Some(UserImage { entry, stack_top })
+}
+
+/// Choose a random, page-aligned base address for a position-independent program, inside the user
+/// window (L4[1] = `USER_REGION_START`) so each exec places the image somewhere different (ASLR).
+/// Entropy is the timestamp counter mixed with a monotonically increasing salt (so two loads at
+/// nearly the same instant still differ). The 16 GiB range sits just above `USER_REGION_START`,
+/// far below the user stack, so the image + its relocations always stay in the private user slot.
+fn aslr_base() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static SALT: AtomicU64 = AtomicU64::new(0x9E37_79B9_7F4A_7C15);
+    // SAFETY: RDTSC is always available on x86-64 and has no side effects.
+    let tsc = unsafe { core::arch::x86_64::_rdtsc() };
+    let mut x = tsc ^ SALT.fetch_add(0x9E37_79B9_7F4A_7C15, Ordering::Relaxed);
+    // xorshift64* mix.
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    // 16 GiB of range in 4 KiB steps (~22 bits of entropy), page-aligned, above the region start.
+    USER_REGION_START + (x % 0x40_0000) * 0x1000
+}
+
+/// Apply a position-independent executable's `R_X86_64_RELATIVE` relocations after it has been
+/// mapped at base offset `delta`. Reads the relocation table from the ELF's `PT_DYNAMIC`
+/// (`DT_RELA`/`DT_RELASZ`) and patches each target through the physical map (the pages live in
+/// `mapper`'s address space, not necessarily the current CR3): `*(r_offset+delta) = r_addend+delta`.
+fn apply_relocations(
+    elf: &[u8],
+    mapper: &mut OffsetPageTable,
+    phys_offset: u64,
+    delta: u64,
+) -> Option<()> {
+    let phoff = rd_u64(elf, 32) as usize;
+    let phentsize = rd_u16(elf, 54) as usize;
+    let phnum = rd_u16(elf, 56) as usize;
+
+    // Collect PT_LOAD segments (to map a vaddr back to a file offset) and locate PT_DYNAMIC.
+    let mut loads: Vec<(u64, usize, usize)> = Vec::new();
+    let mut dyn_off = 0usize;
+    let mut dyn_size = 0usize;
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        if ph + 56 > elf.len() {
+            break;
+        }
+        match rd_u32(elf, ph) {
+            1 => loads.push((
+                rd_u64(elf, ph + 16),
+                rd_u64(elf, ph + 8) as usize,
+                rd_u64(elf, ph + 32) as usize,
+            )),
+            2 => {
+                dyn_off = rd_u64(elf, ph + 8) as usize;
+                dyn_size = rd_u64(elf, ph + 32) as usize;
+            }
+            _ => {}
+        }
+    }
+    if dyn_off == 0 {
+        return Some(()); // no dynamic section — nothing to relocate
+    }
+
+    // Walk the .dynamic array for the relocation table's location/size/entry-size.
+    let mut rela_vaddr = 0u64;
+    let mut rela_sz = 0usize;
+    let mut rela_ent = 24usize;
+    let mut o = dyn_off;
+    while o + 16 <= dyn_off + dyn_size && o + 16 <= elf.len() {
+        let tag = rd_u64(elf, o);
+        let val = rd_u64(elf, o + 8);
+        match tag {
+            0 => break,                   // DT_NULL
+            7 => rela_vaddr = val,        // DT_RELA
+            8 => rela_sz = val as usize,  // DT_RELASZ
+            9 => rela_ent = val as usize, // DT_RELAENT
+            _ => {}
+        }
+        o += 16;
+    }
+    if rela_vaddr == 0 || rela_sz == 0 || rela_ent == 0 {
+        return Some(());
+    }
+
+    // The table's vaddr is a link-time (pre-delta) address; find its file offset.
+    let rela_off = vaddr_to_offset(&loads, rela_vaddr)?;
+    for i in 0..rela_sz / rela_ent {
+        let e = rela_off + i * rela_ent;
+        if e + 24 > elf.len() {
+            break;
+        }
+        let r_offset = rd_u64(elf, e);
+        let r_info = rd_u64(elf, e + 8);
+        let r_addend = rd_u64(elf, e + 16);
+        if r_info & 0xFFFF_FFFF != 8 {
+            continue; // only R_X86_64_RELATIVE (type 8)
+        }
+        let target = r_offset + delta;
+        let phys = mapper.translate_addr(VirtAddr::new(target))?;
+        // SAFETY: `phys` backs a mapped user page reachable via the physical map; 8 aligned bytes.
+        unsafe {
+            core::ptr::write_unaligned(
+                (phys_offset + phys.as_u64()) as *mut u64,
+                r_addend.wrapping_add(delta),
+            );
+        }
+    }
+    Some(())
+}
+
+/// Map a link-time virtual address to its offset in the ELF file, using the PT_LOAD table.
+fn vaddr_to_offset(loads: &[(u64, usize, usize)], vaddr: u64) -> Option<usize> {
+    for &(v, off, sz) in loads {
+        if vaddr >= v && vaddr < v + sz as u64 {
+            return Some(off + (vaddr - v) as usize);
+        }
+    }
+    None
 }
 
 /// Lay out the SysV initial process stack at the top of the (already-mapped) user stack — `argc`,

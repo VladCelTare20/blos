@@ -90,21 +90,24 @@ unsafe fn free_table(
     fa.deallocate_frame(frame); // the table itself
 }
 
-/// Copy-on-write clone of a page-table subtree at `level` (3 = L3 … 1 = L1): the child gets fresh
-/// table frames, but the leaf data frames are *shared* with the parent — their refcount is bumped
-/// and, if writable, they are turned read-only + `COW` in **both** parent and child so the next
-/// write (in either) traps. Returns the child subtree's root table frame, or `None` on OOM.
+/// Build a copy-on-write clone of a page-table subtree at `level` (3 = L3 … 1 = L1): the child gets
+/// fresh table frames, but the leaf data frames are *shared* with the parent — their refcount is
+/// bumped, and a writable page is mapped read-only + `COW` in the child so its first write traps.
+/// The **parent is left untouched** here (see [`mark_parent_cow`]), so a mid-clone allocation
+/// failure is fully recoverable: on failure this frees everything it built (via [`free_table`],
+/// which unrefs the leaves it shared) and returns `None`, leaving no leaked frames and no inflated
+/// refcounts. Returns the child subtree's root table frame.
 ///
 /// # Safety
 /// `parent_frame` is a live table private to the parent's user region, reachable via the phys map.
-unsafe fn clone_subtree_cow(
+unsafe fn build_cow_child(
     parent_frame: PhysFrame,
     level: u8,
-    fa: &mut impl FrameAllocator<Size4KiB>,
+    fa: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
     phys_offset: u64,
 ) -> Option<PhysFrame> {
     let child_frame = fa.allocate_frame()?;
-    let parent = &mut *((phys_offset + parent_frame.start_address().as_u64()) as *mut PageTable);
+    let parent = &*((phys_offset + parent_frame.start_address().as_u64()) as *const PageTable);
     let child = &mut *((phys_offset + child_frame.start_address().as_u64()) as *mut PageTable);
     child.zero();
     for i in 0..512 {
@@ -116,21 +119,54 @@ unsafe fn clone_subtree_cow(
             continue;
         };
         if level > 1 {
-            let sub = clone_subtree_cow(frame, level - 1, fa, phys_offset)?;
-            child[i].set_addr(sub.start_address(), flags);
-        } else {
-            // Leaf data page: share the frame between parent and child.
-            frame_ref_inc(frame);
-            if flags.contains(PageTableFlags::WRITABLE) {
-                let cow = (flags - PageTableFlags::WRITABLE) | COW;
-                parent[i].set_addr(frame.start_address(), cow); // parent COWs on its next write
-                child[i].set_addr(frame.start_address(), cow);
-            } else {
-                child[i].set_addr(frame.start_address(), flags); // shared read-only (e.g. code)
+            match build_cow_child(frame, level - 1, fa, phys_offset) {
+                Some(sub) => child[i].set_addr(sub.start_address(), flags),
+                None => {
+                    // Roll back what we built at this level (frees the tables and unrefs the shared
+                    // leaves), then fail — the parent was never modified.
+                    free_table(child_frame, level, phys_offset, fa);
+                    return None;
+                }
             }
+        } else {
+            // Leaf data page: share the frame; the child maps it COW (read-only) if it was writable.
+            frame_ref_inc(frame);
+            let child_flags = if flags.contains(PageTableFlags::WRITABLE) {
+                (flags - PageTableFlags::WRITABLE) | COW
+            } else {
+                flags // shared read-only (e.g. code)
+            };
+            child[i].set_addr(frame.start_address(), child_flags);
         }
     }
     Some(child_frame)
+}
+
+/// Turn the parent's writable user pages read-only + `COW` after its child was cloned — so the
+/// parent, too, copy-on-writes on its next write. Allocates nothing and cannot fail (it only edits
+/// existing leaf PTE flags), so it runs *after* [`build_cow_child`] has committed to the child.
+///
+/// # Safety
+/// `frame` is a live table private to the parent's user region, reachable via the phys map.
+unsafe fn mark_parent_cow(frame: PhysFrame, level: u8, phys_offset: u64) {
+    let table = &mut *((phys_offset + frame.start_address().as_u64()) as *mut PageTable);
+    for i in 0..512 {
+        let flags = table[i].flags();
+        if !flags.contains(PageTableFlags::PRESENT) || flags.contains(PageTableFlags::HUGE_PAGE) {
+            continue;
+        }
+        let Ok(child) = table[i].frame() else {
+            continue;
+        };
+        if level > 1 {
+            mark_parent_cow(child, level - 1, phys_offset);
+        } else if flags.contains(PageTableFlags::WRITABLE) {
+            table[i].set_addr(
+                child.start_address(),
+                (flags - PageTableFlags::WRITABLE) | COW,
+            );
+        }
+    }
 }
 
 /// Handle a copy-on-write page fault: if `cr2` lies on a present, read-only page marked `COW` in
@@ -254,27 +290,47 @@ impl AddressSpace {
     /// to a shared page (in either process) traps and [`cow_fault`] gives the writer a private copy.
     /// Writable pages are turned read-only + `COW` in both parent and child — so the caller must
     /// flush the TLB afterwards (the parent is the active address space). Returns the child, or
-    /// `None` on allocation failure.
+    /// `None` on allocation failure (in which case the parent is left untouched and nothing leaks).
     pub fn fork_cow(
         &mut self,
-        fa: &mut impl FrameAllocator<Size4KiB>,
+        fa: &mut (impl FrameAllocator<Size4KiB> + FrameDeallocator<Size4KiB>),
         phys_offset: u64,
     ) -> Option<AddressSpace> {
         let child = AddressSpace::new(fa, phys_offset)?;
-        // SAFETY: both L4 frames are live tables reachable through the physical map.
-        let parent_l4 = unsafe {
-            &*((phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable)
+        // Read the parent's user-region root (if any) into locals, then drop the borrow before we
+        // mutate the tables through the physical map below.
+        let user = {
+            // SAFETY: the L4 frame is a live table reachable through the physical map.
+            let parent_l4 = unsafe {
+                &*((phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable)
+            };
+            let uentry = &parent_l4[user::USER_L4_INDEX];
+            if uentry.flags().contains(PageTableFlags::PRESENT) {
+                uentry.frame().ok().map(|l3| (l3, uentry.flags()))
+            } else {
+                None
+            }
         };
-        let uentry = &parent_l4[user::USER_L4_INDEX];
-        if uentry.flags().contains(PageTableFlags::PRESENT) {
-            if let Ok(parent_l3) = uentry.frame() {
-                // SAFETY: cloning the private user subtree; parent/child tables reachable via phys map.
-                let child_l3 = unsafe { clone_subtree_cow(parent_l3, 3, fa, phys_offset)? };
-                let child_l4 = unsafe {
-                    &mut *((phys_offset + child.l4_frame.start_address().as_u64())
-                        as *mut PageTable)
-                };
-                child_l4[user::USER_L4_INDEX].set_addr(child_l3.start_address(), uentry.flags());
+        if let Some((parent_l3, uflags)) = user {
+            // Build the child's copy first, WITHOUT modifying the parent — so a mid-clone allocation
+            // failure just frees the (recoverable) child and leaves the parent exactly as it was.
+            match unsafe { build_cow_child(parent_l3, 3, fa, phys_offset) } {
+                None => {
+                    // SAFETY: `child` is otherwise empty (its user slot was never linked).
+                    unsafe { child.free(fa) };
+                    return None;
+                }
+                Some(child_l3) => {
+                    // SAFETY: child L4 is a live table via the phys map; link the built subtree.
+                    let child_l4 = unsafe {
+                        &mut *((phys_offset + child.l4_frame.start_address().as_u64())
+                            as *mut PageTable)
+                    };
+                    child_l4[user::USER_L4_INDEX].set_addr(child_l3.start_address(), uflags);
+                    // The child is committed — now copy-on-write-protect the parent's pages too.
+                    // SAFETY: parent subtree is live and private, reachable via the phys map.
+                    unsafe { mark_parent_cow(parent_l3, 3, phys_offset) };
+                }
             }
         }
         Some(child)

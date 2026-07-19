@@ -433,7 +433,10 @@ core::arch::global_asm!(
     // parent's saved register state (with rax already set to 0).
     ".global resume_user",
     "resume_user:",
-    "  mov rsp, rdi", // rsp = &TrapFrame (r15 slot at the bottom)
+    "  mov rsp, rdi",  // rsp = &TrapFrame (r15 slot at the bottom)
+    "  mov eax, 0x1b", // user_data selector (RPL 3) — match enter_ring3 so the child's DS/ES are
+    "  mov ds, ax",    // the user segments, not whatever the kernel thread held (iretq loads only
+    "  mov es, ax",    // CS/SS). Benign in 64-bit flat mode but keeps the entry paths consistent.
     "  pop r15",
     "  pop r14",
     "  pop r13",

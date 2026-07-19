@@ -69,6 +69,7 @@ pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
 /// brought up (see [`apic::init`]).
 pub fn init() {
     enable_no_execute();
+    enable_write_protect();
     gdt::init();
     interrupts::init_idt();
     user::syscall_init();
@@ -83,6 +84,19 @@ fn enable_no_execute() {
     // unexpectedly. Idempotent.
     unsafe {
         Efer::update(|f| f.insert(EferFlags::NO_EXECUTE_ENABLE));
+    }
+}
+
+/// Enable CR0.WP on this core so **supervisor** (ring-0) writes honour page read-only bits. This
+/// is the basis for copy-on-write `fork`: a forked page is shared read-only, and a kernel write to
+/// it (e.g. a syscall filling the process's buffer) must trap into the COW handler rather than
+/// silently scribbling the frame the parent still shares. The bootloader sets WP on the BSP only,
+/// so every AP must set it too ([`crate::smp`]). Idempotent, and only ever strengthens protection.
+pub fn enable_write_protect() {
+    use x86_64::registers::control::{Cr0, Cr0Flags};
+    // SAFETY: sets WP; read-only pages become read-only for ring 0 as well, never the reverse.
+    unsafe {
+        Cr0::update(|f| f.insert(Cr0Flags::WRITE_PROTECT));
     }
 }
 

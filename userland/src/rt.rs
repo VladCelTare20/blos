@@ -24,7 +24,6 @@ pub const SYS_WAIT: u64 = 9;
 pub const SYS_READLINE: u64 = 10;
 // 11 retired: arguments now arrive on the stack (SysV argc/argv), read via `args()`.
 pub const SYS_LISTDIR: u64 = 12;
-pub const SYS_FORK: u64 = 20;
 pub const SYS_PING: u64 = 13;
 pub const SYS_DNS: u64 = 14;
 pub const SYS_TCP_CONNECT: u64 = 15;
@@ -32,6 +31,7 @@ pub const SYS_TCP_SEND: u64 = 16;
 pub const SYS_TCP_RECV: u64 = 17;
 pub const SYS_TCP_CLOSE: u64 = 18;
 pub const SYS_TCP_ACCEPT: u64 = 19;
+pub const SYS_FORK: u64 = 20;
 
 #[inline]
 fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {

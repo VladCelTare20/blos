@@ -114,6 +114,9 @@ fn sym(s: &u8) -> u64 {
 /// core's tables, APIC, and per-CPU block, marks itself online, then parks (Stage 2 will
 /// hand it the scheduler loop instead).
 extern "C" fn ap_entry(cpu_index: u64) -> ! {
+    // The bootloader set CR0.WP on the BSP only; this AP must set it itself so supervisor writes to
+    // read-only (copy-on-write) pages trap instead of silently corrupting a shared frame.
+    crate::enable_write_protect();
     crate::gdt::init_ap();
     crate::interrupts::init_idt();
     crate::user::syscall_init(); // enable the syscall/sysret fast path on this AP too

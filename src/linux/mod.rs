@@ -52,13 +52,53 @@ const SYS_GETEGID: u64 = 108;
 const SYS_SET_ROBUST_LIST: u64 = 273;
 const SYS_PRLIMIT64: u64 = 302;
 const SYS_RSEQ: u64 = 334;
+const SYS_GETPPID: u64 = 110;
+const SYS_UMASK: u64 = 95;
+const SYS_SYSINFO: u64 = 99;
+// File / VFS syscalls (handled in the `vfs` submodule).
+const SYS_LSEEK: u64 = 8;
+const SYS_FSTAT: u64 = 5;
+const SYS_OPENAT: u64 = 257;
+const SYS_NEWFSTATAT: u64 = 262;
+const SYS_STATX: u64 = 332;
+const SYS_GETDENTS64: u64 = 217;
+const SYS_GETCWD: u64 = 79;
+const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
+const SYS_FCNTL: u64 = 72;
+const SYS_DUP: u64 = 32;
+const SYS_DUP3: u64 = 292;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_MKDIRAT: u64 = 258;
+const SYS_UNLINKAT: u64 = 263;
+const SYS_READLINKAT: u64 = 267;
+const SYS_PIPE2: u64 = 293;
+// Legacy (non-`*at`) file syscalls some libcs/programs still use — mapped to the *at forms with
+// AT_FDCWD.
+const SYS_OPEN: u64 = 2;
+const SYS_STAT: u64 = 4;
+const SYS_LSTAT: u64 = 6;
+const SYS_ACCESS: u64 = 21;
+const SYS_MKDIR: u64 = 83;
+const SYS_RMDIR: u64 = 84;
+const SYS_UNLINK: u64 = 87;
+const SYS_DUP2: u64 = 33;
+const SYS_PIPE: u64 = 22;
+const SYS_READLINK: u64 = 89;
+// Signals that a self-aborting program raises (musl `abort` → tgkill(SIGABRT)).
+const SYS_KILL: u64 = 62;
+const SYS_TKILL: u64 = 200;
+const SYS_TGKILL: u64 = 234;
+const AT_FDCWD_C: i64 = -100;
 
 const ARCH_SET_FS: u64 = 0x1002;
 const ARCH_SET_GS: u64 = 0x1001;
 
-const EPERM: i64 = 1;
-const ENOSYS: i64 = 38;
-const EINVAL: i64 = 22;
+pub(crate) const EPERM: i64 = 1;
+pub(crate) const ENOSYS: i64 = 38;
+pub(crate) const EINVAL: i64 = 22;
+
+mod vfs;
 
 /// Per-pid "this process runs the Linux ABI" flag, gated by a global atomic so the native syscall
 /// hot path pays only one load when no Linux process exists.
@@ -80,6 +120,7 @@ pub fn mark(pid: u64, brk: u64) {
     x86_64::instructions::interrupts::without_interrupts(|| LINUX_PIDS.lock().insert(pid, ()));
     ANY_LINUX.store(true, Ordering::Relaxed);
     set_brk_base(pid, brk);
+    vfs::init(pid);
 }
 
 /// Drop `pid`'s Linux state on exit.
@@ -89,6 +130,7 @@ pub fn exit_process(pid: u64) {
         BRK.lock().remove(&pid);
         MMAP_NEXT.lock().remove(&pid);
     });
+    vfs::exit(pid);
 }
 
 // Per-process program break and the next mmap hint (both simple bump models for now).
@@ -111,13 +153,47 @@ fn set_brk_base(pid: u64, brk: u64) {
 pub fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64) -> u64 {
     let pid = crate::sched::thread::current_user_pid();
     match nr {
-        SYS_WRITE => sys_write(pid, a0, a1, a2),
-        SYS_WRITEV => sys_writev(pid, a0, a1, a2),
-        SYS_READ => sys_read(pid, a0, a1, a2),
+        // --- files / VFS (see the `vfs` submodule) ---
+        SYS_WRITE => vfs::write(pid, a0, a1, a2),
+        SYS_WRITEV => vfs::writev(pid, a0, a1, a2),
+        SYS_READ => vfs::read(pid, a0, a1, a2),
+        SYS_CLOSE => vfs::close(pid, a0),
+        SYS_LSEEK => vfs::lseek(pid, a0, a1 as i64, a2),
+        SYS_OPENAT => vfs::openat(pid, a0 as i64, a1, a2 as u32, a3 as u32),
+        SYS_FSTAT => vfs::fstat(pid, a0, a1),
+        SYS_NEWFSTATAT => vfs::newfstatat(pid, a0 as i64, a1, a2, a3 as u32),
+        SYS_STATX => vfs::statx(pid, a0 as i64, a1, a3),
+        SYS_GETDENTS64 => vfs::getdents64(pid, a0, a1, a2),
+        SYS_GETCWD => vfs::getcwd(pid, a0, a1),
+        SYS_CHDIR => vfs::chdir(pid, a0),
+        SYS_FCHDIR => vfs::fchdir(pid, a0),
+        SYS_FCNTL => vfs::fcntl(pid, a0, a1, a2),
+        SYS_DUP => vfs::dup(pid, a0),
+        SYS_DUP3 => vfs::dup3(pid, a0, a1, a2 as u32),
+        SYS_FACCESSAT => vfs::faccessat(pid, a0 as i64, a1),
+        SYS_MKDIRAT => vfs::mkdirat(pid, a0 as i64, a1),
+        SYS_UNLINKAT => vfs::unlinkat(pid, a0 as i64, a1, a2 as u32),
+        SYS_READLINKAT => vfs::readlinkat(pid, a0 as i64, a1, a2, a3),
+        SYS_PIPE2 => vfs::pipe2(pid, a0),
+        // legacy non-`*at` file syscalls → the *at forms with AT_FDCWD
+        SYS_OPEN => vfs::openat(pid, AT_FDCWD_C, a0, a1 as u32, a2 as u32),
+        SYS_STAT | SYS_LSTAT => vfs::newfstatat(pid, AT_FDCWD_C, a0, a1, 0),
+        SYS_ACCESS => vfs::faccessat(pid, AT_FDCWD_C, a0),
+        SYS_MKDIR => vfs::mkdirat(pid, AT_FDCWD_C, a0),
+        SYS_RMDIR => vfs::unlinkat(pid, AT_FDCWD_C, a0, 0x200), // AT_REMOVEDIR
+        SYS_UNLINK => vfs::unlinkat(pid, AT_FDCWD_C, a0, 0),
+        SYS_DUP2 => vfs::dup3(pid, a0, a1, 0),
+        SYS_PIPE => vfs::pipe2(pid, a0),
+        SYS_READLINK => vfs::readlinkat(pid, AT_FDCWD_C, a0, a1, a2),
+        // a program killing itself (e.g. abort → tgkill SIGABRT) terminates it (128 + signo).
+        SYS_KILL | SYS_TKILL => user::terminate(128 + (a1 & 0x7f)),
+        SYS_TGKILL => user::terminate(128 + (a2 & 0x7f)),
+        // --- memory ---
         SYS_MMAP => sys_mmap(pid, a0, a1, a3),
         SYS_MUNMAP => 0, // leak for now — the address space is reclaimed at process exit
         SYS_MPROTECT => 0, // segments already carry W^X; JIT toggling comes later (P7)
         SYS_BRK => sys_brk(pid, a0),
+        // --- process / thread / signals ---
         SYS_ARCH_PRCTL => sys_arch_prctl(a0, a1),
         SYS_SET_TID_ADDRESS => pid,
         SYS_SET_ROBUST_LIST => 0,
@@ -131,23 +207,54 @@ pub fn dispatch(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, _a4: u64, _a5: u64)
         }
         SYS_NANOSLEEP => 0,
         SYS_GETPID | SYS_GETTID => pid,
+        SYS_GETPPID => 1,
         SYS_GETUID | SYS_GETEUID => crate::env::get_uid(pid) as u64,
         SYS_GETGID | SYS_GETEGID => 0,
+        SYS_UMASK => 0o022,
+        SYS_SYSINFO => 0,
         SYS_CLOCK_GETTIME => sys_clock_gettime(pid, a0, a1),
         SYS_GETRANDOM => sys_getrandom(pid, a0, a1),
         SYS_PRLIMIT64 => 0,
-        SYS_CLOSE => {
-            if crate::fd::close(pid, a0 as usize) {
-                0
-            } else {
-                (-EPERM) as u64
-            }
-        }
         SYS_EXIT | SYS_EXIT_GROUP => user::terminate(a0 & 0xFF),
         other => {
             crate::serial_println!("linux: unimplemented syscall {other} (pid {pid})");
             (-ENOSYS) as u64
         }
+    }
+}
+
+/// Read a NUL-terminated C string from user memory at `ptr` (page by page, validated), up to a
+/// sane cap. Used by every path-taking Linux syscall.
+pub(super) fn read_cstr(ptr: u64) -> Option<alloc::string::String> {
+    let mut out = alloc::vec::Vec::new();
+    let mut p = ptr;
+    for _ in 0..16 {
+        // at most 16 pages
+        let page_end = (p | 0xFFF) + 1;
+        let chunk = user::user_bytes(p, page_end - p)?;
+        for &b in chunk {
+            if b == 0 {
+                return alloc::string::String::from_utf8(out).ok();
+            }
+            out.push(b);
+            if out.len() > 4096 {
+                return None;
+            }
+        }
+        p = page_end;
+    }
+    None
+}
+
+/// Append `data` to the opt-in Linux stdout tap (for tests / debugging).
+pub(super) fn tap_push(data: &[u8]) {
+    if TAP_ON.load(Ordering::Relaxed) {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut t = STDOUT_TAP.lock();
+            if t.len() < 64 * 1024 {
+                t.extend_from_slice(data);
+            }
+        });
     }
 }
 
@@ -165,59 +272,6 @@ pub fn enable_tap() {
 /// A snapshot of what Linux programs have written to stdout/stderr since [`enable_tap`].
 pub fn tap() -> alloc::vec::Vec<u8> {
     x86_64::instructions::interrupts::without_interrupts(|| STDOUT_TAP.lock().clone())
-}
-
-/// Write `data` to `fd` through the kernel fd layer, tapping stdout/stderr if enabled.
-fn tap_write(pid: u64, fd: u64, data: &[u8]) -> Option<usize> {
-    if TAP_ON.load(Ordering::Relaxed) && (fd == 1 || fd == 2) {
-        x86_64::instructions::interrupts::without_interrupts(|| {
-            let mut t = STDOUT_TAP.lock();
-            if t.len() < 64 * 1024 {
-                t.extend_from_slice(data);
-            }
-        });
-    }
-    crate::fd::write(pid, fd as usize, data)
-}
-
-/// `write(fd, buf, count)` — route through the kernel fd layer (fd 1/2 reach the console).
-fn sys_write(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
-    let Some(data) = user::user_bytes(buf, count) else {
-        return (-EINVAL) as u64;
-    };
-    tap_write(pid, fd, data).map_or((-EPERM) as u64, |n| n as u64)
-}
-
-/// `writev(fd, iov, iovcnt)` — gather each `iovec { base, len }` and write it.
-fn sys_writev(pid: u64, fd: u64, iov: u64, iovcnt: u64) -> u64 {
-    let mut total = 0u64;
-    for i in 0..iovcnt.min(1024) {
-        let e = iov + i * 16;
-        let Some(hdr) = user::user_bytes(e, 16) else {
-            break;
-        };
-        let base = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
-        let len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        if len == 0 {
-            continue;
-        }
-        let Some(data) = user::user_bytes(base, len) else {
-            break;
-        };
-        match tap_write(pid, fd, data) {
-            Some(n) => total += n as u64,
-            None => return (-EPERM) as u64,
-        }
-    }
-    total
-}
-
-/// `read(fd, buf, count)` — through the fd layer.
-fn sys_read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
-    let Some(dst) = user::user_bytes_mut(buf, count) else {
-        return (-EINVAL) as u64;
-    };
-    crate::fd::read(pid, fd as usize, dst).map_or((-EPERM) as u64, |n| n as u64)
 }
 
 /// `mmap(addr, len, prot, flags, ...)` — anonymous private memory only (what a static binary's

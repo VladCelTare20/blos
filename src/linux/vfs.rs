@@ -1,0 +1,638 @@
+//! Linux VFS: the file syscalls (`openat`/`read`/`write`/`lseek`/`fstat`/`getdents64`/…) over
+//! BlOS's in-memory filesystem ([`crate::fs`]), with a **per-process Linux file-descriptor table**.
+//!
+//! Each Linux process gets its own table: fds 0/1/2 are the console (stdin/stdout/stderr), and
+//! `openat` returns further fds backed by an open file, a directory (buffered for `getdents64`), or
+//! one of the `/dev` special files. Paths are resolved relative to the process's cwd (`AT_FDCWD`) or
+//! a directory fd, then handed to `fs`. This is what makes a Linux program able to open, read,
+//! write, list, and stat files on BlOS. (Pipes and a real TTY line discipline arrive in P3/P4.)
+
+use crate::fs::{self, FileKind};
+use crate::user;
+use alloc::collections::BTreeMap;
+use alloc::string::String;
+use alloc::vec::Vec;
+use spin::Mutex;
+
+// errno values (returned as -errno).
+const EBADF: i64 = 9;
+const ENOENT: i64 = 2;
+const EINVAL: i64 = 22;
+const EACCES: i64 = 13;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
+const EEXIST: i64 = 17;
+const ENOSYS: i64 = 38;
+const ESPIPE: i64 = 29;
+const ERANGE: i64 = 34;
+
+const AT_FDCWD: i64 = -100;
+
+// open() flags (octal, as Linux defines them).
+const O_TRUNC: u32 = 0o1000;
+const O_APPEND: u32 = 0o2000;
+const O_DIRECTORY: u32 = 0o200000;
+const O_CLOEXEC: u32 = 0o2000000;
+const O_CREAT: u32 = 0o100;
+
+// lseek whence.
+const SEEK_SET: u64 = 0;
+const SEEK_CUR: u64 = 1;
+const SEEK_END: u64 = 2;
+
+/// What a Linux file descriptor refers to.
+#[derive(Clone)]
+enum Obj {
+    Stdin,
+    Stdout,
+    Stderr,
+    File {
+        path: String,
+        pos: usize,
+        append: bool,
+    },
+    Dir {
+        entries: Vec<(String, FileKind)>,
+        pos: usize,
+    },
+    Null,
+    Zero,
+    Random,
+}
+
+struct FdEntry {
+    obj: Obj,
+    cloexec: bool,
+}
+
+/// A process's Linux fd table.
+struct Table {
+    map: BTreeMap<i32, FdEntry>,
+}
+
+impl Table {
+    fn new() -> Self {
+        let mut map = BTreeMap::new();
+        map.insert(
+            0,
+            FdEntry {
+                obj: Obj::Stdin,
+                cloexec: false,
+            },
+        );
+        map.insert(
+            1,
+            FdEntry {
+                obj: Obj::Stdout,
+                cloexec: false,
+            },
+        );
+        map.insert(
+            2,
+            FdEntry {
+                obj: Obj::Stderr,
+                cloexec: false,
+            },
+        );
+        Table { map }
+    }
+    /// Insert `obj` at the lowest free descriptor (POSIX semantics) and return it.
+    fn alloc(&mut self, obj: Obj, cloexec: bool) -> i32 {
+        let mut fd = 0;
+        while self.map.contains_key(&fd) {
+            fd += 1;
+        }
+        self.map.insert(fd, FdEntry { obj, cloexec });
+        fd
+    }
+}
+
+static TABLES: Mutex<BTreeMap<u64, Table>> = Mutex::new(BTreeMap::new());
+
+fn with_table<R>(pid: u64, f: impl FnOnce(&mut Table) -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut t = TABLES.lock();
+        f(t.entry(pid).or_insert_with(Table::new))
+    })
+}
+
+/// Create `pid`'s table (stdin/stdout/stderr).
+pub fn init(pid: u64) {
+    with_table(pid, |_| {});
+}
+
+/// Drop `pid`'s table on exit.
+pub fn exit(pid: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        TABLES.lock().remove(&pid);
+    });
+}
+
+// --- helpers ---
+
+fn put64(buf: &mut [u8], at: usize, v: u64) {
+    buf[at..at + 8].copy_from_slice(&v.to_le_bytes());
+}
+fn put32(buf: &mut [u8], at: usize, v: u32) {
+    buf[at..at + 4].copy_from_slice(&v.to_le_bytes());
+}
+
+fn fill_random(dst: &mut [u8]) {
+    // SAFETY: RDTSC is side-effect-free.
+    let mut x = unsafe { core::arch::x86_64::_rdtsc() } ^ 0x2545_F491_4F6C_DD1D;
+    for b in dst.iter_mut() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *b = x as u8;
+    }
+}
+
+/// A `/dev` special file, if `path` names one.
+fn dev_obj(path: &str) -> Option<Obj> {
+    match path {
+        "/dev/null" => Some(Obj::Null),
+        "/dev/zero" => Some(Obj::Zero),
+        "/dev/random" | "/dev/urandom" => Some(Obj::Random),
+        "/dev/tty" | "/dev/console" | "/dev/stdout" => Some(Obj::Stdout),
+        "/dev/stdin" => Some(Obj::Stdin),
+        _ => None,
+    }
+}
+
+/// Resolve a (dirfd, path pointer) pair to an absolute BlOS path.
+fn resolve(pid: u64, dirfd: i64, pathptr: u64) -> Result<String, i64> {
+    let path = super::read_cstr(pathptr).ok_or(EINVAL)?;
+    if path.starts_with('/') {
+        Ok(fs::normalize_path("/", &path))
+    } else if dirfd == AT_FDCWD {
+        Ok(crate::env::resolve(pid, &path))
+    } else {
+        // Directory-fd-relative: we don't retain the dir path per fd, so only AT_FDCWD is supported
+        // for relative paths right now (musl overwhelmingly uses AT_FDCWD). Treat others as cwd.
+        Ok(crate::env::resolve(pid, &path))
+    }
+}
+
+fn console_write(data: &[u8]) {
+    match core::str::from_utf8(data) {
+        Ok(s) => {
+            crate::serial_print!("{s}");
+            crate::print!("{s}");
+        }
+        Err(_) => {
+            for &b in data {
+                crate::serial_print!("{}", b as char);
+            }
+        }
+    }
+}
+
+// --- syscalls ---
+
+/// `openat(dirfd, path, flags, mode)` → a new fd, or `-errno`.
+pub fn openat(pid: u64, dirfd: i64, pathptr: u64, flags: u32, _mode: u32) -> u64 {
+    let path = match resolve(pid, dirfd, pathptr) {
+        Ok(p) => p,
+        Err(e) => return (-e) as u64,
+    };
+    let cloexec = flags & O_CLOEXEC != 0;
+    if let Some(obj) = dev_obj(&path) {
+        return with_table(pid, |t| t.alloc(obj, cloexec)) as u64;
+    }
+    match fs::stat(&path) {
+        Ok(m) if m.kind == FileKind::Dir => {
+            let entries = fs::list(&path)
+                .map(|v| v.into_iter().map(|e| (e.name, e.kind)).collect())
+                .unwrap_or_default();
+            with_table(pid, |t| t.alloc(Obj::Dir { entries, pos: 0 }, cloexec)) as u64
+        }
+        Ok(m) => {
+            if flags & O_DIRECTORY != 0 {
+                return (-ENOTDIR) as u64;
+            }
+            if flags & O_TRUNC != 0 {
+                let _ = fs::write(&path, b"");
+            }
+            let append = flags & O_APPEND != 0;
+            let pos = if append { m.size } else { 0 };
+            with_table(pid, |t| t.alloc(Obj::File { path, pos, append }, cloexec)) as u64
+        }
+        Err(_) => {
+            if flags & O_CREAT != 0 {
+                if fs::write(&path, b"").is_err() {
+                    return (-EACCES) as u64;
+                }
+                let append = flags & O_APPEND != 0;
+                with_table(pid, |t| {
+                    t.alloc(
+                        Obj::File {
+                            path,
+                            pos: 0,
+                            append,
+                        },
+                        cloexec,
+                    )
+                }) as u64
+            } else {
+                (-ENOENT) as u64
+            }
+        }
+    }
+}
+
+/// `read(fd, buf, count)`.
+pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    let Some(dst) = user::user_bytes_mut(buf, count) else {
+        return (-EINVAL) as u64;
+    };
+    with_table(pid, |t| {
+        let Some(e) = t.map.get_mut(&(fd as i32)) else {
+            return (-EBADF) as u64;
+        };
+        match &mut e.obj {
+            // Real keyboard stdin arrives with the TTY layer (P4); for now stdin is empty.
+            Obj::Stdin | Obj::Null => 0,
+            Obj::Zero => {
+                dst.fill(0);
+                dst.len() as u64
+            }
+            Obj::Random => {
+                fill_random(dst);
+                dst.len() as u64
+            }
+            Obj::File { path, pos, .. } => match fs::read(path) {
+                Ok(data) => {
+                    if *pos >= data.len() {
+                        return 0;
+                    }
+                    let n = (data.len() - *pos).min(dst.len());
+                    dst[..n].copy_from_slice(&data[*pos..*pos + n]);
+                    *pos += n;
+                    n as u64
+                }
+                Err(_) => (-ENOENT) as u64,
+            },
+            Obj::Dir { .. } => (-EISDIR) as u64,
+            Obj::Stdout | Obj::Stderr => (-EBADF) as u64,
+        }
+    })
+}
+
+/// `write(fd, buf, count)`.
+pub fn write(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    let Some(data) = user::user_bytes(buf, count) else {
+        return (-EINVAL) as u64;
+    };
+    with_table(pid, |t| {
+        let Some(e) = t.map.get_mut(&(fd as i32)) else {
+            return (-EBADF) as u64;
+        };
+        match &mut e.obj {
+            Obj::Stdout | Obj::Stderr => {
+                super::tap_push(data);
+                console_write(data);
+                data.len() as u64
+            }
+            Obj::Null | Obj::Zero => data.len() as u64,
+            Obj::File { path, pos, append } => {
+                let mut content = fs::read(path).unwrap_or_default();
+                let at = if *append { content.len() } else { *pos };
+                let end = at + data.len();
+                if end > content.len() {
+                    content.resize(end, 0);
+                }
+                content[at..end].copy_from_slice(data);
+                if fs::write(path, &content).is_err() {
+                    return (-EACCES) as u64;
+                }
+                *pos = end;
+                data.len() as u64
+            }
+            _ => (-EBADF) as u64,
+        }
+    })
+}
+
+/// `writev(fd, iov, iovcnt)`.
+pub fn writev(pid: u64, fd: u64, iov: u64, iovcnt: u64) -> u64 {
+    let mut total = 0u64;
+    for i in 0..iovcnt.min(1024) {
+        let Some(hdr) = user::user_bytes(iov + i * 16, 16) else {
+            break;
+        };
+        let base = u64::from_le_bytes(hdr[0..8].try_into().unwrap());
+        let len = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        if len == 0 {
+            continue;
+        }
+        let r = write(pid, fd, base, len);
+        if (r as i64) < 0 {
+            return if total > 0 { total } else { r };
+        }
+        total += r;
+    }
+    total
+}
+
+/// `lseek(fd, offset, whence)`.
+pub fn lseek(pid: u64, fd: u64, offset: i64, whence: u64) -> u64 {
+    with_table(pid, |t| {
+        let Some(e) = t.map.get_mut(&(fd as i32)) else {
+            return (-EBADF) as u64;
+        };
+        match &mut e.obj {
+            Obj::File { path, pos, .. } => {
+                let size = fs::stat(path).map(|m| m.size as i64).unwrap_or(0);
+                let base = match whence {
+                    SEEK_SET => 0,
+                    SEEK_CUR => *pos as i64,
+                    SEEK_END => size,
+                    _ => return (-EINVAL) as u64,
+                };
+                let np = base + offset;
+                if np < 0 {
+                    return (-EINVAL) as u64;
+                }
+                *pos = np as usize;
+                np as u64
+            }
+            _ => (-ESPIPE) as u64,
+        }
+    })
+}
+
+/// `close(fd)`.
+pub fn close(pid: u64, fd: u64) -> u64 {
+    with_table(pid, |t| {
+        if t.map.remove(&(fd as i32)).is_some() {
+            0
+        } else {
+            (-EBADF) as u64
+        }
+    })
+}
+
+/// The Linux `struct stat` kinds we distinguish.
+enum StatKind {
+    Reg,
+    Dir,
+    Char,
+}
+
+/// Write a Linux `struct stat` (x86-64, 144 bytes) for `(kind, size)` to `statbuf`.
+fn write_stat(statbuf: u64, kind: StatKind, size: usize) -> u64 {
+    let mode: u32 = match kind {
+        StatKind::Reg => 0o100644,
+        StatKind::Dir => 0o040755,
+        StatKind::Char => 0o020666,
+    };
+    let mut buf = [0u8; 144];
+    put64(&mut buf, 0, 1); // st_dev
+    put64(&mut buf, 8, 1); // st_ino
+    put64(&mut buf, 16, 1); // st_nlink
+    put32(&mut buf, 24, mode); // st_mode
+    put64(&mut buf, 48, size as u64); // st_size
+    put64(&mut buf, 56, 4096); // st_blksize
+    put64(&mut buf, 64, size as u64 / 512 + 1); // st_blocks
+    if user::write_user(statbuf, &buf) {
+        0
+    } else {
+        (-EINVAL) as u64
+    }
+}
+
+fn obj_stat(obj: &Obj) -> (StatKind, usize) {
+    match obj {
+        Obj::Dir { .. } => (StatKind::Dir, 0),
+        Obj::File { path, .. } => (StatKind::Reg, fs::stat(path).map(|m| m.size).unwrap_or(0)),
+        _ => (StatKind::Char, 0),
+    }
+}
+
+/// `fstat(fd, statbuf)`.
+pub fn fstat(pid: u64, fd: u64, statbuf: u64) -> u64 {
+    let info = with_table(pid, |t| t.map.get(&(fd as i32)).map(|e| obj_stat(&e.obj)));
+    match info {
+        Some((kind, size)) => write_stat(statbuf, kind, size),
+        None => (-EBADF) as u64,
+    }
+}
+
+/// `newfstatat(dirfd, path, statbuf, flags)`.
+pub fn newfstatat(pid: u64, dirfd: i64, pathptr: u64, statbuf: u64, _flags: u32) -> u64 {
+    let path = match resolve(pid, dirfd, pathptr) {
+        Ok(p) => p,
+        Err(e) => return (-e) as u64,
+    };
+    if dev_obj(&path).is_some() {
+        return write_stat(statbuf, StatKind::Char, 0);
+    }
+    match fs::stat(&path) {
+        Ok(m) => {
+            let kind = if m.kind == FileKind::Dir {
+                StatKind::Dir
+            } else {
+                StatKind::Reg
+            };
+            write_stat(statbuf, kind, m.size)
+        }
+        Err(_) => (-ENOENT) as u64,
+    }
+}
+
+/// `statx` — musl and Rust's std fall back to `newfstatat` when this returns `-ENOSYS`, so we
+/// decline it rather than implement the (larger) statx struct for now.
+pub fn statx(_pid: u64, _dirfd: i64, _pathptr: u64, _statxbuf: u64) -> u64 {
+    (-ENOSYS) as u64
+}
+
+/// `getdents64(fd, buf, count)` — emit `linux_dirent64` records from a directory fd.
+pub fn getdents64(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    let Some(dst) = user::user_bytes_mut(buf, count) else {
+        return (-EINVAL) as u64;
+    };
+    with_table(pid, |t| {
+        let Some(e) = t.map.get_mut(&(fd as i32)) else {
+            return (-EBADF) as u64;
+        };
+        let Obj::Dir { entries, pos } = &mut e.obj else {
+            return (-ENOTDIR) as u64;
+        };
+        let mut off = 0usize;
+        while *pos < entries.len() {
+            let (name, kind) = &entries[*pos];
+            let namelen = name.len() + 1; // include the NUL
+            let reclen = (19 + namelen + 7) & !7; // 8-align; header (d_ino..d_type) is 19 bytes
+            if off + reclen > dst.len() {
+                break;
+            }
+            let d_type: u8 = match kind {
+                FileKind::Dir => 4, // DT_DIR
+                _ => 8,             // DT_REG
+            };
+            let rec = &mut dst[off..off + reclen];
+            rec.fill(0);
+            put64(rec, 0, *pos as u64 + 1); // d_ino
+            put64(rec, 8, *pos as u64 + 1); // d_off (next entry cursor)
+            rec[16] = (reclen & 0xFF) as u8; // d_reclen (u16)
+            rec[17] = (reclen >> 8) as u8;
+            rec[18] = d_type;
+            rec[19..19 + name.len()].copy_from_slice(name.as_bytes());
+            off += reclen;
+            *pos += 1;
+        }
+        off as u64
+    })
+}
+
+/// `getcwd(buf, size)` — returns the length written (including NUL), or `-errno`.
+pub fn getcwd(pid: u64, buf: u64, size: u64) -> u64 {
+    let cwd = crate::env::get_cwd(pid);
+    let need = cwd.len() + 1;
+    if need > size as usize {
+        return (-ERANGE) as u64;
+    }
+    let mut out = Vec::with_capacity(need);
+    out.extend_from_slice(cwd.as_bytes());
+    out.push(0);
+    if user::write_user(buf, &out) {
+        need as u64
+    } else {
+        (-EINVAL) as u64
+    }
+}
+
+/// `chdir(path)`.
+pub fn chdir(pid: u64, pathptr: u64) -> u64 {
+    let Some(path) = super::read_cstr(pathptr) else {
+        return (-EINVAL) as u64;
+    };
+    if crate::env::set_cwd(pid, &path) {
+        0
+    } else {
+        (-ENOENT) as u64
+    }
+}
+
+/// `fchdir(fd)` — we don't retain dir paths per fd yet; accept as a no-op success for `.`-style use.
+pub fn fchdir(_pid: u64, _fd: u64) -> u64 {
+    0
+}
+
+/// `dup(oldfd)`.
+pub fn dup(pid: u64, fd: u64) -> u64 {
+    with_table(pid, |t| {
+        match t.map.get(&(fd as i32)).map(|e| e.obj.clone()) {
+            Some(obj) => t.alloc(obj, false) as u64,
+            None => (-EBADF) as u64,
+        }
+    })
+}
+
+/// `dup3(oldfd, newfd, flags)`.
+pub fn dup3(pid: u64, old: u64, new: u64, flags: u32) -> u64 {
+    with_table(pid, |t| {
+        let Some(obj) = t.map.get(&(old as i32)).map(|e| e.obj.clone()) else {
+            return (-EBADF) as u64;
+        };
+        t.map.insert(
+            new as i32,
+            FdEntry {
+                obj,
+                cloexec: flags & O_CLOEXEC != 0,
+            },
+        );
+        new
+    })
+}
+
+/// `fcntl(fd, cmd, arg)` — the subset musl uses: FD flags, file flags, and F_DUPFD.
+pub fn fcntl(pid: u64, fd: u64, cmd: u64, arg: u64) -> u64 {
+    const F_DUPFD: u64 = 0;
+    const F_GETFD: u64 = 1;
+    const F_SETFD: u64 = 2;
+    const F_GETFL: u64 = 3;
+    const F_SETFL: u64 = 4;
+    const F_DUPFD_CLOEXEC: u64 = 1030;
+    with_table(pid, |t| match cmd {
+        F_GETFD => t
+            .map
+            .get(&(fd as i32))
+            .map_or((-EBADF) as u64, |e| if e.cloexec { 1 } else { 0 }),
+        F_SETFD => {
+            if let Some(e) = t.map.get_mut(&(fd as i32)) {
+                e.cloexec = arg & 1 != 0;
+                0
+            } else {
+                (-EBADF) as u64
+            }
+        }
+        F_GETFL | F_SETFL => 0,
+        F_DUPFD | F_DUPFD_CLOEXEC => {
+            let Some(obj) = t.map.get(&(fd as i32)).map(|e| e.obj.clone()) else {
+                return (-EBADF) as u64;
+            };
+            let mut n = arg as i32;
+            while t.map.contains_key(&n) {
+                n += 1;
+            }
+            t.map.insert(
+                n,
+                FdEntry {
+                    obj,
+                    cloexec: cmd == F_DUPFD_CLOEXEC,
+                },
+            );
+            n as u64
+        }
+        _ => (-EINVAL) as u64,
+    })
+}
+
+/// `faccessat(dirfd, path, ...)` — existence check.
+pub fn faccessat(pid: u64, dirfd: i64, pathptr: u64) -> u64 {
+    let path = match resolve(pid, dirfd, pathptr) {
+        Ok(p) => p,
+        Err(e) => return (-e) as u64,
+    };
+    if dev_obj(&path).is_some() || fs::exists(&path) {
+        0
+    } else {
+        (-ENOENT) as u64
+    }
+}
+
+/// `mkdirat(dirfd, path, mode)`.
+pub fn mkdirat(pid: u64, dirfd: i64, pathptr: u64) -> u64 {
+    let path = match resolve(pid, dirfd, pathptr) {
+        Ok(p) => p,
+        Err(e) => return (-e) as u64,
+    };
+    match fs::mkdir(&path) {
+        Ok(()) => 0,
+        Err(_) => (-EEXIST) as u64,
+    }
+}
+
+/// `unlinkat(dirfd, path, flags)` — removes a file or (with AT_REMOVEDIR) a directory.
+pub fn unlinkat(pid: u64, dirfd: i64, pathptr: u64, _flags: u32) -> u64 {
+    let path = match resolve(pid, dirfd, pathptr) {
+        Ok(p) => p,
+        Err(e) => return (-e) as u64,
+    };
+    match fs::remove(&path) {
+        Ok(()) => 0,
+        Err(_) => (-ENOENT) as u64,
+    }
+}
+
+/// `readlinkat` — BlOS has no symlinks yet, so nothing is a link.
+pub fn readlinkat(_pid: u64, _dirfd: i64, _pathptr: u64, _buf: u64, _size: u64) -> u64 {
+    (-EINVAL) as u64
+}
+
+/// `pipe2` — pipes arrive with the shell/TTY work (P4); decline for now.
+pub fn pipe2(_pid: u64, _fds: u64) -> u64 {
+    (-ENOSYS) as u64
+}

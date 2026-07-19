@@ -57,6 +57,8 @@ pub const SYS_SYNC: u64 = 28;
 pub const SYS_SHA256: u64 = 29;
 pub const SYS_MKDIR: u64 = 30;
 pub const SYS_UNLINK: u64 = 31;
+pub const SYS_CHDIR: u64 = 32;
+pub const SYS_GETCWD: u64 = 33;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -275,6 +277,7 @@ pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
         let pid = proc.spawn();
         proc_register(pid, true); // fire-and-forget: the reaper drops the entry, no waiter collects
         crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
+        crate::env::inherit(crate::sched::thread::current_user_pid(), pid);
         crate::sched::thread::mark_orphan(pid);
         pid
     });
@@ -340,6 +343,7 @@ fn sys_fork(frame: &TrapFrame) -> u64 {
         FORK_FRAMES.lock().insert(pid, child_frame);
         proc_register(pid, false);
         crate::fd::inherit(parent, pid); // the child inherits the parent's open descriptors
+        crate::env::inherit(parent, pid); // …and its working directory
         crate::sched::thread::mark_orphan(pid);
         pid
     })
@@ -639,13 +643,15 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
     crate::fd::write(pid, fd as usize, data).map_or(u64::MAX, |n| n as u64)
 }
 
-/// `open(path, path_len, flags)` → a new descriptor, or `u64::MAX` on error.
+/// `open(path, path_len, flags)` → a new descriptor, or `u64::MAX` on error. A relative `path` is
+/// resolved against the process's working directory.
 fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
     let pid = crate::sched::thread::current_user_pid();
-    crate::fd::open(pid, path, flags).map_or(u64::MAX, |fd| fd as u64)
+    let path = crate::env::resolve(pid, path);
+    crate::fd::open(pid, &path, flags).map_or(u64::MAX, |fd| fd as u64)
 }
 
 /// `close(fd)` → 0 on success, `u64::MAX` if it was not open.
@@ -728,7 +734,8 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    crate::fs::mkdir_all(path).map_or(u64::MAX, |()| 0)
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    crate::fs::mkdir_all(&path).map_or(u64::MAX, |()| 0)
 }
 
 /// `unlink(path, path_len)` → remove the file or empty directory at `path`. Returns 0, or
@@ -737,7 +744,38 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    crate::fs::remove(path).map_or(u64::MAX, |()| 0)
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    crate::fs::remove(&path).map_or(u64::MAX, |()| 0)
+}
+
+/// `chdir(path, path_len)` → change the process's working directory. Returns 0, or `u64::MAX` if
+/// the target is not an existing directory (the cwd is left unchanged).
+fn sys_chdir(path_ptr: u64, path_len: u64) -> u64 {
+    let Some(path) = user_path(path_ptr, path_len) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    if crate::env::set_cwd(pid, path) {
+        0
+    } else {
+        u64::MAX
+    }
+}
+
+/// `getcwd(buf, cap)` → write the process's absolute working directory into `buf`; returns its
+/// length (0 if it doesn't fit).
+fn sys_getcwd(buf_ptr: u64, buf_cap: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    let cwd = crate::env::get_cwd(pid);
+    let bytes = cwd.as_bytes();
+    if bytes.len() as u64 > buf_cap {
+        return 0;
+    }
+    let Some(dst) = user_bytes_mut(buf_ptr, bytes.len() as u64) else {
+        return 0;
+    };
+    dst.copy_from_slice(bytes);
+    bytes.len() as u64
 }
 
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
@@ -778,7 +816,8 @@ fn sys_readfile(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let Ok(data) = crate::fs::read(path) else {
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let Ok(data) = crate::fs::read(&path) else {
         return u64::MAX;
     };
     let n = core::cmp::min(data.len() as u64, buf_cap);
@@ -797,7 +836,8 @@ fn sys_writefile(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64) -> 
     let Some(data) = user_bytes(data_ptr, data_len) else {
         return u64::MAX;
     };
-    match crate::fs::write(path, data) {
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    match crate::fs::write(&path, data) {
         Ok(()) => data_len,
         Err(_) => u64::MAX,
     }
@@ -810,12 +850,13 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let Ok(elf) = crate::fs::read(path) else {
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let Ok(elf) = crate::fs::read(&path) else {
         return u64::MAX;
     };
     // `argv[0]` = the path (this nested-spawn form carries no extra arguments).
     let loaded = crate::memory::with_global(|_mapper, fa, phys| {
-        crate::process::Process::load_with_args(&elf, path, fa, phys)
+        crate::process::Process::load_with_args(&elf, &path, fa, phys)
     });
     let Some(Some(child)) = loaded else {
         return u64::MAX;
@@ -839,6 +880,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     let Some(path) = user_path(path_ptr, path_len) else {
         return 0;
     };
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
     // Snapshot the args (or default to the path) before spawning, while still in the parent's
     // address space where the pointer is valid.
     let args_bytes: Vec<u8> = if args_len == 0 {
@@ -849,8 +891,8 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
             None => return 0,
         }
     };
-    let args = core::str::from_utf8(&args_bytes).unwrap_or(path);
-    let Ok(elf) = crate::fs::read(path) else {
+    let args = core::str::from_utf8(&args_bytes).unwrap_or(&path);
+    let Ok(elf) = crate::fs::read(&path) else {
         return 0;
     };
     let loaded = crate::memory::with_global(|_mapper, fa, phys| {
@@ -866,6 +908,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     // `wait`, but nothing frees the child's address space, so the reaper reclaims it on exit.
     proc_register(pid, false); // the parent collects the result with `wait`
     crate::fd::inherit(crate::sched::thread::current_user_pid(), pid); // child inherits our fds
+    crate::env::inherit(crate::sched::thread::current_user_pid(), pid); // …and our cwd
     crate::sched::thread::mark_orphan(pid);
     pid
 }
@@ -877,7 +920,8 @@ fn sys_listdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let Ok(entries) = crate::fs::list(path) else {
+    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let Ok(entries) = crate::fs::list(&path) else {
         return u64::MAX;
     };
     let mut out = Vec::new();
@@ -913,6 +957,7 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
         let pid = proc.spawn();
         proc_register(pid, false); // we wait for and collect this child below
         crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
+        crate::env::inherit(crate::sched::thread::current_user_pid(), pid);
         pid
     });
     // Block until the child exits (it wakes us on exit), then collect + drop its table entry.
@@ -1026,6 +1071,7 @@ fn terminate(code: u64) -> ! {
         // Reclaim the process's kernel-side resources: its open sockets and its exit record.
         crate::net::socket::close_owned_by(pid);
         crate::fd::exit_process(pid);
+        crate::env::exit_process(pid);
         proc_set_exit(pid, code);
     }
     crate::sched::thread::exit();
@@ -1077,6 +1123,8 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_SHA256 => sys_sha256(frame.rdi, frame.rsi, frame.rdx),
         SYS_MKDIR => sys_mkdir(frame.rdi, frame.rsi),
         SYS_UNLINK => sys_unlink(frame.rdi, frame.rsi),
+        SYS_CHDIR => sys_chdir(frame.rdi, frame.rsi),
+        SYS_GETCWD => sys_getcwd(frame.rdi, frame.rsi),
         _ => u64::MAX, // ENOSYS
     };
     frame.rax = ret;

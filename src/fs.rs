@@ -94,6 +94,34 @@ fn split_parent(path: &str) -> Option<(&str, &str)> {
     Some((parent, name))
 }
 
+/// Resolve `path` against the absolute working directory `base` into a canonical absolute path.
+/// An absolute `path` (leading `/`) ignores `base`; a relative one is taken from `base`. `.` and
+/// `..` are folded away (`..` at the root is a no-op), and empty components (from `//`) are dropped.
+pub fn normalize_path(base: &str, path: &str) -> String {
+    let mut stack: Vec<&str> = Vec::new();
+    if !path.starts_with('/') {
+        // Relative: start from the base directory's components.
+        stack.extend(base.split('/').filter(|c| !c.is_empty()));
+    }
+    for comp in path.split('/').filter(|c| !c.is_empty()) {
+        match comp {
+            "." => {}
+            ".." => {
+                stack.pop();
+            }
+            c => stack.push(c),
+        }
+    }
+    let mut out = String::from("/");
+    for (i, c) in stack.iter().enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        out.push_str(c);
+    }
+    out
+}
+
 impl Ramfs {
     /// A fresh filesystem with an empty root directory.
     pub fn new() -> Self {
@@ -420,7 +448,21 @@ pub fn restore(entries: &[(String, Option<Vec<u8>>)]) {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_parent, FileKind, FsError, Ramfs};
+    use super::{normalize_path, split_parent, FileKind, FsError, Ramfs};
+
+    #[test_case]
+    fn normalize_path_cases() {
+        assert_eq!(normalize_path("/", "foo"), "/foo");
+        assert_eq!(normalize_path("/a/b", "c"), "/a/b/c");
+        assert_eq!(normalize_path("/a/b", "../c"), "/a/c");
+        assert_eq!(normalize_path("/a/b", "/x/y"), "/x/y"); // absolute ignores base
+        assert_eq!(normalize_path("/a", ".."), "/");
+        assert_eq!(normalize_path("/", ".."), "/"); // can't climb above root
+        assert_eq!(normalize_path("/a/b", "."), "/a/b");
+        assert_eq!(normalize_path("/a//b", "c"), "/a/b/c"); // empty components dropped
+        assert_eq!(normalize_path("/a/b/c", "../../x"), "/a/x");
+        assert_eq!(normalize_path("/tmp", ""), "/tmp"); // empty path stays put
+    }
 
     #[test_case]
     fn split_parent_cases() {

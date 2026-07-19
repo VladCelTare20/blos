@@ -7,8 +7,8 @@
 #![no_main]
 
 use rt::{
-    args, close, dup, dup2, entry, open, pipe, print, println, read_line, spawn_args, wait,
-    O_APPEND, O_CREATE, O_READ, O_TRUNC, O_WRITE,
+    args, chdir, close, dup, dup2, entry, getcwd, open, pipe, print, println, read_line,
+    spawn_args, wait, O_APPEND, O_CREATE, O_READ, O_TRUNC, O_WRITE,
 };
 
 const MAX_STAGES: usize = 8;
@@ -40,7 +40,23 @@ fn main() -> u64 {
         }
         if cmd == "help" {
             println!("  pipelines: cmd1 | cmd2 | ...    redirection: > file, >> file, < file");
-            println!("  built-ins: help, exit");
+            println!("  built-ins: cd [dir], pwd, help, exit");
+            continue;
+        }
+        // `cd` and `pwd` are built-ins: they must run in the shell itself, since they change (or
+        // report) *its* working directory — which the programs it launches then inherit.
+        if cmd == "pwd" {
+            let mut buf = [0u8; 320];
+            let n = getcwd(&mut buf);
+            println!("{}", core::str::from_utf8(&buf[..n]).unwrap_or("/"));
+            continue;
+        }
+        if cmd == "cd" || cmd.starts_with("cd ") {
+            let target = cmd[2..].trim();
+            let target = if target.is_empty() { "/" } else { target };
+            if !chdir(target) {
+                println!("cd: {target}: no such directory");
+            }
             continue;
         }
         let code = run_pipeline(cmd);

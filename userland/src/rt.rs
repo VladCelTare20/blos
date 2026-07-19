@@ -43,6 +43,8 @@ pub const SYS_SYNC: u64 = 28;
 pub const SYS_SHA256: u64 = 29;
 pub const SYS_MKDIR: u64 = 30;
 pub const SYS_UNLINK: u64 = 31;
+pub const SYS_CHDIR: u64 = 32;
+pub const SYS_GETCWD: u64 = 33;
 
 // `open` flags.
 pub const O_READ: u64 = 1;
@@ -174,6 +176,17 @@ pub fn mkdir(path: &str) -> bool {
 /// Remove the file or empty directory at `path`; returns whether it was removed.
 pub fn unlink(path: &str) -> bool {
     syscall(SYS_UNLINK, path.as_ptr() as u64, path.len() as u64, 0, 0) != u64::MAX
+}
+
+/// Change the working directory to `path` (relative paths resolve against the current one); returns
+/// whether it succeeded (it fails if `path` is not an existing directory).
+pub fn chdir(path: &str) -> bool {
+    syscall(SYS_CHDIR, path.as_ptr() as u64, path.len() as u64, 0, 0) != u64::MAX
+}
+
+/// Write the absolute working directory into `buf`; returns its length (0 if it doesn't fit).
+pub fn getcwd(buf: &mut [u8]) -> usize {
+    syscall(SYS_GETCWD, buf.as_mut_ptr() as u64, buf.len() as u64, 0, 0) as usize
 }
 
 /// Join a directory and a single name into `"<dir>/<name>"`, written into `buf` — a no-alloc path

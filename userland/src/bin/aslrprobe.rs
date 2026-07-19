@@ -15,7 +15,8 @@ fn marker() {
 }
 
 fn main() -> u64 {
-    let addr = marker as usize as u64;
+    // Cast the function item to a raw pointer first (a direct fn→int cast is a clippy lint).
+    let addr = marker as *const () as u64;
     let path = arg(1).unwrap_or("/tmp/aslr");
     let mut buf = [0u8; 16];
     let n = fmt_hex(addr, &mut buf);

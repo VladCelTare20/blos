@@ -106,6 +106,13 @@ impl Shell {
         if line.is_empty() {
             return;
         }
+        // A line using shell metacharacters — `|` pipelines, `<`/`>`/`>>` redirection — is handed to
+        // `/bin/sh`, which parses full pipelines and wires the stages together. (`sh -c` rejoins the
+        // rest of argv, so passing the words through works.)
+        if line.contains(['|', '<', '>']) {
+            self.cmd_run("/bin/sh", &alloc::format!("sh -c {line}"));
+            return;
+        }
         let (command, args) = match line.split_once(|c: char| c.is_whitespace()) {
             Some((c, a)) => (c, a.trim()),
             None => (line, ""),

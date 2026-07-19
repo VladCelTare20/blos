@@ -845,10 +845,12 @@ fn hid_to_scancode(usage: u8) -> Option<u8> {
         0x2E => Some(0x0D), // =
         0x2F => Some(0x1A), // [
         0x30 => Some(0x1B), // ]
+        0x31 => Some(0x2B), // \  (Shift → | , so pipelines work over USB)
         0x33 => Some(0x27), // ;
         0x34 => Some(0x28), // '
-        0x36 => Some(0x33), // ,
-        0x37 => Some(0x34), // .
+        0x35 => Some(0x29), // `  (Shift → ~)
+        0x36 => Some(0x33), // ,  (Shift → <)
+        0x37 => Some(0x34), // .  (Shift → >)
         0x38 => Some(0x35), // /
         _ => None,
     }

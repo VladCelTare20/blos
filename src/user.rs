@@ -566,6 +566,8 @@ pub(crate) fn linux_execve(frame: &mut TrapFrame, path_ptr: u64, argv_ptr: u64, 
         .0
         .start_address()
         .as_u64();
+    // Descriptors marked close-on-exec must not survive into the new image.
+    crate::linux::vfs_close_cloexec(pid);
     // Adopt the new image on this thread, atomically w.r.t. preemption: load its CR3, tell the
     // scheduler to reload *that* on future switches, restart the program break, and drop the TLS
     // pointer (the new image sets its own via arch_prctl).

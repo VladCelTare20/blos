@@ -174,6 +174,11 @@ pub fn reset_for_exec(pid: u64, brk: u64) {
     set_brk_base(pid, brk);
 }
 
+/// Close `pid`'s `O_CLOEXEC` descriptors — called by `execve` (see [`crate::user::linux_execve`]).
+pub(crate) fn vfs_close_cloexec(pid: u64) {
+    vfs::close_cloexec(pid);
+}
+
 // Per-process program break and the next mmap hint (both simple bump models for now).
 static BRK: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 static MMAP_NEXT: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
@@ -233,7 +238,7 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_MKDIRAT => vfs::mkdirat(pid, a0 as i64, a1),
         SYS_UNLINKAT => vfs::unlinkat(pid, a0 as i64, a1, a2 as u32),
         SYS_READLINKAT => vfs::readlinkat(pid, a0 as i64, a1, a2, a3),
-        SYS_PIPE2 => vfs::pipe2(pid, a0),
+        SYS_PIPE2 => vfs::pipe2(pid, a0, a1 as u32),
         // legacy non-`*at` file syscalls → the *at forms with AT_FDCWD
         SYS_OPEN => vfs::openat(pid, AT_FDCWD_C, a0, a1 as u32, a2 as u32),
         SYS_STAT | SYS_LSTAT => vfs::newfstatat(pid, AT_FDCWD_C, a0, a1, 0),
@@ -242,7 +247,7 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_RMDIR => vfs::unlinkat(pid, AT_FDCWD_C, a0, 0x200), // AT_REMOVEDIR
         SYS_UNLINK => vfs::unlinkat(pid, AT_FDCWD_C, a0, 0),
         SYS_DUP2 => vfs::dup3(pid, a0, a1, 0),
-        SYS_PIPE => vfs::pipe2(pid, a0),
+        SYS_PIPE => vfs::pipe2(pid, a0, 0),
         SYS_READLINK => vfs::readlinkat(pid, AT_FDCWD_C, a0, a1, a2),
         // a program killing itself (e.g. abort → tgkill SIGABRT) terminates it (128 + signo).
         SYS_KILL | SYS_TKILL => user::terminate(128 + (a1 & 0x7f)),

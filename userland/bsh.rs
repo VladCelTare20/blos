@@ -42,6 +42,7 @@ unsafe fn sc4(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
 const SYS_OPENAT: u64 = 257;
 const SYS_DUP3: u64 = 292;
 const SYS_CLOSE: u64 = 3;
+const SYS_PIPE2: u64 = 293;
 const SYS_FORK: u64 = 57;
 const SYS_EXECVE: u64 = 59;
 const SYS_WAIT4: u64 = 61;
@@ -67,6 +68,15 @@ fn dup2(old: i64, new: i64) {
 }
 fn close(fd: i64) {
     unsafe { sc1(SYS_CLOSE, fd as u64) };
+}
+fn pipe() -> Option<(i64, i64)> {
+    let mut fds = [0i32; 2];
+    let r = unsafe { sc3(SYS_PIPE2, fds.as_mut_ptr() as u64, 0, 0) } as i64;
+    if r < 0 {
+        None
+    } else {
+        Some((fds[0] as i64, fds[1] as i64))
+    }
 }
 
 fn cstr(s: &str) -> Vec<u8> {
@@ -105,26 +115,28 @@ struct Command {
 }
 
 /// Tokenize a line, honoring simple double quotes, and split off `<`, `>`, `>>` redirections.
-fn parse(line: &str) -> Option<Command> {
-    let toks = tokenize(line);
-    if toks.is_empty() {
-        return None;
-    }
-    let mut cmd = Command::default();
-    let mut it = toks.into_iter();
+/// Parse a line into a pipeline of commands (split on `|`). Empty on a blank/comment line.
+fn parse(line: &str) -> Vec<Command> {
+    let mut pipeline = Vec::new();
+    let mut cur = Command::default();
+    let mut it = tokenize(line).into_iter();
     while let Some(t) = it.next() {
         match t.as_str() {
-            "<" => cmd.stdin = it.next(),
-            ">" => cmd.stdout = it.next().map(|p| (p, false)),
-            ">>" => cmd.stdout = it.next().map(|p| (p, true)),
-            _ => cmd.argv.push(t),
+            "|" => {
+                if !cur.argv.is_empty() {
+                    pipeline.push(std::mem::take(&mut cur));
+                }
+            }
+            "<" => cur.stdin = it.next(),
+            ">" => cur.stdout = it.next().map(|p| (p, false)),
+            ">>" => cur.stdout = it.next().map(|p| (p, true)),
+            _ => cur.argv.push(t),
         }
     }
-    if cmd.argv.is_empty() {
-        None
-    } else {
-        Some(cmd)
+    if !cur.argv.is_empty() {
+        pipeline.push(cur);
     }
+    pipeline
 }
 
 fn tokenize(line: &str) -> Vec<String> {
@@ -145,8 +157,8 @@ fn tokenize(line: &str) -> Vec<String> {
                     has = false;
                 }
             }
-            // Split redirection operators even when glued to a word.
-            '<' | '>' if !in_quote => {
+            // Split redirection / pipe operators even when glued to a word.
+            '<' | '>' | '|' if !in_quote => {
                 if has {
                     toks.push(std::mem::take(&mut cur));
                     has = false;
@@ -186,51 +198,107 @@ fn resolve(cmd: &str) -> Option<String> {
     None
 }
 
-fn run_external(cmd: &Command) -> i32 {
-    let Some(path) = resolve(&cmd.argv[0]) else {
-        eprintln!("bsh: {}: command not found", cmd.argv[0]);
-        return 127;
-    };
-    let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
+/// Apply a command's own `<`/`>`/`>>` redirections in the (already forked) child, then never
+/// return: `execve` the resolved program, or exit non-zero if that fails.
+fn exec_child(cmd: &Command, path: &str, envp: &[String]) -> ! {
+    if let Some(inp) = &cmd.stdin {
+        let fd = open(inp, 0, 0); // O_RDONLY
+        if fd < 0 {
+            eprintln!("bsh: {inp}: cannot open");
+            child_exit(1);
+        }
+        dup2(fd, 0);
+        close(fd);
+    }
+    if let Some((out, append)) = &cmd.stdout {
+        let flags = 1 | 0o100 | if *append { 0o2000 } else { 0o1000 }; // O_WRONLY|O_CREAT|(APPEND|TRUNC)
+        let fd = open(out, flags, 0o644);
+        if fd < 0 {
+            eprintln!("bsh: {out}: cannot open");
+            child_exit(1);
+        }
+        dup2(fd, 1);
+        close(fd);
+    }
+    execve(path, &cmd.argv, envp);
+    eprintln!("bsh: {}: exec failed", cmd.argv[0]);
+    child_exit(126);
+}
 
+/// Run a pipeline `c0 | c1 | ... | cn`: fork each stage, wiring each stage's stdout to the next
+/// stage's stdin through a pipe. Returns the last stage's exit status.
+fn run_pipeline(cmds: &[Command]) -> i32 {
+    let envp: Vec<String> = std::env::vars().map(|(k, v)| format!("{k}={v}")).collect();
     let _ = io::stdout().flush();
-    let pid = fork();
-    if pid == 0 {
-        // Child: apply redirections, then exec.
-        if let Some(inp) = &cmd.stdin {
-            let fd = open(inp, 0, 0); // O_RDONLY
-            if fd < 0 {
-                eprintln!("bsh: {inp}: cannot open");
-                child_exit(1);
+
+    let mut pids: Vec<i64> = Vec::with_capacity(cmds.len());
+    let mut prev_read: i64 = -1; // read end feeding the current stage's stdin
+
+    for (i, cmd) in cmds.iter().enumerate() {
+        let last = i == cmds.len() - 1;
+        // A pipe to the next stage (unless this is the last stage).
+        let (next_read, next_write) = if last {
+            (-1, -1)
+        } else {
+            match pipe() {
+                Some(p) => p,
+                None => {
+                    eprintln!("bsh: pipe failed");
+                    return 1;
+                }
             }
-            dup2(fd, 0);
-            close(fd);
-        }
-        if let Some((out, append)) = &cmd.stdout {
-            // O_WRONLY|O_CREAT | (O_APPEND or O_TRUNC)
-            let flags = 1 | 0o100 | if *append { 0o2000 } else { 0o1000 };
-            let fd = open(out, flags, 0o644);
-            if fd < 0 {
-                eprintln!("bsh: {out}: cannot open");
-                child_exit(1);
+        };
+
+        let path = resolve(&cmd.argv[0]);
+        let pid = fork();
+        if pid == 0 {
+            // Child: wire stdin from the previous pipe, stdout to the next pipe.
+            if prev_read >= 0 {
+                dup2(prev_read, 0);
+                close(prev_read);
             }
-            dup2(fd, 1);
-            close(fd);
+            if !last {
+                close(next_read); // the read end belongs to the next stage
+                dup2(next_write, 1);
+                close(next_write);
+            }
+            match &path {
+                Some(p) => exec_child(cmd, p, &envp),
+                None => {
+                    eprintln!("bsh: {}: command not found", cmd.argv[0]);
+                    child_exit(127);
+                }
+            }
         }
-        execve(&path, &cmd.argv, &envp);
-        eprintln!("bsh: {}: exec failed", cmd.argv[0]);
-        child_exit(126);
+        if pid < 0 {
+            eprintln!("bsh: fork failed");
+            return 1;
+        }
+        pids.push(pid);
+
+        // Parent: close the ends it no longer needs, and carry the next read end forward.
+        if prev_read >= 0 {
+            close(prev_read);
+        }
+        if !last {
+            close(next_write);
+            prev_read = next_read;
+        }
     }
-    if pid < 0 {
-        eprintln!("bsh: fork failed");
-        return 1;
-    }
+
+    // Wait for every stage; the pipeline's status is the last stage's.
     let mut status = 0i32;
-    let w = wait4(pid, &mut status);
-    if w < 0 {
-        return 1;
+    let mut last_code = 0;
+    for (i, &pid) in pids.iter().enumerate() {
+        let mut s = 0i32;
+        if wait4(pid, &mut s) >= 0 {
+            status = s;
+        }
+        if i == pids.len() - 1 {
+            last_code = (status >> 8) & 0xff;
+        }
     }
-    (status >> 8) & 0xff
+    last_code
 }
 
 /// Returns `Some(exit_code)` to terminate the shell, `None` to keep looping.
@@ -293,13 +361,20 @@ fn main() {
             Ok(_) => {}
             Err(_) => break,
         }
-        let Some(cmd) = parse(&line) else { continue };
-        if let Some(exit_code) = run_builtin(&cmd) {
-            if let Some(code) = exit_code {
-                std::process::exit(code);
-            }
+        let cmds = parse(&line);
+        if cmds.is_empty() {
             continue;
         }
-        run_external(&cmd);
+        // A lone builtin runs in-process (so `cd`/`export` affect the shell); a builtin inside a
+        // pipeline would need a subshell, which we don't do — it just runs as an external there.
+        if cmds.len() == 1 {
+            if let Some(exit_code) = run_builtin(&cmds[0]) {
+                if let Some(code) = exit_code {
+                    std::process::exit(code);
+                }
+                continue;
+            }
+        }
+        run_pipeline(&cmds);
     }
 }

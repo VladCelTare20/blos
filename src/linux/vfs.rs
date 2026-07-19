@@ -9,9 +9,11 @@
 
 use crate::fs::{self, FileKind};
 use crate::user;
-use alloc::collections::BTreeMap;
+use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use spin::Mutex;
 
 // errno values (returned as -errno).
@@ -25,6 +27,8 @@ const EEXIST: i64 = 17;
 const ENOSYS: i64 = 38;
 const ESPIPE: i64 = 29;
 const ERANGE: i64 = 34;
+const EFAULT: i64 = 14;
+const EPIPE: i64 = 32;
 
 const AT_FDCWD: i64 = -100;
 
@@ -58,6 +62,52 @@ enum Obj {
     Null,
     Zero,
     Random,
+    /// The read / write end of an anonymous pipe (`pipe2`). The end wrappers refcount how many file
+    /// descriptors hold each end, so the reader sees EOF when the last writer closes and the writer
+    /// sees `EPIPE` when the last reader closes — the standard pipe semantics that make shell
+    /// pipelines (`a | b`) work.
+    PipeRead(ReadEnd),
+    PipeWrite(WriteEnd),
+}
+
+/// The shared state of an anonymous pipe: a byte queue plus a count of how many fds hold each end.
+struct Pipe {
+    buf: Mutex<VecDeque<u8>>,
+    readers: AtomicUsize,
+    writers: AtomicUsize,
+}
+
+/// Largest amount a pipe buffers before a writer blocks (Linux's default is 64 KiB).
+const PIPE_CAPACITY: usize = 64 * 1024;
+
+/// A held **read** end of a pipe. `Clone`/`Drop` keep `Pipe::readers` exactly equal to the number
+/// of live read fds — across `dup`, `fork` (the fd table is cloned) and `close` (the entry is
+/// dropped) — with no manual bookkeeping at those sites.
+struct ReadEnd(Arc<Pipe>);
+impl Clone for ReadEnd {
+    fn clone(&self) -> Self {
+        self.0.readers.fetch_add(1, Ordering::SeqCst);
+        ReadEnd(self.0.clone())
+    }
+}
+impl Drop for ReadEnd {
+    fn drop(&mut self) {
+        self.0.readers.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// A held **write** end of a pipe (mirror of [`ReadEnd`] for `Pipe::writers`).
+struct WriteEnd(Arc<Pipe>);
+impl Clone for WriteEnd {
+    fn clone(&self) -> Self {
+        self.0.writers.fetch_add(1, Ordering::SeqCst);
+        WriteEnd(self.0.clone())
+    }
+}
+impl Drop for WriteEnd {
+    fn drop(&mut self) {
+        self.0.writers.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 #[derive(Clone)]
@@ -308,15 +358,26 @@ pub fn openat(pid: u64, dirfd: i64, pathptr: u64, flags: u32, _mode: u32) -> u64
 
 /// `read(fd, buf, count)`.
 pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
-    // Reading the console (stdin) blocks until a line is typed, cooperatively yielding while it
-    // waits — so it must run *without* the table lock held (which is taken interrupts-off). Peek
-    // the object kind first, then release the lock before the potential block.
-    match with_table(pid, |t| {
-        t.map.get(&(fd as i32)).map(|e| matches!(e.obj, Obj::Stdin))
-    }) {
+    // The console (stdin) and pipe reads block, cooperatively yielding while they wait — so they
+    // must run *without* the table lock held (it is taken interrupts-off). Peek the object kind
+    // first, releasing the lock before any potential block.
+    enum RKind {
+        Stdin,
+        Pipe(Arc<Pipe>),
+        Other,
+    }
+    let kind = with_table(pid, |t| {
+        t.map.get(&(fd as i32)).map(|e| match &e.obj {
+            Obj::Stdin => RKind::Stdin,
+            Obj::PipeRead(r) => RKind::Pipe(r.0.clone()),
+            _ => RKind::Other,
+        })
+    });
+    match kind {
         None => return (-EBADF) as u64,
-        Some(true) => return console_read(buf, count),
-        Some(false) => {}
+        Some(RKind::Stdin) => return console_read(buf, count),
+        Some(RKind::Pipe(p)) => return pipe_read(&p, buf, count),
+        Some(RKind::Other) => {}
     }
     let Some(dst) = user::user_bytes_mut(buf, count) else {
         return (-EINVAL) as u64;
@@ -326,8 +387,9 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
             return (-EBADF) as u64;
         };
         match &mut e.obj {
-            // Handled above (blocking console read); unreachable here.
-            Obj::Stdin => 0,
+            // Handled above (blocking console/pipe read); unreachable here.
+            Obj::Stdin | Obj::PipeRead(_) => 0,
+            Obj::PipeWrite(_) => (-EBADF) as u64,
             Obj::Null => 0,
             Obj::Zero => {
                 dst.fill(0);
@@ -357,6 +419,18 @@ pub fn read(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
 
 /// `write(fd, buf, count)`.
 pub fn write(pid: u64, fd: u64, buf: u64, count: u64) -> u64 {
+    // A pipe write can block (buffer full), so — like the pipe read — peek and release the table
+    // lock before the potential block.
+    let pipe = with_table(pid, |t| match t.map.get(&(fd as i32)).map(|e| &e.obj) {
+        Some(Obj::PipeWrite(w)) => Some(Some(w.0.clone())),
+        Some(_) => Some(None),
+        None => None,
+    });
+    match pipe {
+        None => return (-EBADF) as u64,
+        Some(Some(p)) => return pipe_write(&p, buf, count),
+        Some(None) => {}
+    }
     let Some(data) = user::user_bytes(buf, count) else {
         return (-EINVAL) as u64;
     };
@@ -454,6 +528,7 @@ enum StatKind {
     Reg,
     Dir,
     Char,
+    Fifo,
 }
 
 /// Write a Linux `struct stat` (x86-64, 144 bytes) for `(kind, size)` to `statbuf`.
@@ -462,6 +537,7 @@ fn write_stat(statbuf: u64, kind: StatKind, size: usize) -> u64 {
         StatKind::Reg => 0o100644,
         StatKind::Dir => 0o040755,
         StatKind::Char => 0o020666,
+        StatKind::Fifo => 0o010644, // S_IFIFO
     };
     let mut buf = [0u8; 144];
     put64(&mut buf, 0, 1); // st_dev
@@ -482,6 +558,7 @@ fn obj_stat(obj: &Obj) -> (StatKind, usize) {
     match obj {
         Obj::Dir { .. } => (StatKind::Dir, 0),
         Obj::File { path, .. } => (StatKind::Reg, fs::stat(path).map(|m| m.size).unwrap_or(0)),
+        Obj::PipeRead(_) | Obj::PipeWrite(_) => (StatKind::Fifo, 0),
         _ => (StatKind::Char, 0),
     }
 }
@@ -708,7 +785,100 @@ pub fn readlinkat(_pid: u64, _dirfd: i64, _pathptr: u64, _buf: u64, _size: u64) 
     (-EINVAL) as u64
 }
 
-/// `pipe2` — pipes arrive with the shell/TTY work (P4); decline for now.
-pub fn pipe2(_pid: u64, _fds: u64) -> u64 {
-    (-ENOSYS) as u64
+/// `pipe2(fds, flags)` — create an anonymous pipe and return its two fds in `fds` (`fds[0]` = read
+/// end, `fds[1]` = write end). `O_CLOEXEC` is honored; other flags (e.g. `O_NONBLOCK`) are ignored
+/// for now. This is what makes shell pipelines (`a | b`) work.
+pub fn pipe2(pid: u64, fds: u64, flags: u32) -> u64 {
+    let cloexec = flags & O_CLOEXEC != 0;
+    let pipe = Arc::new(Pipe {
+        buf: Mutex::new(VecDeque::new()),
+        readers: AtomicUsize::new(1),
+        writers: AtomicUsize::new(1),
+    });
+    let (rfd, wfd) = with_table(pid, |t| {
+        let r = t.alloc(Obj::PipeRead(ReadEnd(pipe.clone())), cloexec);
+        let w = t.alloc(Obj::PipeWrite(WriteEnd(pipe.clone())), cloexec);
+        (r, w)
+    });
+    let mut buf = [0u8; 8];
+    buf[0..4].copy_from_slice(&rfd.to_le_bytes());
+    buf[4..8].copy_from_slice(&wfd.to_le_bytes());
+    if user::write_user(fds, &buf) {
+        0
+    } else {
+        (-EFAULT) as u64
+    }
+}
+
+/// Read from a pipe's read end. Blocks (cooperatively) while the buffer is empty and at least one
+/// writer remains; returns 0 (EOF) once the last writer has closed.
+fn pipe_read(pipe: &Arc<Pipe>, buf: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    loop {
+        let (avail, writers) = x86_64::instructions::interrupts::without_interrupts(|| {
+            (pipe.buf.lock().len(), pipe.writers.load(Ordering::SeqCst))
+        });
+        if avail > 0 {
+            break;
+        }
+        if writers == 0 {
+            return 0; // EOF: every writer has closed
+        }
+        crate::sched::thread::yield_now();
+    }
+    let Some(dst) = user::user_bytes_mut(buf, count) else {
+        return (-EFAULT) as u64;
+    };
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut b = pipe.buf.lock();
+        let n = dst.len().min(b.len());
+        for (slot, byte) in dst.iter_mut().zip(b.drain(..n)) {
+            *slot = byte;
+        }
+        n as u64
+    })
+}
+
+/// Write to a pipe's write end. Blocks while the buffer is full; returns `-EPIPE` if every reader
+/// has closed (with no bytes yet written) — the standard broken-pipe error.
+fn pipe_write(pipe: &Arc<Pipe>, buf: u64, count: u64) -> u64 {
+    if count == 0 {
+        return 0;
+    }
+    let Some(src) = user::user_bytes(buf, count) else {
+        return (-EFAULT) as u64;
+    };
+    let mut written = 0usize;
+    while written < src.len() {
+        if pipe.readers.load(Ordering::SeqCst) == 0 {
+            return if written > 0 {
+                written as u64
+            } else {
+                (-EPIPE) as u64
+            };
+        }
+        let n = x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut b = pipe.buf.lock();
+            let space = PIPE_CAPACITY.saturating_sub(b.len());
+            let n = space.min(src.len() - written);
+            b.extend(src[written..written + n].iter().copied());
+            n
+        });
+        if n == 0 {
+            crate::sched::thread::yield_now(); // buffer full — let a reader drain it
+            continue;
+        }
+        written += n;
+    }
+    written as u64
+}
+
+/// Close every `O_CLOEXEC` descriptor for `pid` — called from `execve`, whose new image must not
+/// inherit fds marked close-on-exec (e.g. a shell's pipe ends it kept only for its own bookkeeping).
+pub fn close_cloexec(pid: u64) {
+    with_table(pid, |t| {
+        t.map.retain(|_, e| !e.cloexec);
+    });
 }

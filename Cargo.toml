@@ -348,3 +348,7 @@ panic = "abort"
 [profile.release]
 panic = "abort"
 lto = true
+
+[[test]]
+name = "linux_pipe"
+harness = false

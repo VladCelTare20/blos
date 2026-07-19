@@ -175,6 +175,23 @@ pub fn with_global<R>(
         .map(|m| f(&mut m.mapper, &mut m.frame_allocator, m.phys_offset))
 }
 
+/// Run `f` with a mapper over the **currently active** address space (from `CR3`) plus the global
+/// frame allocator and physical-memory offset. Use this to map pages into the *running process*
+/// during a syscall (`mmap`/`brk`) — unlike [`with_global`], whose mapper is the kernel's own L4.
+pub fn with_active_mapper<R>(
+    f: impl FnOnce(&mut OffsetPageTable, &mut BootInfoFrameAllocator, u64) -> R,
+) -> Option<R> {
+    with_global(|_kernel, fa, phys_offset| {
+        let (l4_frame, _) = Cr3::read();
+        // SAFETY: the active L4 table, reached through the physical-memory map; the global lock
+        // (held by `with_global`) serializes access, and the process is single-threaded.
+        let table =
+            unsafe { &mut *((phys_offset + l4_frame.start_address().as_u64()) as *mut PageTable) };
+        let mut active = unsafe { OffsetPageTable::new(table, VirtAddr::new(phys_offset)) };
+        f(&mut active, fa, phys_offset)
+    })
+}
+
 /// Identity-map a physical frame (`phys` → `phys`) as writable and executable — used to
 /// keep the AP trampoline reachable at its low physical address once paging turns on.
 pub fn identity_map(

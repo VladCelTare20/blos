@@ -503,6 +503,31 @@ impl Process {
         })
     }
 
+    /// Load a **static-PIE Linux ELF** into a fresh address space and mark it a Linux-personality
+    /// process (its `syscall`s route to the Linux ABI). `argv`/`envp` are its arguments/environment;
+    /// `path` becomes `AT_EXECFN`. See [`crate::linux::load`].
+    pub fn load_linux(
+        elf: &[u8],
+        argv: &[&str],
+        envp: &[&str],
+        path: &str,
+        fa: &mut impl FrameAllocator<Size4KiB>,
+        phys_offset: u64,
+    ) -> Option<Process> {
+        let mut address_space = AddressSpace::new(fa, phys_offset)?;
+        let (UserImage { entry, stack_top }, brk) = address_space.with_mapper(|mapper| {
+            crate::linux::load(elf, mapper, fa, phys_offset, argv, envp, path)
+        })?;
+        let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+        crate::linux::mark(pid, brk);
+        Some(Process {
+            pid,
+            address_space,
+            entry,
+            stack_top,
+        })
+    }
+
     /// Run the process in ring 3 in its own address space; return its `exit` code.
     ///
     /// Interrupts are disabled for the whole excursion so no preemption happens while CR3 points

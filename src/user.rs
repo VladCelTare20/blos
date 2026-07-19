@@ -871,7 +871,7 @@ fn sys_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> u64 {
 
 /// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
 /// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
-fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
+pub(crate) fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
     if len > MAX_SYSCALL_BUF {
         return None;
     }
@@ -891,7 +891,7 @@ fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
 }
 
 /// Mutable counterpart of [`user_bytes`], for syscalls that fill a user buffer.
-fn user_bytes_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
+pub(crate) fn user_bytes_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
     if len > MAX_SYSCALL_BUF {
         return None;
     }
@@ -1225,7 +1225,7 @@ pub const SECCOMP_EXIT_CODE: u64 = 159;
 /// Terminate the currently running userspace program with exit `code` and never return. In the
 /// synchronous (`run_at`) model it long-jumps back to the launcher; a preemptible thread records
 /// its result (globally, per-core, per-pid) and asks the scheduler to drop it.
-fn terminate(code: u64) -> ! {
+pub(crate) fn terminate(code: u64) -> ! {
     EXIT_CODE.store(code, Ordering::SeqCst);
     let depth = NEST_DEPTH.load(Ordering::SeqCst);
     if depth > 0 {
@@ -1240,6 +1240,7 @@ fn terminate(code: u64) -> ! {
         crate::net::socket::close_owned_by(pid);
         crate::fd::exit_process(pid);
         crate::env::exit_process(pid);
+        crate::linux::exit_process(pid);
         proc_set_exit(pid, code);
     }
     crate::sched::thread::exit();
@@ -1263,6 +1264,17 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         let pid = crate::sched::thread::current_user_pid();
         if pid != 0 && !crate::env::syscall_allowed(pid, frame.rax) {
             terminate(SECCOMP_EXIT_CODE);
+        }
+    }
+    // Linux personality: a process loaded from a Linux ELF carries Linux syscall numbers on the same
+    // `syscall` instruction; route it to the Linux ABI. The `any` gate keeps native processes free.
+    if crate::linux::any() {
+        let pid = crate::sched::thread::current_user_pid();
+        if pid != 0 && crate::linux::is_linux(pid) {
+            frame.rax = crate::linux::dispatch(
+                frame.rax, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            );
+            return;
         }
     }
     let ret = match frame.rax {
@@ -1402,7 +1414,7 @@ pub fn run(image: &UserImage) -> u64 {
 /// and writable. `phys_offset` reaches the frames to zero them.
 /// Map `pages` fresh, zeroed, user-accessible pages at `base` with the given protection `flags`
 /// (which must include PRESENT | USER_ACCESSIBLE). Pages already mapped are left as-is.
-fn map_user_range(
+pub(crate) fn map_user_range(
     mapper: &mut OffsetPageTable,
     fa: &mut impl FrameAllocator<Size4KiB>,
     phys_offset: u64,
@@ -1434,13 +1446,13 @@ fn map_user_range(
     }
 }
 
-fn rd_u16(b: &[u8], o: usize) -> u16 {
+pub(crate) fn rd_u16(b: &[u8], o: usize) -> u16 {
     u16::from_le_bytes([b[o], b[o + 1]])
 }
-fn rd_u32(b: &[u8], o: usize) -> u32 {
+pub(crate) fn rd_u32(b: &[u8], o: usize) -> u32 {
     u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
 }
-fn rd_u64(b: &[u8], o: usize) -> u64 {
+pub(crate) fn rd_u64(b: &[u8], o: usize) -> u64 {
     u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
 }
 
@@ -1716,7 +1728,7 @@ fn build_arg_stack(mapper: &mut OffsetPageTable, phys_offset: u64, args: &str) -
 /// Copy `src` into the process's address space at user address `vaddr`, page by page through the
 /// physical map — the target pages belong to `mapper`, which may not be the active CR3, so a direct
 /// write through `vaddr` could fault. The range must be mapped writable (it lies in the user stack).
-fn copy_to_user(mapper: &mut OffsetPageTable, phys_offset: u64, vaddr: u64, src: &[u8]) {
+pub(crate) fn copy_to_user(mapper: &mut OffsetPageTable, phys_offset: u64, vaddr: u64, src: &[u8]) {
     let mut copied = 0usize;
     while copied < src.len() {
         let va = vaddr + copied as u64;
@@ -1736,6 +1748,120 @@ fn copy_to_user(mapper: &mut OffsetPageTable, phys_offset: u64, vaddr: u64, src:
         }
         copied += n;
     }
+}
+
+/// The top of the user stack (used by the Linux loader).
+pub(crate) fn user_stack_top() -> u64 {
+    USER_STACK_TOP
+}
+
+/// Map the user stack range (writable, non-executable) — shared by the native and Linux loaders.
+pub(crate) fn map_user_stack(
+    mapper: &mut OffsetPageTable,
+    fa: &mut impl FrameAllocator<Size4KiB>,
+    phys_offset: u64,
+) {
+    let stack_base = USER_STACK_TOP - USER_STACK_PAGES * 0x1000;
+    let flags = PageTableFlags::PRESENT
+        | PageTableFlags::WRITABLE
+        | PageTableFlags::USER_ACCESSIBLE
+        | PageTableFlags::NO_EXECUTE;
+    map_user_range(mapper, fa, phys_offset, stack_base, USER_STACK_PAGES, flags);
+}
+
+/// Write `data` into user memory at `vaddr` in the **current** address space (a syscall runs under
+/// the calling process's CR3), validating the range is user-writable first. Returns success.
+pub(crate) fn write_user(vaddr: u64, data: &[u8]) -> bool {
+    match user_bytes_mut(vaddr, data.len() as u64) {
+        Some(dst) => {
+            dst.copy_from_slice(data);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Build a Linux/SysV initial process stack for a static-PIE binary: the argument + environment
+/// strings, an `AT_RANDOM` block and the executable path at the top, then the `auxv` (with
+/// `AT_RANDOM`/`AT_EXECFN`/`AT_NULL` appended), `envp`, `argv`, and `argc` — with the returned rsp
+/// (address of `argc`) 16-byte aligned exactly as `_start` expects. `auxv` holds the caller's
+/// entries (AT_PHDR/PHNUM/…); this adds the pointer-bearing ones once the string addresses are known.
+pub(crate) fn build_linux_stack(
+    mapper: &mut OffsetPageTable,
+    phys_offset: u64,
+    stack_top: u64,
+    argv: &[&str],
+    envp: &[&str],
+    auxv: &[(u64, u64)],
+    path: &str,
+) -> Option<u64> {
+    // Lay out the strings blob and remember each string's offset within it.
+    let mut strings: Vec<u8> = Vec::new();
+    let mut arg_off: Vec<usize> = Vec::new();
+    for a in argv {
+        arg_off.push(strings.len());
+        strings.extend_from_slice(a.as_bytes());
+        strings.push(0);
+    }
+    let mut env_off: Vec<usize> = Vec::new();
+    for e in envp {
+        env_off.push(strings.len());
+        strings.extend_from_slice(e.as_bytes());
+        strings.push(0);
+    }
+    let execfn_off = strings.len();
+    strings.extend_from_slice(path.as_bytes());
+    strings.push(0);
+    let random_off = strings.len();
+    // SAFETY: RDTSC is side-effect-free; 16 bytes of entropy for AT_RANDOM (canary + malloc seed).
+    let mut r = unsafe { core::arch::x86_64::_rdtsc() } ^ 0x9E37_79B9_7F4A_7C15;
+    for _ in 0..16 {
+        r ^= r << 13;
+        r ^= r >> 7;
+        r ^= r << 17;
+        strings.push(r as u8);
+    }
+
+    let s = strings.len() as u64;
+    let string_base = (stack_top - s) & !0xF;
+    let arg_addr = |o: usize| string_base + o as u64;
+
+    // The pointer/word section: argc, argv[]+NULL, envp[]+NULL, auxv[]+extras+AT_NULL.
+    let mut words: Vec<u64> = Vec::new();
+    words.push(argv.len() as u64);
+    for &o in &arg_off {
+        words.push(arg_addr(o));
+    }
+    words.push(0);
+    for &o in &env_off {
+        words.push(arg_addr(o));
+    }
+    words.push(0);
+    for &(t, v) in auxv {
+        words.push(t);
+        words.push(v);
+    }
+    words.push(25); // AT_RANDOM
+    words.push(arg_addr(random_off));
+    words.push(31); // AT_EXECFN
+    words.push(arg_addr(execfn_off));
+    words.push(0); // AT_NULL
+    words.push(0);
+
+    let a = (words.len() * 8) as u64;
+    let rsp = (string_base - a) & !0xF;
+
+    // Assemble the whole [rsp, stack_top) image and copy it in one shot.
+    let total = (stack_top - rsp) as usize;
+    let mut buf = alloc::vec![0u8; total];
+    // SAFETY: reinterpret the u64 words as little-endian bytes.
+    let words_bytes =
+        unsafe { core::slice::from_raw_parts(words.as_ptr() as *const u8, words.len() * 8) };
+    buf[..words_bytes.len()].copy_from_slice(words_bytes);
+    let str_off = (string_base - rsp) as usize;
+    buf[str_off..str_off + strings.len()].copy_from_slice(&strings);
+    copy_to_user(mapper, phys_offset, rsp, &buf);
+    Some(rsp)
 }
 
 /// The built-in demo: a static ELF at [`DEMO_LOAD_ADDR`] that greets from ring 3 and exits 0.

@@ -111,6 +111,12 @@ extern "x86-interrupt" fn page_fault_handler(
     // Otherwise: a fault in ring 3 (a userspace bug: W^X violation, wild pointer, …) kills that
     // process rather than the kernel; a fault in ring 0 is a real kernel bug → panic.
     if error_code.contains(PageFaultErrorCode::USER_MODE) {
+        crate::serial_println!(
+            "USER FAULT: cr2={:#x} rip={:#x} code={:?}",
+            cr2,
+            stack_frame.instruction_pointer.as_u64(),
+            error_code
+        );
         crate::user::on_user_fault();
     }
     panic!(

@@ -29,6 +29,7 @@ pub mod fd;
 pub mod fs;
 pub mod gdt;
 pub mod interrupts;
+pub mod linux;
 pub mod memory;
 pub mod net;
 pub mod pci;

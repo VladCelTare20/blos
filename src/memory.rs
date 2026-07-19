@@ -6,10 +6,23 @@
 //! us reach any page table frame by adding the offset to its physical address.
 
 use bootloader::bootinfo::{MemoryMap, MemoryRegionType};
+use core::sync::atomic::{AtomicU64, Ordering};
 use x86_64::structures::paging::{
     FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
 };
 use x86_64::{registers::control::Cr3, PhysAddr, VirtAddr};
+
+/// The physical-memory mapping offset, published here the moment [`init`] runs so that lock-free
+/// consumers (a page-table walk validating a user pointer) can translate physical frame addresses
+/// without taking the global memory-manager lock or even requiring [`install_global`]. Sentinel 0
+/// means "not yet initialized".
+static PHYS_OFFSET: AtomicU64 = AtomicU64::new(0);
+
+/// The physical-memory mapping offset, or 0 if [`init`] has not run. Adding this to a physical
+/// address yields a virtual address that reads that physical memory.
+pub fn phys_offset() -> u64 {
+    PHYS_OFFSET.load(Ordering::Relaxed)
+}
 
 /// Build an `OffsetPageTable` over the currently active level-4 table.
 ///
@@ -18,6 +31,7 @@ use x86_64::{registers::control::Cr3, PhysAddr, VirtAddr};
 /// `physical_memory_offset` and that this is called exactly once — aliasing the
 /// returned `&mut PageTable` would be undefined behaviour.
 pub unsafe fn init(physical_memory_offset: VirtAddr) -> OffsetPageTable<'static> {
+    PHYS_OFFSET.store(physical_memory_offset.as_u64(), Ordering::Relaxed);
     let level_4_table = active_level_4_table(physical_memory_offset);
     OffsetPageTable::new(level_4_table, physical_memory_offset)
 }

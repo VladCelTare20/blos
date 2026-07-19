@@ -104,6 +104,20 @@ fn syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
     ret
 }
 
+/// Issue a raw syscall with a caller-chosen number and four arguments, returning `rax`.
+///
+/// This is the unchecked ABI door — the pointer arguments are whatever the caller passes, valid or
+/// not. It exists so tests (a syscall fuzzer) can hand the kernel deliberately garbage numbers and
+/// pointers; ordinary programs use the typed wrappers below.
+///
+/// # Safety
+/// The kernel must remain robust to any inputs, but a wrongly-typed call can still corrupt *this*
+/// process's own state (e.g. a bogus `exit`), so callers must know what a given `n` will do.
+#[inline]
+pub unsafe fn raw_syscall(n: u64, a: u64, b: u64, c: u64, d: u64) -> u64 {
+    syscall(n, a, b, c, d)
+}
+
 /// Terminate the current process with `code`.
 pub fn exit(code: u64) -> ! {
     syscall(SYS_EXIT, code, 0, 0, 0);

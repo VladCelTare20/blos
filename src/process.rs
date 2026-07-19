@@ -236,6 +236,70 @@ pub fn cow_fault(cr2: VirtAddr) -> bool {
     .unwrap_or(false)
 }
 
+/// Verify that every page of `[start, start + len)` is mapped and user-accessible in the *current*
+/// address space (the process making a syscall), so the kernel can safely read — or, when `write`,
+/// write — that buffer while servicing the call.
+///
+/// This is the guard that turns a bad user pointer into a clean syscall error instead of a kernel
+/// crash. A syscall runs at CPL 0, so a fault on a user address it dereferences has the page-fault
+/// error code's `USER_MODE` bit *clear* and would fall through to a kernel `panic!`. By walking the
+/// active page tables (from `CR3`) up front, [`crate::user::user_bytes`] can reject an unmapped or
+/// kernel-only pointer before ever touching it. A copy-on-write page counts as writable: a kernel
+/// write to it faults with `PROTECTION_VIOLATION | CAUSED_BY_WRITE`, which [`cow_fault`] resolves
+/// transparently. The caller (`user_bytes`) has already confined `[start, start+len)` to the user
+/// address window and bounded `len`, so no overflow occurs here.
+pub fn user_range_mapped(start: u64, len: u64, write: bool) -> bool {
+    if len == 0 {
+        return true; // an empty slice dereferences nothing
+    }
+    let phys_offset = crate::memory::phys_offset();
+    if phys_offset == 0 {
+        return false; // paging not initialized — cannot vouch for any pointer
+    }
+    // The current address space's L4 table — the process making this syscall. Reading CR3 (not the
+    // global mapper) means the walk works from any context and needs no lock: a process is single
+    // threaded, so nothing else mutates its own page tables while it is in this syscall.
+    let (l4_frame, _) = Cr3::read();
+    let first_page = start / 4096;
+    let last_page = (start + len - 1) / 4096;
+    for page in first_page..=last_page {
+        let va = VirtAddr::new(page * 4096);
+        let idx = [
+            usize::from(va.p4_index()),
+            usize::from(va.p3_index()),
+            usize::from(va.p2_index()),
+            usize::from(va.p1_index()),
+        ];
+        let mut frame = l4_frame;
+        let mut mapped = false;
+        for (level, &i) in idx.iter().enumerate() {
+            // SAFETY: `frame` is a live table in the active address space, via the phys map.
+            let table =
+                unsafe { &*((phys_offset + frame.start_address().as_u64()) as *const PageTable) };
+            let e = &table[i];
+            let f = e.flags();
+            if !f.contains(PageTableFlags::PRESENT) {
+                break; // a gap anywhere on the walk ⇒ this page is unmapped
+            }
+            let is_leaf = level == 3 || f.contains(PageTableFlags::HUGE_PAGE);
+            if is_leaf {
+                // The leaf must be user-accessible (never let a syscall touch kernel memory on
+                // userspace's behalf) and, for a write, writable — or COW, which resolves on the
+                // write fault.
+                mapped = f.contains(PageTableFlags::USER_ACCESSIBLE)
+                    && (!write || f.contains(PageTableFlags::WRITABLE) || f.contains(COW));
+                break;
+            }
+            let Ok(next) = e.frame() else { break };
+            frame = next;
+        }
+        if !mapped {
+            return false;
+        }
+    }
+    true
+}
+
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 
 /// A process's private address space: a fresh L4 table sharing the kernel's mappings.

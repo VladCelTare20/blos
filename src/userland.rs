@@ -80,6 +80,8 @@ pub static WHOAMI: &[u8] = include_bytes!(env!("USERLAND_WHOAMI"));
 pub static LOGIN: &[u8] = include_bytes!(env!("USERLAND_LOGIN"));
 /// The `init` program: the first user process; keeps the login prompt running.
 pub static INIT: &[u8] = include_bytes!(env!("USERLAND_INIT"));
+/// `/bin/fuzz` — a syscall fuzzer / kernel-robustness self-test.
+pub static FUZZ: &[u8] = include_bytes!(env!("USERLAND_FUZZ"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -122,6 +124,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/whoami", WHOAMI),
     ("/bin/login", LOGIN),
     ("/bin/init", INIT),
+    ("/bin/fuzz", FUZZ),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

@@ -878,8 +878,14 @@ fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
     if ptr < USER_REGION_START || end > USER_REGION_END {
         return None;
     }
-    // SAFETY: the range is bounded and confined to mapped user pages of the current (process)
-    // address space; the borrow lives only for the duration of the syscall.
+    // The range is in the user window, but a page inside it may be unmapped — dereferencing that
+    // from a syscall (CPL 0) would panic the kernel, not fault the process. Confirm every page is
+    // actually mapped and user-readable first, so a bad pointer becomes a syscall error instead.
+    if !crate::process::user_range_mapped(ptr, len, false) {
+        return None;
+    }
+    // SAFETY: the range is bounded, confined to the user window, and now verified mapped +
+    // user-accessible in the current address space; the borrow lives only for this syscall.
     Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
 }
 
@@ -892,7 +898,14 @@ fn user_bytes_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
     if ptr < USER_REGION_START || end > USER_REGION_END {
         return None;
     }
-    // SAFETY: as `user_bytes`, and the caller holds the only reference for the syscall's span.
+    // As `user_bytes`, but the buffer is written: require every page mapped, user-accessible, and
+    // writable (a COW page counts — the write fault is resolved by `cow_fault`). A read-only or
+    // unmapped page is rejected here rather than faulting the kernel mid-write.
+    if !crate::process::user_range_mapped(ptr, len, true) {
+        return None;
+    }
+    // SAFETY: as `user_bytes`, verified writable, and the caller holds the only reference for the
+    // syscall's span.
     Some(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 

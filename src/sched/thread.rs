@@ -184,6 +184,9 @@ struct Slot {
     rsp: u64,
     _stack: Option<Box<[u8]>>,
     finished: bool,
+    /// Blocked (descheduled) until [`unblock`]: the scheduler skips it when picking, so a thread
+    /// waiting on an event (e.g. `wait` on a child) yields the CPU entirely instead of spinning.
+    blocked: bool,
     /// Weighted accumulated runtime; among fair threads the scheduler runs the lowest, and it
     /// breaks ties within the real-time/deadline classes so equal-rank threads share fairly.
     vruntime: u64,
@@ -223,12 +226,12 @@ struct Scheduler {
 }
 
 impl Scheduler {
-    /// Lowest vruntime among runnable (non-finished) threads — the fair-share baseline for
-    /// a newly spawned thread so it neither starves others nor is starved.
+    /// Lowest vruntime among runnable (non-finished, non-blocked) threads — the fair-share baseline
+    /// for a newly spawned thread so it neither starves others nor is starved.
     fn min_vruntime(&self) -> u64 {
         self.slots
             .iter()
-            .filter(|s| !s.finished)
+            .filter(|s| !s.finished && !s.blocked)
             .map(|s| s.vruntime)
             .min()
             .unwrap_or(0)
@@ -291,6 +294,7 @@ pub fn init_current() {
                 rsp: 0,
                 _stack: None,
                 finished: false,
+                blocked: false,
                 vruntime: 0,
                 weight: DEFAULT_WEIGHT,
                 class: SchedClass::Fair,
@@ -336,6 +340,7 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
             rsp,
             _stack: Some(stack),
             finished: false,
+            blocked: false,
             vruntime,
             weight: weight.max(1),
             class,
@@ -383,6 +388,7 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
             rsp,
             _stack: Some(stack),
             finished: false,
+            blocked: false,
             vruntime,
             weight: DEFAULT_WEIGHT,
             class: SchedClass::Fair,
@@ -404,6 +410,41 @@ pub fn current_user_pid() -> u64 {
             .as_ref()
             .map_or(0, |s| s.slots[s.current].pid)
     })
+}
+
+/// Block the calling thread: the scheduler will not pick it again until [`unblock`] is called with
+/// the `(core, slot)` handle this returns. The caller must `yield_now` immediately after — to
+/// switch off the CPU — and, on resuming, re-check its wait condition (a spurious wake is always
+/// possible). This is how a thread `wait`s for an event without spinning.
+pub fn block_current() -> (u8, usize) {
+    interrupts::without_interrupts(|| {
+        let apic = apic::local::id() as u8;
+        let slot = this_sched().lock().as_mut().map_or(0, |s| {
+            s.slots[s.current].blocked = true;
+            s.current
+        });
+        (apic, slot)
+    })
+}
+
+/// Wake a thread blocked via [`block_current`], by the handle it returned: clear its blocked flag
+/// and poke its core so the now-runnable thread is scheduled. Safe to call even if the thread has
+/// already woken — a spurious wake just makes it re-check its condition. (A blocked thread never
+/// migrates, so its handle stays valid until it wakes.)
+pub fn unblock((apic_id, slot): (u8, usize)) {
+    interrupts::without_interrupts(|| {
+        if let Some(s) = SCHED[apic_id as usize].lock().as_mut() {
+            if let Some(sl) = s.slots.get_mut(slot) {
+                sl.blocked = false;
+            }
+        }
+    });
+    // The core may be running something else, tickless-parked, or idling in the executor — poke it
+    // so it picks up the freshly runnable thread.
+    if apic_id as u32 != apic::local::id() {
+        apic::local::send_fixed_ipi(apic_id, crate::interrupts::WAKE_VECTOR);
+    }
+    crate::sched::runtime::wake_one_idle();
 }
 
 /// Spawn a preemptible **userspace** thread on the calling core: it runs the program at
@@ -532,7 +573,14 @@ fn move_thread(from: usize, to: usize) -> bool {
         let Some(j) = from_s.slots.iter().enumerate().position(|(i, sl)| {
             // Only kernel threads (kstack_top == 0) migrate: a userspace thread's RSP0 lives in
             // its origin core's TSS, so it stays put.
-            i != cur && i != releasing && !sl.finished && sl._stack.is_some() && sl.kstack_top == 0
+            // A blocked thread must not migrate: its wait handle names (core, slot), which a move
+            // would invalidate (the waker would clear the wrong slot → a lost wakeup).
+            i != cur
+                && i != releasing
+                && !sl.finished
+                && !sl.blocked
+                && sl._stack.is_some()
+                && sl.kstack_top == 0
         }) else {
             return false;
         };
@@ -549,6 +597,7 @@ fn move_thread(from: usize, to: usize) -> bool {
             rsp,
             _stack: stack,
             finished: false,
+            blocked: false,
             vruntime,
             weight,
             class,
@@ -592,7 +641,10 @@ pub fn runnable_count(apic_id: u8) -> usize {
             .lock()
             .as_ref()
             .map_or(usize::MAX, |s| {
-                s.slots.iter().filter(|sl| !sl.finished).count()
+                s.slots
+                    .iter()
+                    .filter(|sl| !sl.finished && !sl.blocked)
+                    .count()
             })
     })
 }
@@ -608,7 +660,7 @@ pub fn has_other_ready() -> bool {
             s.slots
                 .iter()
                 .enumerate()
-                .any(|(i, slot)| i != s.current && !slot.finished)
+                .any(|(i, slot)| i != s.current && !slot.finished && !slot.blocked)
         })
     })
 }
@@ -665,7 +717,7 @@ pub fn yield_now() {
                 let mut nxt = None;
                 let mut best = (u8::MAX, u64::MAX, u64::MAX);
                 for i in 0..n {
-                    if !s.slots[i].finished {
+                    if !s.slots[i].finished && !s.slots[i].blocked {
                         let key = s.slots[i].key();
                         if nxt.is_none() || key < best {
                             best = key;
@@ -757,7 +809,7 @@ pub fn exit() -> ! {
 #[cfg(test)]
 mod tests {
     use super::{has_other_ready, init_current, spawn, yield_now};
-    use core::sync::atomic::{AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     static A_RUNS: AtomicUsize = AtomicUsize::new(0);
     static B_RUNS: AtomicUsize = AtomicUsize::new(0);
@@ -925,5 +977,47 @@ mod tests {
             after > before,
             "context switches not counted ({before} → {after})"
         );
+    }
+
+    static B_HANDLE: spin::Mutex<Option<(u8, usize)>> = spin::Mutex::new(None);
+    static B_WOKEN: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn blocker() -> ! {
+        // Block ourselves, publish the handle, then yield off the CPU. Everything past the yield
+        // runs only after `unblock`.
+        let h = super::block_current();
+        *B_HANDLE.lock() = Some(h);
+        super::yield_now();
+        B_WOKEN.store(true, Ordering::SeqCst);
+        super::exit();
+    }
+
+    #[test_case]
+    fn blocked_thread_is_not_scheduled_until_unblocked() {
+        init_current();
+        spawn(blocker);
+        // Let the blocker run once so it blocks itself and publishes its handle.
+        let mut spins = 0;
+        while B_HANDLE.lock().is_none() {
+            yield_now();
+            spins += 1;
+            assert!(spins < 100_000, "blocker never ran");
+        }
+        // It is blocked: no amount of scheduling may run it until we unblock it.
+        for _ in 0..2000 {
+            yield_now();
+        }
+        assert!(
+            !B_WOKEN.load(Ordering::SeqCst),
+            "a blocked thread was scheduled before being unblocked"
+        );
+        // Unblock it; now it must run to completion.
+        super::unblock(B_HANDLE.lock().unwrap());
+        spins = 0;
+        while !B_WOKEN.load(Ordering::SeqCst) {
+            yield_now();
+            spins += 1;
+            assert!(spins < 100_000, "unblock did not wake the thread");
+        }
     }
 }

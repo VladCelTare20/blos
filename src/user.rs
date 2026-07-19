@@ -96,6 +96,10 @@ pub fn last_user_exit_on(apic_id: u8) -> u64 {
 struct ProcEntry {
     exit: Option<u64>,
     detached: bool,
+    /// A thread blocked in `wait` on this process, as a scheduler `(core, slot)` handle. Set while
+    /// a waiter is parked; the process's exit wakes it (see [`proc_set_exit`]). At most one waiter
+    /// (the spawn/wait model has one parent per child).
+    waiter: Option<(u8, usize)>,
 }
 
 lazy_static! {
@@ -126,23 +130,33 @@ fn proc_register(pid: u64, detached: bool) {
             ProcEntry {
                 exit: None,
                 detached,
+                waiter: None,
             },
         )
     });
 }
 
-/// Record process `pid`'s exit `code`. Upserts, so a process that was spawned directly (via the
-/// scheduler, without going through the launchers that pre-register it) still has its result
-/// recorded for a `wait`/poll — matching the old always-record array.
+/// Record process `pid`'s exit `code` and wake any thread blocked in `wait` on it. Upserts, so a
+/// process spawned directly through the scheduler (not via a pre-registering launcher) still has
+/// its result recorded for a `wait`/poll — matching the old always-record array.
 fn proc_set_exit(pid: u64, code: u64) {
-    with_table(|t| {
-        t.entry(pid)
+    // Record the exit and take out the waiter under the lock — atomically w.r.t. a waiter arming
+    // itself (both hold PROC_TABLE), so the wakeup is never lost. Wake it *after* releasing the
+    // lock (unblock touches the scheduler).
+    let waiter = with_table(|t| {
+        let entry = t
+            .entry(pid)
             .and_modify(|e| e.exit = Some(code))
             .or_insert(ProcEntry {
                 exit: Some(code),
                 detached: false,
+                waiter: None,
             });
+        entry.waiter.take()
     });
+    if let Some(handle) = waiter {
+        crate::sched::thread::unblock(handle);
+    }
 }
 
 /// Remove `pid` from the process table once its result has been collected, keeping the table
@@ -171,6 +185,40 @@ pub fn process_exit_code(pid: u64) -> Option<u64> {
 /// — a bounded value under churn is what distinguishes the reaped map from an ever-growing one.
 pub fn proc_table_len() -> usize {
     with_table(|t| t.len())
+}
+
+/// Block the calling thread until process `child_pid` exits, returning its exit code — or `None`
+/// if there is no such process (already reaped, or never existed). Real blocking: the thread is
+/// descheduled ([`crate::sched::thread::block_current`]) and the child's exit wakes it, rather than
+/// spinning. The check-and-block is atomic w.r.t. the child's exit (both take `PROC_TABLE`), so a
+/// child that exits just as its parent goes to sleep still delivers the wakeup.
+fn wait_for(child_pid: u64) -> Option<u64> {
+    enum Step {
+        Exited(u64),
+        Blocked,
+        Gone,
+    }
+    loop {
+        let step = with_table(|t| match t.get_mut(&child_pid) {
+            None => Step::Gone,
+            Some(e) => match e.exit {
+                Some(code) => Step::Exited(code),
+                None => {
+                    // Arm the wakeup and mark ourselves blocked, both under this lock, before we
+                    // release it — so the child's exit can't slip in between and be missed.
+                    e.waiter = Some(crate::sched::thread::block_current());
+                    Step::Blocked
+                }
+            },
+        });
+        match step {
+            Step::Exited(code) => return Some(code),
+            Step::Gone => return None,
+            // We are marked blocked; yield to switch off the CPU. Re-check on wake (spurious wakes
+            // are allowed): loop back and read the exit code.
+            Step::Blocked => crate::sched::thread::yield_now(),
+        }
+    }
 }
 
 /// Reclaim the address spaces of exited **orphan** processes — those launched to run on their own
@@ -662,16 +710,12 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
         proc_register(pid, false); // we wait for and collect this child below
         pid
     });
-    let code = loop {
-        if let Some(code) = process_exit_code(pid) {
-            break code;
-        }
-        crate::sched::thread::yield_now();
-    };
-    proc_reap(pid); // result collected — drop the table entry
-                    // The child is on this core, and `terminate` runs with interrupts off, so by the time we
-                    // observe its exit it has fully switched off the CPU — its address space is inactive and safe
-                    // to reclaim.
+    // Block until the child exits (it wakes us on exit), then collect + drop its table entry.
+    let code = wait_for(pid).unwrap_or(u64::MAX);
+    proc_reap(pid);
+    // The child ran on this core, and `terminate` runs with interrupts off, so by the time we
+    // observe its exit it has fully switched off the CPU — its address space is inactive and safe
+    // to reclaim.
     crate::memory::with_global(|_m, fa, phys| {
         // SAFETY: the child process has exited and its CR3 is no longer loaded on any core.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
@@ -694,15 +738,10 @@ fn sys_readline(buf_ptr: u64, buf_cap: u64) -> u64 {
 /// is cooperative: the caller yields the CPU so the child (and everything else) makes progress,
 /// re-checking each time it is rescheduled.
 fn sys_wait(pid: u64) -> u64 {
-    loop {
-        if let Some(code) = process_exit_code(pid) {
-            proc_reap(pid); // collected — drop the table entry
-                            // Collecting a child is the natural moment to reclaim exited orphan siblings.
-            reap_dead();
-            return code;
-        }
-        crate::sched::thread::yield_now();
-    }
+    let code = wait_for(pid).unwrap_or(u64::MAX);
+    proc_reap(pid); // collected — drop the table entry
+    reap_dead(); // and reclaim any exited orphan siblings while we're here
+    code
 }
 
 /// Pack an IPv4 address into a u64 (octet 0 in the low byte) for passing in a register.

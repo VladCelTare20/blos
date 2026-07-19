@@ -1104,7 +1104,8 @@ fn sys_screen_cursor(row: u64, col: u64) -> u64 {
 
 /// `screen_dims()` → the text screen size packed as `(rows << 32) | cols`.
 fn sys_screen_dims() -> u64 {
-    (crate::vga_buffer::SCREEN_ROWS as u64) << 32 | crate::vga_buffer::SCREEN_COLS as u64
+    let (rows, cols) = crate::vga_buffer::screen_dims();
+    (rows as u64) << 32 | cols as u64
 }
 
 /// `getuid()` → the calling process's user id (0 = root).

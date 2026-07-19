@@ -23,6 +23,11 @@ entry_point!(kernel_main, config = &blos::BOOT_CONFIG);
 /// physical-memory offset, memory regions, a linear framebuffer, and the ACPI RSDP address. We
 /// bring up interrupts, paging, and the heap, then hand the CPU to the async executor.
 fn kernel_main(boot_info: &'static mut BootInfo) -> ! {
+    // Install the framebuffer console first, so the boot banner and everything after render on
+    // screen. Take the framebuffer out of the boot info before downgrading to a shared reference.
+    if let Some(fb) = boot_info.framebuffer.take() {
+        blos::vga_buffer::init(fb);
+    }
     // Downgrade the exclusive handoff to a shared 'static reference: the frame allocator and ACPI
     // both borrow fields for the whole kernel lifetime, and nothing mutates the boot info.
     let boot_info: &'static BootInfo = boot_info;

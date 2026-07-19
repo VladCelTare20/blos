@@ -1,32 +1,27 @@
-//! VGA text-mode driver: a `Writer` over the 0xb8000 text buffer plus the
-//! `print!`/`println!` macros. All buffer accesses are volatile so the compiler
-//! never elides or reorders writes to memory-mapped I/O.
+//! Text console over the UEFI **linear framebuffer**.
+//!
+//! Under UEFI there is no legacy `0xb8000` VGA text buffer; the bootloader hands us a linear
+//! framebuffer (a grid of RGB pixels). This module renders a text console into it: an embedded 8×8
+//! bitmap font ([`font8x8`]) scaled up, a cursor, line wrapping, and hardware-fast scrolling by
+//! moving framebuffer memory. It keeps the historical `vga_buffer` name and public surface — the
+//! `print!`/`println!` macros, [`blit`]/[`set_cursor`]/[`clear_screen`]/[`backspace`], and the
+//! [`Color`]/[`ColorCode`] palette — so the shell, the full-screen editor, and every caller work
+//! unchanged. All rendering short-circuits until [`init`] installs a framebuffer (see [`ACTIVE`]),
+//! so early boot and the test kernels (which have no console) never touch video memory.
 
+use bootloader_api::info::{FrameBuffer, PixelFormat};
 use core::fmt;
 use core::sync::atomic::{AtomicBool, Ordering};
-use lazy_static::lazy_static;
 use spin::Mutex;
-use volatile::Volatile;
 use x86_64::instructions::interrupts;
 
-/// Whether a real, mapped text console is available. It is **false** during early UEFI boot: the
-/// bootloader hands us a linear framebuffer, not the legacy `0xb8000` text buffer (which is
-/// unmapped), so every rendering entry point below short-circuits until a console is brought up.
-/// Stage 2 replaces this driver with a framebuffer console and flips this on. Serial logging is
-/// independent and always works.
-static ACTIVE: AtomicBool = AtomicBool::new(false);
+/// Scale factor applied to the 8×8 font, so a glyph cell is `8 * SCALE` pixels square. On the
+/// typical 1280×800 framebuffer this yields an 80×50 character grid at a readable size.
+const SCALE: usize = 2;
+const GLYPH: usize = 8;
+const CELL: usize = GLYPH * SCALE;
 
-/// Enable or disable text-console rendering (see [`ACTIVE`]).
-pub fn set_active(on: bool) {
-    ACTIVE.store(on, Ordering::Relaxed);
-}
-
-#[inline]
-fn active() -> bool {
-    ACTIVE.load(Ordering::Relaxed)
-}
-
-/// The 16 VGA text-mode colors.
+/// The 16 classic text-mode colors (kept for source compatibility; mapped to RGB when rendering).
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -49,7 +44,31 @@ pub enum Color {
     White = 15,
 }
 
-/// A packed foreground/background attribute byte.
+impl Color {
+    /// The classic VGA palette entry for this color, as a `0x00RRGGBB` value.
+    const fn rgb(self) -> u32 {
+        match self {
+            Color::Black => 0x0000_0000,
+            Color::Blue => 0x0000_00AA,
+            Color::Green => 0x0000_AA00,
+            Color::Cyan => 0x0000_AAAA,
+            Color::Red => 0x00AA_0000,
+            Color::Magenta => 0x00AA_00AA,
+            Color::Brown => 0x00AA_5500,
+            Color::LightGray => 0x00AA_AAAA,
+            Color::DarkGray => 0x0055_5555,
+            Color::LightBlue => 0x0055_55FF,
+            Color::LightGreen => 0x0055_FF55,
+            Color::LightCyan => 0x0055_FFFF,
+            Color::LightRed => 0x00FF_5555,
+            Color::Pink => 0x00FF_55FF,
+            Color::Yellow => 0x00FF_FF55,
+            Color::White => 0x00FF_FFFF,
+        }
+    }
+}
+
+/// A packed foreground/background color pair (kept API-compatible with the old VGA attribute byte).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct ColorCode(u8);
@@ -58,148 +77,254 @@ impl ColorCode {
     pub const fn new(foreground: Color, background: Color) -> ColorCode {
         ColorCode((background as u8) << 4 | (foreground as u8))
     }
+    fn fg(self) -> Color {
+        COLORS[(self.0 & 0x0F) as usize]
+    }
+    fn bg(self) -> Color {
+        COLORS[(self.0 >> 4) as usize]
+    }
 }
 
-/// A character cell: code point + attribute, laid out exactly as the hardware expects.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[repr(C)]
-struct ScreenChar {
-    ascii_character: u8,
-    color_code: ColorCode,
+/// Index → `Color`, so a packed `ColorCode` nibble maps back to a palette entry.
+const COLORS: [Color; 16] = [
+    Color::Black,
+    Color::Blue,
+    Color::Green,
+    Color::Cyan,
+    Color::Red,
+    Color::Magenta,
+    Color::Brown,
+    Color::LightGray,
+    Color::DarkGray,
+    Color::LightBlue,
+    Color::LightGreen,
+    Color::LightCyan,
+    Color::LightRed,
+    Color::Pink,
+    Color::Yellow,
+    Color::White,
+];
+
+/// Whether a framebuffer console is installed. False during early boot and in test kernels (which
+/// print over serial); every rendering entry point short-circuits until [`init`] flips it on.
+static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Enable or disable console rendering.
+pub fn set_active(on: bool) {
+    ACTIVE.store(on, Ordering::Relaxed);
 }
 
-const BUFFER_HEIGHT: usize = 25;
-const BUFFER_WIDTH: usize = 80;
-
-#[repr(transparent)]
-struct Buffer {
-    chars: [[Volatile<ScreenChar>; BUFFER_WIDTH]; BUFFER_HEIGHT],
+#[inline]
+fn active() -> bool {
+    ACTIVE.load(Ordering::Relaxed)
 }
 
-/// Cursor + color state writing into the memory-mapped VGA buffer.
-pub struct Writer {
-    column_position: usize,
-    color_code: ColorCode,
-    buffer: &'static mut Buffer,
+/// The framebuffer text console: a pixel surface plus a character grid, cursor, and color.
+struct Console {
+    buf: &'static mut [u8],
+    width: usize,
+    height: usize,
+    stride_bytes: usize,
+    bpp: usize,
+    format: PixelFormat,
+    cols: usize,
+    rows: usize,
+    cx: usize,
+    cy: usize,
+    color: ColorCode,
 }
 
-impl Writer {
-    /// Write one byte, wrapping at the line end and scrolling at the screen bottom.
-    pub fn write_byte(&mut self, byte: u8) {
+// SAFETY: the framebuffer is a stable, uniquely-owned MMIO region; the enclosing Mutex serializes
+// all access, so the `&'static mut` inside is never aliased.
+unsafe impl Send for Console {}
+
+impl Console {
+    /// Write one pixel at `(x, y)` in `rgb` (`0x00RRGGBB`), honoring the framebuffer's byte order.
+    #[inline]
+    fn pixel(&mut self, x: usize, y: usize, rgb: u32) {
+        if x >= self.width || y >= self.height {
+            return;
+        }
+        let off = y * self.stride_bytes + x * self.bpp;
+        if off + self.bpp > self.buf.len() {
+            return;
+        }
+        let (r, g, b) = ((rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8);
+        match self.format {
+            PixelFormat::Rgb => {
+                self.buf[off] = r;
+                self.buf[off + 1] = g;
+                self.buf[off + 2] = b;
+            }
+            PixelFormat::Bgr => {
+                self.buf[off] = b;
+                self.buf[off + 1] = g;
+                self.buf[off + 2] = r;
+            }
+            PixelFormat::U8 => {
+                // Rec. 601 luma approximation, cheap integer form.
+                self.buf[off] = ((r as u32 * 54 + g as u32 * 183 + b as u32 * 19) >> 8) as u8;
+            }
+            _ => {}
+        }
+    }
+
+    /// Fill the `SCALE×SCALE` block whose top-left cell-pixel is `(cx_px, cy_px)` offset by the
+    /// glyph pixel `(gx, gy)`.
+    #[inline]
+    fn block(&mut self, cx_px: usize, cy_px: usize, gx: usize, gy: usize, rgb: u32) {
+        for dy in 0..SCALE {
+            for dx in 0..SCALE {
+                self.pixel(cx_px + gx * SCALE + dx, cy_px + gy * SCALE + dy, rgb);
+            }
+        }
+    }
+
+    /// Render `ch` into character cell `(col, row)` with the given colors.
+    fn draw_glyph(&mut self, col: usize, row: usize, ch: u8, color: ColorCode) {
+        let glyph = font8x8::legacy::BASIC_LEGACY[(ch as usize).min(127)];
+        let (fg, bg) = (color.fg().rgb(), color.bg().rgb());
+        let (px, py) = (col * CELL, row * CELL);
+        for (gy, bits) in glyph.iter().enumerate() {
+            for gx in 0..GLYPH {
+                let on = (bits >> gx) & 1 != 0;
+                self.block(px, py, gx, gy, if on { fg } else { bg });
+            }
+        }
+    }
+
+    /// Advance to the start of the next line, scrolling if the cursor falls off the bottom.
+    fn newline(&mut self) {
+        self.cx = 0;
+        self.cy += 1;
+        if self.cy >= self.rows {
+            self.scroll();
+            self.cy = self.rows - 1;
+        }
+    }
+
+    /// Scroll the text up one line by moving framebuffer memory, then clear the new bottom line.
+    fn scroll(&mut self) {
+        let row_bytes = CELL * self.stride_bytes;
+        let used = self.rows * row_bytes;
+        let used = used.min(self.buf.len());
+        // Move rows [1..rows] up to [0..rows-1].
+        self.buf.copy_within(row_bytes..used, 0);
+        // Clear the bottom cell-row.
+        let bg = self.color.bg().rgb();
+        for y in (self.rows - 1) * CELL..self.rows * CELL {
+            for x in 0..self.width {
+                self.pixel(x, y, bg);
+            }
+        }
+    }
+
+    /// Write one byte to the console, handling newlines, wrapping, and scrolling.
+    fn write_byte(&mut self, byte: u8) {
         match byte {
-            b'\n' => self.new_line(),
+            b'\n' => self.newline(),
+            b'\r' => self.cx = 0,
             byte => {
-                if self.column_position >= BUFFER_WIDTH {
-                    self.new_line();
+                if self.cx >= self.cols {
+                    self.newline();
                 }
-                let row = BUFFER_HEIGHT - 1;
-                let col = self.column_position;
-                let color_code = self.color_code;
-                self.buffer.chars[row][col].write(ScreenChar {
-                    ascii_character: byte,
-                    color_code,
-                });
-                self.column_position += 1;
+                let ch = if (0x20..=0x7e).contains(&byte) {
+                    byte
+                } else {
+                    0xfe
+                };
+                let (col, row, color) = (self.cx, self.cy, self.color);
+                self.draw_glyph(col, row, ch, color);
+                self.cx += 1;
             }
         }
     }
 
-    /// Write a string, substituting `■` for bytes outside the printable range.
-    pub fn write_string(&mut self, s: &str) {
-        for byte in s.bytes() {
-            match byte {
-                0x20..=0x7e | b'\n' => self.write_byte(byte),
-                _ => self.write_byte(0xfe),
+    fn write_string(&mut self, s: &str) {
+        for b in s.bytes() {
+            self.write_byte(b);
+        }
+    }
+
+    /// Erase the character before the cursor on the current line.
+    fn backspace(&mut self) {
+        if self.cx > 0 {
+            self.cx -= 1;
+            let (col, row, color) = (self.cx, self.cy, self.color);
+            self.draw_glyph(col, row, b' ', color);
+        }
+    }
+
+    /// Clear the whole screen and home the cursor.
+    fn clear(&mut self) {
+        let bg = self.color.bg().rgb();
+        for y in 0..self.height {
+            for x in 0..self.width {
+                self.pixel(x, y, bg);
             }
         }
+        self.cx = 0;
+        self.cy = 0;
     }
 
-    /// Set the active color for subsequently written characters.
-    pub fn set_color(&mut self, color_code: ColorCode) {
-        self.color_code = color_code;
-    }
-
-    /// Clear the whole screen and return the cursor to the top-left.
-    pub fn clear_screen(&mut self) {
-        for row in 0..BUFFER_HEIGHT {
-            self.clear_row(row);
-        }
-        self.column_position = 0;
-    }
-
-    /// Render a whole screen at once: write `cells` (row-major ASCII, up to WIDTH×HEIGHT bytes)
-    /// into the text buffer with the active color, padding any shortfall with spaces. For
-    /// full-screen programs (a text editor) that own the entire screen and redraw it themselves,
-    /// rather than the scrolling line model of [`write_byte`].
-    pub fn blit(&mut self, cells: &[u8]) {
-        for row in 0..BUFFER_HEIGHT {
-            for col in 0..BUFFER_WIDTH {
-                let raw = cells.get(row * BUFFER_WIDTH + col).copied().unwrap_or(b' ');
-                let ascii = if (0x20..=0x7e).contains(&raw) {
+    /// Render a full screen from `cells` (row-major ASCII), for full-screen programs.
+    fn blit(&mut self, cells: &[u8]) {
+        let color = self.color;
+        for row in 0..self.rows {
+            for col in 0..self.cols {
+                let raw = cells.get(row * self.cols + col).copied().unwrap_or(b' ');
+                let ch = if (0x20..=0x7e).contains(&raw) {
                     raw
                 } else {
                     b' '
                 };
-                self.buffer.chars[row][col].write(ScreenChar {
-                    ascii_character: ascii,
-                    color_code: self.color_code,
-                });
+                self.draw_glyph(col, row, ch, color);
             }
         }
-        self.column_position = 0;
-    }
-
-    /// Erase the character before the cursor on the current (bottom) line, if any.
-    pub fn backspace(&mut self) {
-        if self.column_position > 0 {
-            self.column_position -= 1;
-            self.buffer.chars[BUFFER_HEIGHT - 1][self.column_position].write(ScreenChar {
-                ascii_character: b' ',
-                color_code: self.color_code,
-            });
-        }
-    }
-
-    fn new_line(&mut self) {
-        for row in 1..BUFFER_HEIGHT {
-            for col in 0..BUFFER_WIDTH {
-                let character = self.buffer.chars[row][col].read();
-                self.buffer.chars[row - 1][col].write(character);
-            }
-        }
-        self.clear_row(BUFFER_HEIGHT - 1);
-        self.column_position = 0;
-    }
-
-    fn clear_row(&mut self, row: usize) {
-        let blank = ScreenChar {
-            ascii_character: b' ',
-            color_code: self.color_code,
-        };
-        for col in 0..BUFFER_WIDTH {
-            self.buffer.chars[row][col].write(blank);
-        }
+        self.cx = 0;
+        self.cy = 0;
     }
 }
 
-impl fmt::Write for Writer {
+impl fmt::Write for Console {
     fn write_str(&mut self, s: &str) -> fmt::Result {
         self.write_string(s);
         Ok(())
     }
 }
 
-lazy_static! {
-    /// The global VGA writer. Interior mutability behind a spinlock; callers must go
-    /// through [`_print`] (or lock explicitly) so access is serialized.
-    pub static ref WRITER: Mutex<Writer> = Mutex::new(Writer {
-        column_position: 0,
-        color_code: crate::config::DEFAULT_VGA_COLOR,
-        // SAFETY: 0xb8000 is the fixed address of the VGA text buffer, identity-mapped
-        // by the bootloader. This is the only `&mut Buffer` in the kernel and every
-        // access to it is serialized by the enclosing Mutex, so the aliasing is sound.
-        buffer: unsafe { &mut *(0xb8000 as *mut Buffer) },
-    });
+/// The global console, installed by [`init`] once the bootloader's framebuffer is available.
+static CONSOLE: Mutex<Option<Console>> = Mutex::new(None);
+
+/// Install the framebuffer console over `fb` and start rendering. Call once, early in boot.
+pub fn init(fb: FrameBuffer) {
+    let info = fb.info();
+    let buf = fb.into_buffer();
+    let mut console = Console {
+        buf,
+        width: info.width,
+        height: info.height,
+        stride_bytes: info.stride * info.bytes_per_pixel,
+        bpp: info.bytes_per_pixel,
+        format: info.pixel_format,
+        cols: info.width / CELL,
+        rows: info.height / CELL,
+        cx: 0,
+        cy: 0,
+        color: crate::config::DEFAULT_VGA_COLOR,
+    };
+    console.clear();
+    *CONSOLE.lock() = Some(console);
+    set_active(true);
+}
+
+/// Run `f` with the console locked and interrupts off (so an IRQ-context print can't deadlock),
+/// if a console is installed and active.
+fn with_console<R>(f: impl FnOnce(&mut Console) -> R) -> Option<R> {
+    if !active() {
+        return None;
+    }
+    interrupts::without_interrupts(|| CONSOLE.lock().as_mut().map(f))
 }
 
 #[macro_export]
@@ -216,64 +341,36 @@ macro_rules! println {
 #[doc(hidden)]
 pub fn _print(args: fmt::Arguments) {
     use core::fmt::Write;
-    if !active() {
-        return;
-    }
-    // Hold the lock with interrupts disabled so a print from an IRQ can't deadlock.
-    interrupts::without_interrupts(|| {
-        WRITER.lock().write_fmt(args).unwrap();
-    });
+    with_console(|c| c.write_fmt(args).ok());
 }
 
-/// Clear the screen (interrupt-safe convenience wrapper over [`Writer::clear_screen`]).
+/// Clear the screen.
 pub fn clear_screen() {
-    if !active() {
-        return;
-    }
-    interrupts::without_interrupts(|| WRITER.lock().clear_screen());
+    with_console(|c| c.clear());
 }
 
-/// Erase the previous character (interrupt-safe wrapper over [`Writer::backspace`]).
+/// Erase the previous character.
 pub fn backspace() {
-    if !active() {
-        return;
-    }
-    interrupts::without_interrupts(|| WRITER.lock().backspace());
+    with_console(|c| c.backspace());
 }
 
-/// The text-mode screen dimensions, for full-screen programs.
-pub const SCREEN_ROWS: usize = BUFFER_HEIGHT;
-pub const SCREEN_COLS: usize = BUFFER_WIDTH;
-
-/// Render a full screen from `cells` (interrupt-safe wrapper over [`Writer::blit`]).
+/// Render a full screen from `cells` (row-major ASCII), for full-screen programs.
 pub fn blit(cells: &[u8]) {
-    if !active() {
-        return;
-    }
-    interrupts::without_interrupts(|| WRITER.lock().blit(cells));
+    with_console(|c| c.blit(cells));
 }
 
-/// Position the hardware text cursor at `(row, col)` via the VGA CRTC registers. Independent of
-/// the writer's software column state (the buffer isn't touched), so a full-screen program can
-/// place the blinking cursor wherever its own cursor logically is.
+/// The console's character-grid size as `(rows, cols)`. Falls back to a classic 25×80 when no
+/// console is installed (e.g. in a test kernel), so callers of the screen-dimensions syscall always
+/// get sane values.
+pub fn screen_dims() -> (usize, usize) {
+    with_console(|c| (c.rows, c.cols)).unwrap_or((25, 80))
+}
+
+/// Position the cursor at character cell `(row, col)`. On the framebuffer the cursor is purely
+/// logical (there is no hardware cursor), so this moves where the next glyph will be drawn.
 pub fn set_cursor(row: usize, col: usize) {
-    use x86_64::instructions::port::Port;
-    if !active() {
-        return;
-    }
-    let pos = (row.min(BUFFER_HEIGHT - 1) * BUFFER_WIDTH + col.min(BUFFER_WIDTH - 1)) as u16;
-    // SAFETY: 0x3D4/0x3D5 are the VGA CRTC index/data ports; writing the cursor-location
-    // registers (0x0E/0x0F) only moves the blinking cursor.
-    interrupts::without_interrupts(|| unsafe {
-        let mut index: Port<u8> = Port::new(0x3D4);
-        let mut data: Port<u8> = Port::new(0x3D5);
-        index.write(0x0Fu8);
-        data.write((pos & 0xFF) as u8);
-        index.write(0x0Eu8);
-        data.write((pos >> 8) as u8);
+    with_console(|c| {
+        c.cy = row.min(c.rows.saturating_sub(1));
+        c.cx = col.min(c.cols.saturating_sub(1));
     });
 }
-
-// The legacy VGA text buffer at 0xb8000 does not exist under UEFI (the firmware gives us a linear
-// framebuffer instead), so the old buffer-content unit tests were removed. A framebuffer console
-// with its own tests replaces this driver in Stage 2.

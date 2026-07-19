@@ -33,6 +33,7 @@ pic8259 = "0.11"
 pc-keyboard = "0.8"
 linked_list_allocator = "0.10"
 lazy_static = { version = "1", features = ["spin_no_std"] }
+font8x8 = { version = "0.3.1", default-features = false }
 
 [dependencies.crossbeam-queue]
 version = "0.3"
@@ -303,6 +304,10 @@ harness = false
 
 [[test]]
 name = "seccomp"
+harness = false
+
+[[test]]
+name = "framebuffer"
 harness = false
 
 # The QEMU device set + OVMF firmware + success-code/timeout handling now live in the boot runner

@@ -34,6 +34,12 @@ fn main() {
         .create_uefi_image(&uefi_img)
         .expect("create_uefi_image failed");
 
+    // Build-only mode: emit the image path and stop (for screenshots / deployment).
+    if std::env::var("BLOS_IMAGE_ONLY").is_ok() {
+        println!("{}", uefi_img.display());
+        return;
+    }
+
     // 2) A fresh writable copy of the OVMF non-volatile vars for this run.
     std::fs::copy(OVMF_VARS, &vars).expect("copy OVMF_VARS");
 

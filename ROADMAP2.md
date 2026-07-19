@@ -76,3 +76,39 @@ green.
 P1 → P2 → P3 → P4 delivers a real Unix shell + the bulk of CLI programming tools (unmodified
 musl binaries). **P5 runs in parallel** and delivers native Claude early. P6/P7 (download path,
 then Node/Claude-Code) come last.
+
+---
+
+## Status — delivered (2026-07-19, branch `feature/linux-userland`)
+
+**BlOS runs a genuinely usable Unix userland of unmodified static-musl Linux binaries.** All seven
+`linux_*` ABI tests are green under QEMU/OVMF, the full suite passes, and clippy `-D warnings` +
+`rustfmt` are clean. Fixture sources live in `userland/` (built by `userland/build.sh`).
+
+- **P1 ✅** (`8cf8d73`) — Linux personality + static-PIE loader + auxv; runs a static-musl hello.
+- **P2 ✅** (`6824e3d`) — Linux VFS: `openat/read/write/lseek/fstat/newfstatat/getdents64/getcwd/
+  chdir/fcntl/dup3/mkdirat/unlinkat/…` over the ramfs, `/dev/{null,zero,urandom,tty,…}`.
+- **P3 ✅** (`0facd22`) — process model: `fork`/`clone`(=musl fork)/`execve`/`wait4`; per-thread
+  `%fs` (TLS) saved/restored across context switches so concurrent Linux threads don't clobber
+  each other's `errno`.
+- **P4 ✅** (`0facd22`) — TTY: `ioctl` `TCGETS`(→`isatty`)/`TCSETS`/`TIOCGWINSZ`; canonical
+  line-discipline `read` on the console (blocking, echo, backspace).
+- **P5 ✅ (revised)** (`f83bdef`) — a **usable userland** rather than a Claude-specific client (the
+  user asked to keep it general): **`bsh`** interactive shell (REPL, `PATH`, `<`/`>`/`>>`
+  redirection, builtins, fork/exec/wait) + **`coreutils`** BusyBox-style multicall (`ls cat echo
+  mkdir wc head tail cp mv rm …`). Needed **zero** kernel changes — the P2–P4 ABI was already enough.
+- **P6 ✅ (revised)** (`41e78ca`) — real anonymous **pipes** + shell **pipelines** (`a | b`) instead
+  of the original rootfs/download framing (pipes were the bigger usability gap).
+- **P7 ✅ (revised)** (`c2812ff`) — the **Linux socket ABI** (`socket/connect/bind/listen/accept/
+  sendto/recvfrom/…`) over the kernel TCP stack, so a Linux program can do TCP networking — the real
+  "download software" enabler — instead of jumping straight to Node.js.
+
+### Honest remaining work (not done)
+- **Real BusyBox / arbitrary prebuilt binaries**: the official BusyBox is a non-PIE `ET_EXEC` fixed
+  at `0x400000`, which collides with BlOS's low-loaded kernel. Running fixed-address ELFs needs the
+  **kernel relocated to the higher half** — a large, cross-cutting change. Static-PIE binaries (what
+  `rustc … musl` and a PIE BusyBox build produce) work today.
+- **Node.js → Claude Code**: still the far horizon. Needs thread-`clone`(`CLONE_VM|THREAD`)+`futex`,
+  `epoll`/`eventfd2`, large `MAP_FIXED`/`PROT_NONE` mmap, and (for `--jitless`) no executable mmap —
+  plus a TLS client. Not attempted yet; will be reported transparently when it is.
+- **Native TLS/HTTPS client** (original P5): deferred; the socket ABI is the foundation it builds on.

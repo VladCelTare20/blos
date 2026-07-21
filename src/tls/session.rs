@@ -26,6 +26,12 @@ use spin::Mutex;
 /// `TcpConnection::send` emits fits in one Ethernet frame.
 const TCP_CHUNK: usize = 1400;
 
+/// Maximum simultaneous TLS sessions across the whole system — mirrors `net::socket`'s
+/// `MAX_SOCKETS` cap. Without this, a userspace process looping `SYS_TLS_CONNECT` could pin
+/// unbounded `TcpConnection`s and reassembly buffers in the shared kernel heap (kernel-wide
+/// out-of-memory); this bounds that to a fixed, small footprint.
+pub const MAX_SESSIONS: usize = 64;
+
 /// The real-socket [`Transport`]: bridges the minimal one-segment-per-call [`TcpConnection`] to
 /// whole TLS records.
 struct TcpTransport {
@@ -145,18 +151,31 @@ static SESSIONS: Mutex<BTreeMap<u64, Session>> = Mutex::new(BTreeMap::new());
 /// Source of never-reused session handles (see the module doc comment).
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(0);
 
-/// Insert `session`, returning its fresh, never-reused handle. `pub` for the same reason as
-/// [`Session::for_test`] — the table-semantics tests build sessions and insert them directly.
-pub fn insert(session: Session) -> u64 {
+/// Insert `session`, returning its fresh, never-reused handle — or `None` if the table already
+/// holds [`MAX_SESSIONS`] entries (the kernel-DoS cap; see the module doc comment). `pub` for the
+/// same reason as [`Session::for_test`] — the table-semantics tests build sessions and insert
+/// them directly.
+pub fn insert(session: Session) -> Option<u64> {
+    let mut table = SESSIONS.lock();
+    if table.len() >= MAX_SESSIONS {
+        return None;
+    }
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    SESSIONS.lock().insert(handle, session);
-    handle
+    table.insert(handle, session);
+    Some(handle)
 }
 
 /// Resolve `host`, open a TCP connection to `host:port`, and run the TLS 1.3 handshake with the
 /// production trust strategy: chain trust via [`PinVerifier`], leaf signature via
 /// [`EcdsaP256CertVerify`]. On success, insert the session owned by `pid` and return its handle.
+/// `None` (without touching DNS/TCP/the handshake at all) if the table is already at
+/// [`MAX_SESSIONS`] — a full table is rejected before paying for any network I/O, not after. This
+/// is a fast-path short-circuit only: [`insert`] re-checks the same cap atomically under the
+/// table lock, which is what actually closes the race against a concurrent `connect`.
 pub fn connect(pid: u64, host: &str, port: u16) -> Option<u64> {
+    if SESSIONS.lock().len() >= MAX_SESSIONS {
+        return None;
+    }
     let ip = dns::resolve(host)?;
     let conn = TcpConnection::connect(ip, port)?;
     let transport = TcpTransport {
@@ -171,10 +190,10 @@ pub fn connect(pid: u64, host: &str, port: u16) -> Option<u64> {
         &EcdsaP256CertVerify,
     )
     .ok()?;
-    Some(insert(Session {
+    insert(Session {
         pid,
         client: Box::new(client),
-    }))
+    })
 }
 
 /// Take the session at `handle` out of the table, but only if it's owned by `pid` — an unknown
@@ -200,12 +219,20 @@ pub fn send(handle: u64, pid: u64, data: &[u8]) -> Option<usize> {
 }
 
 /// Receive the next application-data payload from `handle` (owned by `pid`), waiting up to
-/// `timeout_ms`. `None` for an unknown handle or a `pid` mismatch; otherwise the result of the
-/// underlying [`TlsClient::recv`] (an `Err` — e.g. `Timeout` — still returns the session to the
-/// table for a later retry).
+/// `timeout_ms`. `None` only for an unknown handle, a `pid` mismatch, or a fatal protocol error
+/// (e.g. a decrypt failure) that leaves the session unusable. A valid handle that simply has no
+/// data yet (`TlsError::Timeout`) or hit a clean end of stream (`Ok` empty from a `close_notify`,
+/// or `TlsError::Closed`) yields `Some(Vec::new())` — zero bytes, *not* the "no such session"
+/// signal — mirroring `net::socket::recv`'s timeout convention (`unwrap_or_default`) so
+/// `sys_tls_recv` and `sys_tcp_recv` agree on what `0` vs. `u64::MAX` mean. Either way the session
+/// is returned to the table afterward for a later retry (or an explicit `close`).
 pub fn recv(handle: u64, pid: u64, timeout_ms: u64) -> Option<Vec<u8>> {
     let mut session = take_owned(handle, pid)?;
-    let result = session.client.recv(timeout_ms).ok();
+    let result = match session.client.recv(timeout_ms) {
+        Ok(data) => Some(data),
+        Err(TlsError::Timeout) | Err(TlsError::Closed) => Some(Vec::new()),
+        Err(_) => None,
+    };
     SESSIONS.lock().insert(handle, session);
     result
 }

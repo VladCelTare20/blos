@@ -1484,8 +1484,10 @@ fn sys_tls_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
     crate::tls::session::send(handle, pid, data).map_or(u64::MAX, |n| n as u64)
 }
 
-/// `tls_recv(handle, buf, buf_cap, timeout_ms)` → bytes received (0 = none / timeout), or
-/// `u64::MAX` for a bad/foreign handle.
+/// `tls_recv(handle, buf, buf_cap, timeout_ms)` → bytes received (0 = none / timeout, or a clean
+/// close), or `u64::MAX` for a bad/foreign handle (or a fatal protocol error that leaves the
+/// session unusable) — same convention as `sys_tcp_recv`: a live handle with nothing to report
+/// yet is `0`, never `u64::MAX`.
 fn sys_tls_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64 {
     let pid = crate::sched::thread::current_user_pid();
     let Some(data) = crate::tls::session::recv(handle, pid, timeout_ms) else {

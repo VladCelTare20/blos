@@ -53,8 +53,9 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
     }
 
     // Every reported address (the runtime address of a function = base + fixed offset) must fall
-    // inside the user window (L4[1], `0x80_0000_0000..0x100_0000_0000`) — never in the kernel's
-    // shared L4[0] slot.
+    // inside the PIE placement window (L4[1], `0x80_0000_0000..0x100_0000_0000`) — the loader
+    // randomizes each image's base there (see `aslr_base`), so placement is what this bounds. The
+    // whole low half is private to the process now; the high half is the kernel's.
     for &a in &addrs {
         assert!(
             (0x80_0000_0000..0x100_0000_0000).contains(&a),

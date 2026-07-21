@@ -1,11 +1,12 @@
 //! Processes with isolated virtual address spaces.
 //!
-//! Each process gets its own top-level page table (L4). It copies every *present* entry from
-//! the kernel's L4 — so kernel code, the heap, the physical-memory map, and stacks are all
-//! reachable from ring 0 — but leaves slot [`user::USER_L4_INDEX`] empty, giving the process a
-//! private 512 GiB user region ([`user::DEMO_LOAD_ADDR`]..). Because that slot is untouched by
-//! the kernel, two processes can map the *same* user virtual addresses to different frames
-//! without colliding: real memory isolation. Running a process switches CR3 to its table,
+//! Each process gets its own top-level page table (L4). It shares the kernel's *high half* (slots
+//! `[KERNEL_L4_START, 512)` — kernel code, the heap, device MMIO, the physical-memory map, and
+//! stacks) so all of that is reachable from ring 0, but keeps the entire *low half* (slots
+//! `[0, KERNEL_L4_START)`) private and empty, giving the process a canonical userspace of its own
+//! (`0x400000` and up). Because the kernel never maps the low half, two processes can map the
+//! *same* user virtual addresses to different frames without colliding: real memory isolation.
+//! Running a process switches CR3 to its table,
 //! drops to ring 3, and — when the program calls `exit` — switches CR3 back. [`AddressSpace::free`]
 //! reclaims a dead process's private frames to the allocator's free list.
 
@@ -25,6 +26,10 @@ use x86_64::{PhysAddr, VirtAddr};
 /// but writes trap so the fault handler can duplicate it (see [`cow_fault`]). Set by `fork` on
 /// every writable user page it shares between parent and child.
 const COW: PageTableFlags = PageTableFlags::BIT_9;
+
+/// First kernel L4 slot. Slots `[KERNEL_L4_START, 512)` are the shared higher-half kernel;
+/// slots `[0, KERNEL_L4_START)` are private per-process userspace. `0xFFFF_8000_0000_0000`.
+pub const KERNEL_L4_START: usize = 256;
 
 lazy_static! {
     /// Share counts for physical frames mapped by more than one address space (copy-on-write fork).
@@ -309,8 +314,8 @@ pub struct AddressSpace {
 }
 
 impl AddressSpace {
-    /// Create a new address space by cloning the current (kernel) L4's present entries, leaving
-    /// the user slot private.
+    /// Create a new address space by cloning the current (kernel) L4's high-half entries, leaving
+    /// the entire low half private.
     pub fn new(fa: &mut impl FrameAllocator<Size4KiB>, phys_offset: u64) -> Option<AddressSpace> {
         let frame = fa.allocate_frame()?;
         let (kernel_l4_frame, _) = Cr3::read();
@@ -323,9 +328,11 @@ impl AddressSpace {
         let new_l4 =
             unsafe { &mut *((phys_offset + frame.start_address().as_u64()) as *mut PageTable) };
         new_l4.zero();
-        for (i, entry) in kernel_l4.iter().enumerate() {
-            // Share every kernel entry; keep the user slot private (empty) for this process.
-            if i != user::USER_L4_INDEX && entry.flags().contains(PageTableFlags::PRESENT) {
+        // Share the kernel's high half (slots 256..512) into every process; leave the low half
+        // (slots 0..256) private and empty — the process owns it (0x400000 and up).
+        for i in KERNEL_L4_START..512 {
+            let entry = &kernel_l4[i];
+            if entry.flags().contains(PageTableFlags::PRESENT) {
                 new_l4[i].set_addr(entry.addr(), entry.flags());
             }
         }
@@ -361,26 +368,34 @@ impl AddressSpace {
         phys_offset: u64,
     ) -> Option<AddressSpace> {
         let child = AddressSpace::new(fa, phys_offset)?;
-        // Read the parent's user-region root (if any) into locals, then drop the borrow before we
-        // mutate the tables through the physical map below.
-        let user = {
+        // Snapshot the parent's present low-half roots (all of `[0, KERNEL_L4_START)`) into a small
+        // fixed stack array, then drop the borrow before we mutate the tables through the phys map.
+        let mut roots: [Option<(usize, PhysFrame, PageTableFlags)>; KERNEL_L4_START] =
+            [None; KERNEL_L4_START];
+        {
             // SAFETY: the L4 frame is a live table reachable through the physical map.
             let parent_l4 = unsafe {
                 &*((phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable)
             };
-            let uentry = &parent_l4[user::USER_L4_INDEX];
-            if uentry.flags().contains(PageTableFlags::PRESENT) {
-                uentry.frame().ok().map(|l3| (l3, uentry.flags()))
-            } else {
-                None
+            for (i, entry) in parent_l4.iter().enumerate().take(KERNEL_L4_START) {
+                if entry.flags().contains(PageTableFlags::PRESENT) {
+                    if let Ok(l3) = entry.frame() {
+                        roots[i] = Some((i, l3, entry.flags()));
+                    }
+                }
             }
-        };
-        if let Some((parent_l3, uflags)) = user {
-            // Build the child's copy first, WITHOUT modifying the parent — so a mid-clone allocation
-            // failure just frees the (recoverable) child and leaves the parent exactly as it was.
+        }
+        // Build each low-half subtree and link it into the child *immediately* — child-only
+        // mutation, the parent is not touched. A mid-build allocation failure is then fully
+        // recoverable: `child.free` walks the subtrees already linked into the child L4 and unrefs
+        // the leaves they share, leaving the parent exactly as it was and nothing leaked. (Linking
+        // per slot — rather than collecting built roots and linking in a separate pass — is what
+        // keeps every touched frame reachable by `child.free` on the failure path.)
+        for &(i, parent_l3, uflags) in roots.iter().flatten() {
             match unsafe { build_cow_child(parent_l3, 3, fa, phys_offset) } {
                 None => {
-                    // SAFETY: `child` is otherwise empty (its user slot was never linked).
+                    // SAFETY: the child owns only the subtrees linked into it so far, plus its L4;
+                    // `free` reclaims them (unref-ing the shared leaves). The parent is untouched.
                     unsafe { child.free(fa) };
                     return None;
                 }
@@ -390,19 +405,24 @@ impl AddressSpace {
                         &mut *((phys_offset + child.l4_frame.start_address().as_u64())
                             as *mut PageTable)
                     };
-                    child_l4[user::USER_L4_INDEX].set_addr(child_l3.start_address(), uflags);
-                    // The child is committed — now copy-on-write-protect the parent's pages too.
-                    // SAFETY: parent subtree is live and private, reachable via the phys map.
-                    unsafe { mark_parent_cow(parent_l3, 3, phys_offset) };
+                    child_l4[i].set_addr(child_l3.start_address(), uflags);
                 }
             }
+        }
+        // Every low-half subtree is built and linked into the child — now, and only now, commit by
+        // copy-on-write-protecting the parent's pages too (this cannot fail, so the parent is only
+        // ever modified once success is guaranteed).
+        for &(_i, parent_l3, _f) in roots.iter().flatten() {
+            // SAFETY: the parent subtree is live and private, reachable via the phys map.
+            unsafe { mark_parent_cow(parent_l3, 3, phys_offset) };
         }
         Some(child)
     }
 
-    /// Free every frame this address space privately owns — the user region's page-table subtree
-    /// (`L4[USER_L4_INDEX]` → L3 → L2 → L1) and the pages under it, plus the L4 table itself —
-    /// returning them to the allocator. The shared kernel entries are left untouched.
+    /// Free every frame this address space privately owns — every present low-half slot's page-table
+    /// subtree (`L4[0..KERNEL_L4_START]` → L3 → L2 → L1) and the pages under it, plus the L4 table
+    /// itself — returning them to the allocator. The shared high-half kernel entries are left
+    /// untouched.
     ///
     /// # Safety
     /// The address space must no longer be active (its CR3 loaded on no core) and no thread may
@@ -410,10 +430,12 @@ impl AddressSpace {
     pub unsafe fn free(self, fa: &mut impl FrameDeallocator<Size4KiB>) {
         let l4 =
             &*((self.phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable);
-        let entry = &l4[user::USER_L4_INDEX];
-        if entry.flags().contains(PageTableFlags::PRESENT) {
-            if let Ok(l3) = entry.frame() {
-                free_table(l3, 3, self.phys_offset, fa);
+        for i in 0..KERNEL_L4_START {
+            let entry = &l4[i];
+            if entry.flags().contains(PageTableFlags::PRESENT) {
+                if let Ok(l3) = entry.frame() {
+                    free_table(l3, 3, self.phys_offset, fa);
+                }
             }
         }
         fa.deallocate_frame(self.l4_frame);

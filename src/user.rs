@@ -76,10 +76,20 @@ pub const SYS_TLS_SEND: u64 = 47;
 pub const SYS_TLS_RECV: u64 = 48;
 pub const SYS_TLS_CLOSE: u64 = 49;
 
-/// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
-/// a program can never trick the kernel into reading or writing kernel memory on its behalf.
+/// PIE placement window (a 512 GiB slice of L4[1]): where the loader randomizes a program's image
+/// base (see [`aslr_base`]). This bounds *placement*, not pointer validity — a running process may
+/// legitimately map (and pass the kernel pointers into) anywhere in the low canonical half.
 const USER_REGION_START: u64 = 0x80_0000_0000;
+/// Upper bound of the placement window. Retained to document the window's extent (it pairs with
+/// [`USER_REGION_START`]); pointer *validity* now spans the whole low half (see [`USER_ADDR_END`]),
+/// so nothing references this end bound directly.
+#[allow(dead_code)]
 const USER_REGION_END: u64 = 0x100_0000_0000;
+/// A user vaddr is valid iff `0x1000 <= a < USER_ADDR_END` — the low canonical half.
+/// (Page 0 stays unmapped as a null guard; the high half is kernel-only.) Syscall pointer
+/// arguments must fall inside `[0x1000, USER_ADDR_END)` so a program can never trick the kernel
+/// into reading or writing kernel memory on its behalf.
+pub const USER_ADDR_END: u64 = 0x0000_8000_0000_0000; // == (KERNEL_L4_START as u64) << 39
 /// Cap on a single syscall's user buffer, so a bogus length can't run the kernel off into
 /// unmapped memory or spin forever.
 const MAX_SYSCALL_BUF: u64 = 1 << 20;
@@ -1120,23 +1130,24 @@ fn sys_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> u64 {
     crate::fs::rename(&from, &to).map_or(u64::MAX, |()| 0)
 }
 
-/// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
-/// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
+/// Validate that `[ptr, ptr+len)` lies wholly within the low canonical half (`[0x1000,
+/// USER_ADDR_END)`), and view it as a slice. Returns `None` (→ the syscall reports an error) for
+/// any out-of-range or oversized request.
 pub(crate) fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
     if len > MAX_SYSCALL_BUF {
         return None;
     }
     let end = ptr.checked_add(len)?;
-    if ptr < USER_REGION_START || end > USER_REGION_END {
+    if ptr < 0x1000 || end > USER_ADDR_END {
         return None;
     }
-    // The range is in the user window, but a page inside it may be unmapped — dereferencing that
+    // The range is in the low half, but a page inside it may be unmapped — dereferencing that
     // from a syscall (CPL 0) would panic the kernel, not fault the process. Confirm every page is
     // actually mapped and user-readable first, so a bad pointer becomes a syscall error instead.
     if !crate::process::user_range_mapped(ptr, len, false) {
         return None;
     }
-    // SAFETY: the range is bounded, confined to the user window, and now verified mapped +
+    // SAFETY: the range is bounded, confined to the low half, and now verified mapped +
     // user-accessible in the current address space; the borrow lives only for this syscall.
     Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
 }
@@ -1147,7 +1158,7 @@ pub(crate) fn user_bytes_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
         return None;
     }
     let end = ptr.checked_add(len)?;
-    if ptr < USER_REGION_START || end > USER_REGION_END {
+    if ptr < 0x1000 || end > USER_ADDR_END {
         return None;
     }
     // As `user_bytes`, but the buffer is written: require every page mapped, user-accessible, and
@@ -1772,10 +1783,11 @@ pub fn load_elf(
     let phnum = rd_u16(elf, 56) as usize;
 
     // ASLR: a position-independent executable (ET_DYN = 3) is relocated to a **random base inside
-    // the user window (L4[1])** — we shift every address by `delta` and apply its
+    // the placement window (L4[1])** — we shift every address by `delta` and apply its
     // R_X86_64_RELATIVE relocations. `delta` is chosen so the image's lowest page lands at a random
-    // page-aligned address in L4[1], well clear of the stack; a program must never land in L4[0]
-    // (whose page tables are shared with the kernel and every other process). A fixed executable
+    // page-aligned address in L4[1], well clear of the stack. The whole low half is now private to
+    // the process, so any low-half base would be valid; L4[1] is simply the conventional slot. A
+    // fixed executable
     // (ET_EXEC = 2, the hand-assembled demos) loads at its link address (delta 0).
     let is_pie = rd_u16(elf, 16) == 3;
     let delta = if is_pie {

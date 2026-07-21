@@ -43,9 +43,9 @@ const BODY_CAP: usize = ESCAPED_CAP + 256;
 /// doesn't fit, so this only needs to be big enough, not exact.
 const REQ_CAP: usize = BODY_CAP + 1024;
 /// Holds a chunked response body once decoded (a non-chunked body is read straight out of
-/// `scratch()`, no copy needed). Bounded by `scratch()`'s own 128 KiB, since decoding only removes
-/// chunk framing bytes.
-const DECODED_CAP: usize = 100 * 1024;
+/// `scratch()`, no copy needed). Matches `scratch()`'s own 128 KiB, since decoding only removes
+/// chunk framing bytes — so a 100–128 KiB chunked reply still decodes rather than erroring.
+const DECODED_CAP: usize = 128 * 1024;
 /// The extracted reply text (success) or error message (failure), unescaped.
 const OUT_CAP: usize = 64 * 1024;
 
@@ -161,7 +161,14 @@ fn main() -> u64 {
         println!("claude: prompt too long to JSON-escape");
         return 1;
     };
-    let Some(body_len) = build_body(model, max_tokens, escaped) else {
+    // JSON-escape the model too: it comes from --model / ANTHROPIC_MODEL, so it must be escaped
+    // before interpolation just like the prompt (a stray `"` would otherwise break the body).
+    let mut model_esc_buf = [0u8; 512];
+    let Some(model_escaped) = json::escape(model, &mut model_esc_buf) else {
+        println!("claude: model name too long to JSON-escape");
+        return 1;
+    };
+    let Some(body_len) = build_body(model_escaped, max_tokens, escaped) else {
         println!("claude: request body too large");
         return 1;
     };
@@ -190,9 +197,11 @@ fn main() -> u64 {
     };
     stream.send(req);
 
-    // ---- 6. Read + parse the response. ----
+    // ---- 6. Read + parse the response. A non-streaming completion (we don't set "stream") sends
+    // ---- nothing until it's fully generated, so the first recv must wait out generation, not just
+    // ---- an inter-record gap: 120 s.
     let resp_buf = scratch();
-    let resp_len = http::read_response(&stream, resp_buf);
+    let resp_len = http::read_response(&stream, resp_buf, 120_000);
     if resp_len == 0 {
         println!("claude: no response from api.anthropic.com");
         return 1;
@@ -254,9 +263,9 @@ fn write_at(buf: &mut [u8], pos: usize, data: &[u8]) -> Option<usize> {
 
 /// Build the request JSON into `body_buf()`:
 /// `{"model":"<model>","max_tokens":<max_tokens>,"messages":[{"role":"user","content":"<escaped>"}]}`.
-/// `escaped` must already be JSON-string-escaped (see [`json::escape`]). Returns the body length,
-/// or `None` — a clean error, not a truncated body with a wrong `Content-Length` — if it doesn't
-/// fit `body_buf()`.
+/// Both `model` and `escaped` must already be JSON-string-escaped (see [`json::escape`]). Returns
+/// the body length, or `None` — a clean error, not a truncated body with a wrong `Content-Length` —
+/// if it doesn't fit `body_buf()`.
 fn build_body(model: &str, max_tokens: u32, escaped: &str) -> Option<usize> {
     let mut w = Writer::new(body_buf());
     w.write(b"{\"model\":\"");

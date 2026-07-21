@@ -123,6 +123,12 @@ impl RecordKeys {
     /// padding), AEAD-sealed under the per-record nonce with the 5-byte record header as
     /// `aad`. Advances `seq` by 1.
     pub fn protect(&mut self, content_type: u8, plaintext: &[u8]) -> Vec<u8> {
+        // Defense-in-depth against the u16 record-length truncation: the send layer already
+        // fragments to <= 2^14 (RFC 8446 §5.1), so a larger `plaintext` here is a caller bug.
+        debug_assert!(
+            plaintext.len() <= 1 << 14,
+            "record::protect plaintext exceeds 2^14; the send layer must fragment first"
+        );
         let mut inner = Vec::with_capacity(plaintext.len() + 1);
         inner.extend_from_slice(plaintext);
         inner.push(content_type);

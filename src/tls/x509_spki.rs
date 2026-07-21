@@ -1,10 +1,12 @@
 //! X.509 SPKI extraction (RFC 5280 §4.1) and a pin-based [`Verifier`].
 //!
-//! This is deliberately **not** a certificate validator: it locates and returns the
-//! `subjectPublicKeyInfo` field's raw DER bytes (and, for a leaf, its EC point) without
-//! checking signatures, validity dates, extensions, or name constraints. Full X.509 path
-//! validation is Phase 4; until then, [`PinVerifier`] authenticates a chain by requiring one
-//! of its certificates to carry a pinned CA's public key (`pins::PINNED_CA_SPKI_SHA256`).
+//! This is deliberately **not** a full certificate validator: it locates `subjectPublicKeyInfo`
+//! DER bytes (and, for a leaf, its EC point) and checks exactly one signature — that a pinned CA
+//! issued the leaf (see [`verify_issued_by`]) — without checking validity dates, extensions, name
+//! constraints, or any signature above the pinned CA. Full X.509 path validation is Phase 4; until
+//! then, [`PinVerifier`] authenticates a chain by *binding* its leaf to a pinned CA: a pinned
+//! certificate (`pins::PINNED_CA_SPKI_SHA256`) must either be the leaf itself or have
+//! cryptographically issued it, not merely appear somewhere in the chain.
 //!
 //! **Every byte the DER walk touches is attacker-controlled** (it comes straight off a
 //! `Certificate` handshake message). All parsing goes through [`Der`], a small
@@ -21,6 +23,7 @@ use alloc::vec::Vec;
 mod tag {
     pub const INTEGER: u8 = 0x02;
     pub const BIT_STRING: u8 = 0x03;
+    pub const OBJECT_IDENTIFIER: u8 = 0x06;
     pub const SEQUENCE: u8 = 0x30;
     /// `[0]`, constructed, context-specific — `tbsCertificate.version`'s wrapper (RFC 5280
     /// §4.1). The only context tag this walk needs to recognize, since `version` is the only
@@ -187,6 +190,63 @@ pub fn leaf_ec_pubkey(cert_der: &[u8]) -> Result<[u8; 65], TlsError> {
     Ok(out)
 }
 
+/// DER content bytes of the `ecdsa-with-SHA256` OID (`1.2.840.10045.4.3.2`, RFC 5758 §3.2) — the
+/// value that follows the `06 08` OBJECT IDENTIFIER tag/length in an ECDSA-P256-SHA256
+/// `signatureAlgorithm`. The only issuer signature algorithm Phase 1 verifies: api.anthropic.com's
+/// issuer (Google Trust Services `WE1`) is ECDSA-P256; RSA issuers are Phase 4's full X.509 verifier.
+const ECDSA_WITH_SHA256_OID: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x04, 0x03, 0x02];
+
+/// Verify that `issuer_cert_der` (a pinned CA) actually **issued** `subject_cert_der` (the leaf):
+/// the issuer's EC public key must validate the ECDSA-P256-SHA256 signature the leaf carries over
+/// its own `tbsCertificate`. This is the check that binds a pinned CA to the leaf key that
+/// terminates the TLS handshake — without it, an on-path attacker could staple the real pinned
+/// intermediate behind a self-signed leaf for the target host and defeat the pin entirely.
+///
+/// Walks the leaf `Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }`
+/// (RFC 5280 §4.1) with the same bounded [`Der`] cursor as [`extract_spki`], pulling three fields:
+/// - `tbsCertificate` — the FIRST element, kept as raw DER (`tag ‖ len ‖ content`): this is the
+///   exact byte string the issuer signed (the message handed to `verify_asn1`).
+/// - `signatureAlgorithm` — the SECOND element (a SEQUENCE); its leading OID must be
+///   `ecdsa-with-SHA256`, else [`TlsError::UnsupportedSigAlg`] (e.g. an RSA-issued leaf).
+/// - `signatureValue` — the THIRD element (a BIT STRING); its content is `unused-bits(1) ‖ sig`,
+///   and with 0 unused bits (always, for a DER signature) the remainder is the DER ECDSA signature.
+///
+/// `p256::verify_asn1` hashes the message with SHA-256 (matching `ecdsa-with-SHA256`) before the
+/// curve check. Every field is bounds-checked; malformed input is [`TlsError::BadCertificate`] and
+/// a bad signature is [`TlsError::BadCertificate`] — never a panic.
+pub fn verify_issued_by(issuer_cert_der: &[u8], subject_cert_der: &[u8]) -> Result<(), TlsError> {
+    let cert_content = Der::new(subject_cert_der).sequence()?;
+    let mut cert = Der::new(cert_content);
+
+    // tbsCertificate: first element, kept as raw DER (tag ‖ len ‖ content) -- the signed message.
+    let tbs = cert.element_raw()?;
+
+    // signatureAlgorithm: second element (SEQUENCE); its first component is the algorithm OID.
+    let sig_alg = cert.sequence()?;
+    let (oid_tag, oid) = Der::new(sig_alg).element()?;
+    if oid_tag != tag::OBJECT_IDENTIFIER || oid != ECDSA_WITH_SHA256_OID {
+        return Err(TlsError::UnsupportedSigAlg);
+    }
+
+    // signatureValue: third element (BIT STRING); content is unused-bits(1) ‖ DER ECDSA signature.
+    let (bit_tag, sig_bits) = cert.element()?;
+    if bit_tag != tag::BIT_STRING {
+        return Err(TlsError::BadCertificate);
+    }
+    let (&unused_bits, der_sig) = sig_bits.split_first().ok_or(TlsError::BadCertificate)?;
+    if unused_bits != 0 {
+        return Err(TlsError::BadCertificate);
+    }
+
+    // The issuer (pinned CA) EC public key must verify the leaf's signature over its tbsCertificate.
+    let issuer_pubkey = leaf_ec_pubkey(issuer_cert_der)?;
+    if crate::crypto::p256::verify_asn1(&issuer_pubkey, tbs, der_sig) {
+        Ok(())
+    } else {
+        Err(TlsError::BadCertificate)
+    }
+}
+
 /// Authenticates a certificate chain. Unlike a key-returning API, `verify_chain` only
 /// answers "is this chain trustworthy" -- extracting a key for signature verification (e.g.
 /// [`leaf_ec_pubkey`]) is a separate step, so this trait stays usable even for chains whose
@@ -195,9 +255,10 @@ pub trait Verifier {
     fn verify_chain(&self, chain: &[Vec<u8>]) -> Result<(), TlsError>;
 }
 
-/// Authenticates a chain by SPKI pinning: at least one certificate in `chain` must carry a
-/// pinned CA's public key (`pins::PINNED_CA_SPKI_SHA256`). A stand-in for full X.509 path
-/// validation until Phase 4's trust store lands.
+/// Authenticates a chain by *binding* its leaf to a pinned CA (`pins::PINNED_CA_SPKI_SHA256`): a
+/// pinned certificate must either be the leaf itself or have cryptographically issued it — merely
+/// appearing in the chain is not enough. A stand-in for full X.509 path validation until Phase 4's
+/// trust store lands.
 pub struct PinVerifier;
 
 impl Verifier for PinVerifier {
@@ -206,19 +267,33 @@ impl Verifier for PinVerifier {
     }
 }
 
-/// The pin-matching logic behind [`PinVerifier`], factored out so tests can exercise it
-/// against a test-local pin list without touching the real `pins::PINNED_CA_SPKI_SHA256`
-/// table.
+/// The pin-matching logic behind [`PinVerifier`], factored out so tests can exercise it against a
+/// test-local pin list without touching the real `pins::PINNED_CA_SPKI_SHA256` table.
+///
+/// Returns `Ok` **only** when the *leaf* (`chain[0]`) is authenticated by the pin, one of two ways:
+/// (a) the leaf's own SPKI is pinned (a direct leaf pin), or (b) some certificate in `chain[1..]`
+/// is a pinned CA that **actually issued the leaf** — its key verifies the leaf's signature, via
+/// [`verify_issued_by`]. Carrying a pinned SPKI *somewhere* in the chain is deliberately **not**
+/// enough: that was the MITM hole, where an attacker stapled the real pinned intermediate behind a
+/// self-signed leaf for the target host. Anything else is [`TlsError::PinMismatch`]; an empty chain
+/// is [`TlsError::BadCertificate`].
 fn verify_chain_against(chain: &[Vec<u8>], pinned: &[[u8; 32]]) -> Result<(), TlsError> {
-    if chain.is_empty() {
-        return Err(TlsError::BadCertificate);
+    let leaf = chain.first().ok_or(TlsError::BadCertificate)?;
+
+    // (a) Direct leaf pin: the leaf's own SPKI is pinned.
+    if pinned.contains(&sha256(&extract_spki(leaf)?)) {
+        return Ok(());
     }
-    for cert in chain {
-        let digest = sha256(&extract_spki(cert)?);
-        if pinned.contains(&digest) {
+
+    // (b) A pinned CA in chain[1..] that cryptographically issued the leaf. A malformed candidate
+    // is skipped (not fatal), so a valid pinned issuer later in the chain still authenticates.
+    for ca in &chain[1..] {
+        let Ok(spki) = extract_spki(ca) else { continue };
+        if pinned.contains(&sha256(&spki)) && verify_issued_by(ca, leaf).is_ok() {
             return Ok(());
         }
     }
+
     Err(TlsError::PinMismatch)
 }
 
@@ -275,6 +350,27 @@ mod tests {
     /// `openssl x509 -in leaf.der -inform der -pubkey -noout | openssl pkey -pubin -outform der | sha256sum`.
     const RSA_SPKI_SHA256: &str =
         "673a6bdad73de596ce0e2511cbf98a8e1f1df28292ff548452ecad027b3f1457";
+
+    // ---- P-256 issuance test chain, generated at plan-exec time to prove the pin binds the leaf
+    //   to the pinned CA (defeating the stapled-intermediate MITM). Three ECDSA prime256v1 certs:
+    //     openssl ecparam -name prime256v1 -genkey -noout -out ca.key
+    //     openssl req -x509 -new -key ca.key -sha256 -days 2 -subj /CN=blos-test-ca -out ca.pem
+    //     openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
+    //     openssl req -new -key leaf.key -subj /CN=api.anthropic.com -out leaf.csr
+    //     openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 \
+    //         -days 2 -out leaf.pem            # leaf ISSUED BY (signed by) the CA
+    //     openssl ecparam -name prime256v1 -genkey -noout -out attacker.key
+    //     openssl req -x509 -new -key attacker.key -sha256 -days 2 \
+    //         -subj /CN=api.anthropic.com -out attacker.pem   # self-signed, NOT signed by the CA
+    //   `openssl verify -CAfile ca.pem leaf.pem` => OK; each `openssl x509 … -outform der`.
+
+    /// Self-signed ECDSA-P256 CA (the pinned issuer in these tests).
+    const CHAIN_CA_DER: &str = "3082018430820129a00302010202147db0ecf4bbceaac5398214accba65afa96a9abf6300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313136353032355a170d3236303732333136353032355a30173115301306035504030c0c626c6f732d746573742d63613059301306072a8648ce3d020106082a8648ce3d0301070342000473186ef0d10b4e0d7f6e4a011f5d7c1b1b8a72cea7f51a4f13ef81ec458ce4bffc8fc1c26914e0a357e0370b01ce6ed606d6402bbac0cbc4e6b6983c3d2facc7a3533051301d0603551d0e04160414c50578a66c24480905243e66047bc772b360fca7301f0603551d23041830168014c50578a66c24480905243e66047bc772b360fca7300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034900304602210094a8d45715b92a00c1e9cab564f012fb8a829b27bc5cdbf5f698b322ca3d7d67022100bc5aa8ed5ed745ef72b93123eb2a6a502800d564f0f6bfc406fc2be2e0a6170d";
+    /// ECDSA-P256 leaf ISSUED BY (signed by) [`CHAIN_CA_DER`], for `CN=api.anthropic.com`.
+    const CHAIN_LEAF_DER: &str = "308201763082011da00302010202142e8ca3b3a066f05a2f98d05d26095002dcd5a3f0300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313136353032355a170d3236303732333136353032355a301c311a301806035504030c116170692e616e7468726f7069632e636f6d3059301306072a8648ce3d020106082a8648ce3d030107034200048f33257b173d568a4b238d83e6e33b51bc1e9b43e8e85fe9794b34b490527bf068b0c1c3a53d9becd1172ff8f20fc1f6c2b32f32258bd6ad1188729ab77bfef9a3423040301d0603551d0e041604140296c13232d5c057f2d7da2fe53864196e57e24c301f0603551d23041830168014c50578a66c24480905243e66047bc772b360fca7300a06082a8648ce3d040302034700304402201a72bd0da0ebdc697529391a83ad0fcb2bd9bc1631f27b84bcf81d7f3e7b93970220375a79a9356a37167450ebfa97c86975dd5d86ac17a2bf3b38470d50025c7585";
+    /// Self-signed ECDSA-P256 cert for `CN=api.anthropic.com`, **not** signed by [`CHAIN_CA_DER`]
+    /// — the on-path attacker's leaf in the stapled-intermediate MITM.
+    const CHAIN_ATTACKER_DER: &str = "3082018e30820133a003020102021410081dd5e03ba310657b229dad29ef67140b58a2300a06082a8648ce3d040302301c311a301806035504030c116170692e616e7468726f7069632e636f6d301e170d3236303732313136353032355a170d3236303732333136353032355a301c311a301806035504030c116170692e616e7468726f7069632e636f6d3059301306072a8648ce3d020106082a8648ce3d030107034200049094a5901ec97f39269d8b3432caf7dc860d5ef9c6d00eb619fa3c7d1cf030e452e4b47c5b02546ccc70c140bc26492beae50f221b0fecdee1975da770c304a1a3533051301d0603551d0e041604148609f8a6187dc53ba6c476b49579df75aa0e41f5301f0603551d230418301680148609f8a6187dc53ba6c476b49579df75aa0e41f5300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034900304602210089d6d34b245364598c7053e1b25cb67f56ba9225d1b2f49f2ed27937cdfce934022100cf75e5a861a313d9dff4371aea3b90ad073238c36a09bbbea08f202ef1d65c9d";
 
     #[test_case]
     fn extract_spki_matches_openssl_on_ec_cert() {
@@ -357,13 +453,74 @@ mod tests {
     }
 
     #[test_case]
-    fn pin_verifier_checks_every_cert_in_the_chain() {
-        // The pinned cert is 2nd in the chain (e.g. an intermediate CA behind the leaf);
-        // verify_chain_against must not stop at the first (unpinned) certificate.
-        let ec_der = h(EC_LEAF_DER);
-        let rsa_der = h(RSA_LEAF_DER);
-        let pinned = [sha256(&extract_spki(&rsa_der).unwrap())];
-        let chain = vec![ec_der, rsa_der];
+    fn verify_issued_by_accepts_real_issuance() {
+        // The CA really did sign the leaf (openssl verify => OK): verify_issued_by must confirm it.
+        let ca = h(CHAIN_CA_DER);
+        let leaf = h(CHAIN_LEAF_DER);
+        assert_eq!(verify_issued_by(&ca, &leaf), Ok(()));
+    }
+
+    #[test_case]
+    fn verify_issued_by_rejects_a_non_issuer() {
+        // The attacker's self-signed leaf was NOT signed by the CA: the CA's key must fail to
+        // verify its tbsCertificate signature.
+        let ca = h(CHAIN_CA_DER);
+        let attacker = h(CHAIN_ATTACKER_DER);
+        assert_eq!(
+            verify_issued_by(&ca, &attacker),
+            Err(TlsError::BadCertificate)
+        );
+    }
+
+    #[test_case]
+    fn pin_binds_leaf_to_ca_accepts_real_chain() {
+        // Pin the CA; chain = [leaf, ca] where the CA really issued the leaf (branch b). This is
+        // the production shape: leaf's own SPKI is not pinned, but the pinned CA in chain[1..]
+        // signed it.
+        let ca = h(CHAIN_CA_DER);
+        let leaf = h(CHAIN_LEAF_DER);
+        let pinned = [sha256(&extract_spki(&ca).unwrap())];
+        let chain = vec![leaf, ca];
+        assert_eq!(verify_chain_against(&chain, &pinned), Ok(()));
+    }
+
+    #[test_case]
+    fn pin_binds_leaf_to_ca_blocks_stapled_intermediate_mitm() {
+        // THE EXPLOIT: an on-path attacker staples the real pinned CA behind a self-signed leaf
+        // for the target host. chain = [attacker_leaf, ca], CA pinned. Old "any pinned cert
+        // present => Ok" semantics accepted this; the binding check must reject it, because the CA
+        // did not issue the attacker's leaf.
+        let ca = h(CHAIN_CA_DER);
+        let attacker = h(CHAIN_ATTACKER_DER);
+        let pinned = [sha256(&extract_spki(&ca).unwrap())];
+        let chain = vec![attacker, ca];
+        assert_eq!(
+            verify_chain_against(&chain, &pinned),
+            Err(TlsError::PinMismatch)
+        );
+    }
+
+    #[test_case]
+    fn pin_binds_leaf_to_ca_rejects_a_wrong_pin() {
+        // A real, correctly-issued chain still fails closed when the pin doesn't match the CA.
+        let ca = h(CHAIN_CA_DER);
+        let leaf = h(CHAIN_LEAF_DER);
+        let wrong_pin = [0u8; 32];
+        let chain = vec![leaf, ca];
+        assert_eq!(
+            verify_chain_against(&chain, &[wrong_pin]),
+            Err(TlsError::PinMismatch)
+        );
+    }
+
+    #[test_case]
+    fn pin_accepts_a_direct_leaf_pin_even_with_an_issuer_present() {
+        // Branch (a): pinning the leaf's own SPKI authenticates it directly, regardless of what
+        // else is in the chain (supports a future leaf-pin).
+        let ca = h(CHAIN_CA_DER);
+        let leaf = h(CHAIN_LEAF_DER);
+        let pinned = [sha256(&extract_spki(&leaf).unwrap())];
+        let chain = vec![leaf.clone(), ca];
         assert_eq!(verify_chain_against(&chain, &pinned), Ok(()));
     }
 

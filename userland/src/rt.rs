@@ -873,10 +873,18 @@ pub mod http {
     /// Read a full response into `buf`: loop [`TlsStream::recv`] into it, advancing the offset,
     /// until a call reports `0` (the peer closed, or the read timed out) or `buf` is full. Returns
     /// the number of bytes read.
-    pub fn read_response(s: &TlsStream, buf: &mut [u8]) -> usize {
+    ///
+    /// `timeout_ms` bounds each individual `recv`, so it must cover the response's *time to first
+    /// byte*, not merely the gap between records. A non-streaming Claude completion
+    /// (`"stream":false`) sends nothing until the whole reply has been generated — that can be tens
+    /// of seconds — so `/bin/claude` passes ~120_000; `/bin/https`, fetching ordinary pages, uses a
+    /// much shorter bound. Because the request carries `connection: close`, the server writes the
+    /// whole response and then closes the TCP connection, which surfaces as a final `recv` of `0`
+    /// that ends the loop.
+    pub fn read_response(s: &TlsStream, buf: &mut [u8], timeout_ms: u64) -> usize {
         let mut off = 0;
         while off < buf.len() {
-            let n = s.recv(&mut buf[off..], 5_000) as usize;
+            let n = s.recv(&mut buf[off..], timeout_ms) as usize;
             if n == 0 {
                 break;
             }

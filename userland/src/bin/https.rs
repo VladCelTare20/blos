@@ -93,7 +93,7 @@ fn main() -> u64 {
     stream.send(req);
 
     let resp_buf = scratch();
-    let resp_len = http::read_response(&stream, resp_buf);
+    let resp_len = http::read_response(&stream, resp_buf, 15_000);
     if resp_len == 0 {
         println!("https: no response from {host}:{port}");
         return 1;

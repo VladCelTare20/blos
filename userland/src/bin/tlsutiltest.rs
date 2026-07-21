@@ -1,8 +1,12 @@
 //! `tlsutiltest` — exercises the pure, no-alloc HTTP/JSON helpers in `rt` (`json::escape`,
 //! `json::find_string`, `http::parse_status`, `http::decode_chunked`, `http::request`) against
-//! known input/output pairs. These functions touch no syscall, so a native run (no QEMU networking
-//! needed) is enough to prove them. Exits 0 only if every assertion holds; a distinct nonzero code
-//! identifies the first failure (see the comments below for what each code means).
+//! known input/output pairs, including the paths `/bin/claude` and `/bin/https` depend on but the
+//! original C2 suite didn't cover: an escaped quote inside a JSON string value, a `\uXXXX` BMP
+//! escape, a malformed chunk-size line, and `http::request` refusing (rather than silently
+//! truncating) a request that doesn't fit its buffer. These functions touch no syscall, so a
+//! native run (no QEMU networking needed) is enough to prove them. Exits 0 only if every assertion
+//! holds; a distinct nonzero code identifies the first failure (see the comments below for what
+//! each code means).
 #![no_std]
 #![no_main]
 
@@ -86,24 +90,63 @@ fn main() -> u64 {
     let mut req = [0u8; 256];
     let headers = [("X-Test", "1")];
     let body = b"hi";
-    let r = http::request(&mut req, "POST", "example.com", "/x", &headers, body);
-    if !contains(r, b"POST /x HTTP/1.1\r\n") {
+    let Some(r) = http::request(&mut req, "POST", "example.com", "/x", &headers, body) else {
         return 16;
-    }
-    if !contains(r, b"Host: example.com\r\n") {
+    };
+    if !contains(r, b"POST /x HTTP/1.1\r\n") {
         return 17;
     }
-    if !contains(r, b"Content-Length: 2\r\n") {
+    if !contains(r, b"Host: example.com\r\n") {
         return 18;
     }
-    if !contains(r, b"X-Test: 1\r\n") {
+    if !contains(r, b"Content-Length: 2\r\n") {
         return 19;
     }
-    if !contains(r, b"Connection: close\r\n\r\n") {
+    if !contains(r, b"X-Test: 1\r\n") {
         return 20;
     }
-    if !r.ends_with(b"hi") {
+    if !contains(r, b"Connection: close\r\n\r\n") {
         return 21;
+    }
+    if !r.ends_with(b"hi") {
+        return 22;
+    }
+
+    // http::request: `None` — not a truncated-but-well-formed-looking request — when `buf` can't
+    // hold the whole thing. Folded in from the C2 review: this is exactly the silent-truncation
+    // bug the `Option` return was added to close.
+    let mut tiny_req = [0u8; 8];
+    if http::request(&mut tiny_req, "POST", "example.com", "/x", &headers, body).is_some() {
+        return 23;
+    }
+
+    // json::find_string: an escaped quote inside the value round-trips to a literal `"`, not a
+    // premature string terminator.
+    let hay2 = br#"{"text":"say \"hi\""}"#;
+    let mut out2 = [0u8; 32];
+    let Some(n2) = json::find_string(hay2, "text", &mut out2) else {
+        return 24;
+    };
+    if &out2[..n2] != b"say \"hi\"" {
+        return 25;
+    }
+
+    // json::find_string: a `\uXXXX` escape decodes the BMP code point to its UTF-8 encoding
+    // (U+2603 SNOWMAN, a 3-byte sequence — exercises more than the Latin-1 subrange).
+    let hay3 = b"{\"text\":\"snow\\u2603man\"}";
+    let mut out3 = [0u8; 32];
+    let Some(n3) = json::find_string(hay3, "text", &mut out3) else {
+        return 26;
+    };
+    if &out3[..n3] != "snow\u{2603}man".as_bytes() {
+        return 27;
+    }
+
+    // http::decode_chunked: a malformed (non-hex) chunk-size line reports `None` — no panic, no
+    // garbage output.
+    let mut dec3 = [0u8; 16];
+    if http::decode_chunked(b"zz\r\nhello\r\n0\r\n\r\n", &mut dec3).is_some() {
+        return 28;
     }
 
     println!(

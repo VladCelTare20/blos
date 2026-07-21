@@ -777,23 +777,32 @@ impl Exit for u64 {
 pub mod http {
     use super::TlsStream;
 
-    /// A truncating cursor writer into a fixed buffer: appends beyond `buf`'s capacity are simply
-    /// dropped, so [`request`] never panics on a too-small buffer — its output is always a
-    /// well-formed prefix of the intended request, just possibly incomplete.
+    /// A truncating cursor writer into a fixed buffer: an append beyond `buf`'s capacity drops the
+    /// excess bytes (so [`Writer`] itself never panics) but latches [`Writer::overflowed`], so
+    /// [`request`] can refuse to hand back a request that would silently misstate its own
+    /// `Content-Length` — see [`Writer::finish`].
     struct Writer<'a> {
         buf: &'a mut [u8],
         off: usize,
+        overflowed: bool,
     }
 
     impl<'a> Writer<'a> {
         fn new(buf: &'a mut [u8]) -> Self {
-            Writer { buf, off: 0 }
+            Writer {
+                buf,
+                off: 0,
+                overflowed: false,
+            }
         }
 
         fn write(&mut self, data: &[u8]) {
             let n = core::cmp::min(data.len(), self.buf.len() - self.off);
             self.buf[self.off..self.off + n].copy_from_slice(&data[..n]);
             self.off += n;
+            if n < data.len() {
+                self.overflowed = true;
+            }
         }
 
         /// Append `v` in decimal (no leading zeros, `0` prints as `"0"`).
@@ -813,14 +822,25 @@ pub mod http {
             self.write(&tmp[i..]);
         }
 
-        fn finish(self) -> &'a [u8] {
-            &self.buf[..self.off]
+        /// The filled prefix of `buf`, or `None` if any [`Writer::write`] overflowed — every byte
+        /// the caller asked for either landed in `buf` or the whole thing is refused, so a caller
+        /// never gets a well-formed-looking-but-truncated request with a `Content-Length` that
+        /// doesn't match what was actually written to the wire.
+        fn finish(self) -> Option<&'a [u8]> {
+            if self.overflowed {
+                None
+            } else {
+                Some(&self.buf[..self.off])
+            }
         }
     }
 
     /// Write an HTTP/1.1 request into `buf`: the request line, `Host`, each of `headers` in order,
     /// a `Content-Length` matching `body`, `Connection: close`, the blank line, then `body` itself.
-    /// Returns the filled prefix of `buf`.
+    /// Returns the filled prefix of `buf`, or `None` if `buf` is too small to hold the whole
+    /// request — callers must treat that as a clean error, not send the truncated prefix (a
+    /// truncated request can still look well-formed while its `Content-Length` overstates the body
+    /// that actually made it onto the wire).
     pub fn request<'a>(
         buf: &'a mut [u8],
         method: &str,
@@ -828,7 +848,7 @@ pub mod http {
         path: &str,
         headers: &[(&str, &str)],
         body: &[u8],
-    ) -> &'a [u8] {
+    ) -> Option<&'a [u8]> {
         let mut w = Writer::new(buf);
         w.write(method.as_bytes());
         w.write(b" ");

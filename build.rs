@@ -51,6 +51,8 @@ const PROGRAMS: &[&str] = &[
     "sectest",
     "aslrprobe",
     "tlsutiltest",
+    "claude",
+    "https",
 ];
 
 fn main() {

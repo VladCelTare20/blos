@@ -368,3 +368,7 @@ harness = false
 [[test]]
 name = "tlsutil"
 harness = false
+
+[[test]]
+name = "claude_no_key"
+harness = false

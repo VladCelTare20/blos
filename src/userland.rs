@@ -88,6 +88,11 @@ pub static SECTEST: &[u8] = include_bytes!(env!("USERLAND_SECTEST"));
 pub static ASLRPROBE: &[u8] = include_bytes!(env!("USERLAND_ASLRPROBE"));
 /// `/bin/tlsutiltest` — exercises `rt`'s no-alloc HTTP/JSON helpers (see `tests/tlsutil.rs`).
 pub static TLSUTILTEST: &[u8] = include_bytes!(env!("USERLAND_TLSUTILTEST"));
+/// `/bin/claude` — a native Claude Messages API client over the kernel TLS stack (see
+/// `tests/claude_no_key.rs`).
+pub static CLAUDE: &[u8] = include_bytes!(env!("USERLAND_CLAUDE"));
+/// `/bin/https` — a curl-lite HTTPS client over the kernel TLS stack.
+pub static HTTPS: &[u8] = include_bytes!(env!("USERLAND_HTTPS"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -134,6 +139,8 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/sectest", SECTEST),
     ("/bin/aslrprobe", ASLRPROBE),
     ("/bin/tlsutiltest", TLSUTILTEST),
+    ("/bin/claude", CLAUDE),
+    ("/bin/https", HTTPS),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

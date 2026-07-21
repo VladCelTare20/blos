@@ -216,6 +216,10 @@ pub fn identity_map(
 
 /// Map a device MMIO frame (`phys`) to a chosen virtual address as writable and
 /// uncacheable — used for the Local APIC / IO-APIC register pages.
+///
+/// MMIO windows sit in the kernel high half; map them at boot, before the first `AddressSpace::new`
+/// — a high-half L4 *slot* first populated after the first process exists would not propagate into
+/// the L4 tables already cloned to live processes (see `AddressSpace::new`).
 pub fn map_mmio(
     mapper: &mut OffsetPageTable,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,

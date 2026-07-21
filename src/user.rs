@@ -76,18 +76,19 @@ pub const SYS_TLS_SEND: u64 = 47;
 pub const SYS_TLS_RECV: u64 = 48;
 pub const SYS_TLS_CLOSE: u64 = 49;
 
-/// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
-/// a program can never trick the kernel into reading or writing kernel memory on its behalf.
+/// PIE placement window (a 512 GiB slice of L4[1]): where the loader randomizes a program's image
+/// base (see [`aslr_base`]). This bounds *placement*, not pointer validity — a running process may
+/// legitimately map (and pass the kernel pointers into) anywhere in the low canonical half.
 const USER_REGION_START: u64 = 0x80_0000_0000;
-const USER_REGION_END: u64 = 0x100_0000_0000;
+/// A user vaddr is valid iff `0x1000 <= a < USER_ADDR_END` — the low canonical half.
+/// (Page 0 stays unmapped as a null guard; the high half is kernel-only.) Syscall pointer
+/// arguments must fall inside `[0x1000, USER_ADDR_END)` so a program can never trick the kernel
+/// into reading or writing kernel memory on its behalf.
+pub const USER_ADDR_END: u64 = 0x0000_8000_0000_0000; // == (KERNEL_L4_START as u64) << 39
 /// Cap on a single syscall's user buffer, so a bogus length can't run the kernel off into
 /// unmapped memory or spin forever.
 const MAX_SYSCALL_BUF: u64 = 1 << 20;
 
-/// Userspace lives entirely under L4 slot 1 (`0x80_0000_0000`..`0xFF_FFFF_FFFF`), a 512 GiB
-/// region the kernel never maps — so a process can be given a *private* L4[1] subtree while
-/// sharing every kernel entry. Code loads at the base; the stack tops out near the slot's end.
-pub const USER_L4_INDEX: usize = 1;
 /// Conventional load address for the built-in demo programs (a static, non-PIE layout).
 pub const DEMO_LOAD_ADDR: u64 = 0x80_0000_0000;
 /// Where a loaded program's user stack tops out (also under L4[1]), and its size. Programs keep
@@ -1120,23 +1121,24 @@ fn sys_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> u64 {
     crate::fs::rename(&from, &to).map_or(u64::MAX, |()| 0)
 }
 
-/// Validate that `[ptr, ptr+len)` lies wholly within the user region, and view it as a slice.
-/// Returns `None` (→ the syscall reports an error) for any out-of-range or oversized request.
+/// Validate that `[ptr, ptr+len)` lies wholly within the low canonical half (`[0x1000,
+/// USER_ADDR_END)`), and view it as a slice. Returns `None` (→ the syscall reports an error) for
+/// any out-of-range or oversized request.
 pub(crate) fn user_bytes(ptr: u64, len: u64) -> Option<&'static [u8]> {
     if len > MAX_SYSCALL_BUF {
         return None;
     }
     let end = ptr.checked_add(len)?;
-    if ptr < USER_REGION_START || end > USER_REGION_END {
+    if ptr < 0x1000 || end > USER_ADDR_END {
         return None;
     }
-    // The range is in the user window, but a page inside it may be unmapped — dereferencing that
+    // The range is in the low half, but a page inside it may be unmapped — dereferencing that
     // from a syscall (CPL 0) would panic the kernel, not fault the process. Confirm every page is
     // actually mapped and user-readable first, so a bad pointer becomes a syscall error instead.
     if !crate::process::user_range_mapped(ptr, len, false) {
         return None;
     }
-    // SAFETY: the range is bounded, confined to the user window, and now verified mapped +
+    // SAFETY: the range is bounded, confined to the low half, and now verified mapped +
     // user-accessible in the current address space; the borrow lives only for this syscall.
     Some(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
 }
@@ -1147,7 +1149,7 @@ pub(crate) fn user_bytes_mut(ptr: u64, len: u64) -> Option<&'static mut [u8]> {
         return None;
     }
     let end = ptr.checked_add(len)?;
-    if ptr < USER_REGION_START || end > USER_REGION_END {
+    if ptr < 0x1000 || end > USER_ADDR_END {
         return None;
     }
     // As `user_bytes`, but the buffer is written: require every page mapped, user-accessible, and
@@ -1772,10 +1774,11 @@ pub fn load_elf(
     let phnum = rd_u16(elf, 56) as usize;
 
     // ASLR: a position-independent executable (ET_DYN = 3) is relocated to a **random base inside
-    // the user window (L4[1])** — we shift every address by `delta` and apply its
+    // the placement window (L4[1])** — we shift every address by `delta` and apply its
     // R_X86_64_RELATIVE relocations. `delta` is chosen so the image's lowest page lands at a random
-    // page-aligned address in L4[1], well clear of the stack; a program must never land in L4[0]
-    // (whose page tables are shared with the kernel and every other process). A fixed executable
+    // page-aligned address in L4[1], well clear of the stack. The whole low half is now private to
+    // the process, so any low-half base would be valid; L4[1] is simply the conventional slot. A
+    // fixed executable
     // (ET_EXEC = 2, the hand-assembled demos) loads at its link address (delta 0).
     let is_pie = rd_u16(elf, 16) == 3;
     let delta = if is_pie {
@@ -1790,7 +1793,13 @@ pub fn load_elf(
     } else {
         0
     };
-    let entry = rd_u64(elf, 24) + delta;
+    // SECURITY: bound the entry point to the low canonical half. A non-canonical entry would `#GP`
+    // the later `iretq` in `enter_ring3` *in ring 0* → kernel panic (DoS); a kernel-half entry would
+    // hand ring 3 a kernel address. The checked add also refuses a wrapping `e_entry + delta`.
+    let entry = rd_u64(elf, 24).checked_add(delta)?;
+    if !(0x1000..USER_ADDR_END).contains(&entry) {
+        return None; // entry point escapes the low canonical half
+    }
 
     for i in 0..phnum {
         let ph = phoff + i * phentsize;
@@ -1799,9 +1808,19 @@ pub fn load_elf(
         }
         let pflags = rd_u32(elf, ph + 4);
         let offset = rd_u64(elf, ph + 8) as usize;
-        let vaddr = rd_u64(elf, ph + 16) + delta;
+        let vaddr = rd_u64(elf, ph + 16).checked_add(delta)?; // final address, no wrap of p_vaddr + delta
         let filesz = rd_u64(elf, ph + 32) as usize;
         let memsz = rd_u64(elf, ph + 40);
+
+        // SECURITY: bound every segment's final placement to the low canonical half (defense in
+        // depth, mirroring the Linux loader in `crate::linux::load`). A segment that landed in the
+        // kernel high half would let `copy_to_user` overwrite kernel memory through the physical
+        // map; a non-canonical address would panic `VirtAddr::new` downstream. The checked adds
+        // also refuse a wrapping `p_vaddr + delta` or `vaddr + memsz`.
+        let seg_end = vaddr.checked_add(memsz)?; // no overflow of vaddr + memsz
+        if vaddr < 0x1000 || seg_end > USER_ADDR_END {
+            return None; // segment escapes the low canonical half — reject the whole load
+        }
 
         // W^X: honour the segment's flags — writable only if PF_W (0x2), executable only if PF_X
         // (0x1). A writable segment is therefore mapped non-executable, and code non-writable.
@@ -1957,7 +1976,15 @@ fn apply_relocations(
         if r_info & 0xFFFF_FFFF != 8 {
             continue; // only R_X86_64_RELATIVE (type 8)
         }
-        let target = r_offset + delta;
+        // SECURITY: bound the relocation target to the low canonical half BEFORE touching the
+        // physical map. `r_offset` comes straight from the attacker-controlled relocation table, so
+        // an unbounded `target` would let a crafted PIE patch 8 bytes of live kernel memory through
+        // the writable physical map (bypassing the page's RO/NX), or panic `VirtAddr::new` on a
+        // non-canonical address (DoS). The checked adds also refuse a wrapping `r_offset + delta`.
+        let target = r_offset.checked_add(delta)?; // no wrap
+        if target < 0x1000 || target.checked_add(8)? > USER_ADDR_END {
+            return None; // relocation target escapes the low canonical half — reject the load
+        }
         let phys = mapper.translate_addr(VirtAddr::new(target))?;
         // SAFETY: `phys` backs a mapped user page reachable via the physical map; 8 aligned bytes.
         unsafe {

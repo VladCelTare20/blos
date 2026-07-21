@@ -28,8 +28,9 @@ pub const SECTOR_SIZE: usize = 512;
 /// Sectors per transfer this driver supports in one command (the DMA buffer is one 4 KiB page).
 const MAX_SECTORS: u16 = (4096 / SECTOR_SIZE) as u16;
 
-/// Virtual base the controller's ABAR register window is mapped to (distinct from the NIC's).
-const ABAR_VIRT: u64 = 0x0000_6000_0200_0000;
+/// Virtual base the controller's ABAR register window is mapped to (distinct from the NIC's;
+/// kernel-managed high-band device MMIO cluster, base 0xFFFF_D000_0000_0000).
+const ABAR_VIRT: u64 = 0xFFFF_D000_0200_0000;
 
 // --- Generic host-control registers (relative to ABAR). ---
 const GHC: u64 = 0x04; // global host control

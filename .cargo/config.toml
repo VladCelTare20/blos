@@ -8,6 +8,12 @@ target = "x86_64-blos.json"
 # /root/blos/boot-runner/Cargo.toml
 runner = "/root/blos/boot-runner/target/release/boot-runner"
 
+[target.x86_64-blos]
+# Relink the kernel into the higher half (top of the canonical address space) so the low
+# half is free for non-PIE Linux binaries loaded at their fixed 0x400000. bootloader 0.11
+# maps an ET_EXEC kernel at its own ELF p_vaddr, so moving the link address is sufficient.
+rustflags = ["-C", "link-arg=--image-base=0xffffffff80000000"]
+
 [unstable]
 build-std = ["core", "compiler_builtins", "alloc"]
 build-std-features = ["compiler-builtins-mem"]

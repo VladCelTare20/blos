@@ -189,6 +189,10 @@ static ALLOCATOR: MagazineHeap = MagazineHeap::empty();
 
 /// Map the heap region and hand it to the global allocator. Call once, after paging
 /// and the frame allocator are up.
+///
+/// Must run at boot, before the first `AddressSpace::new`: `HEAP_START` occupies a high-half L4
+/// slot, and a high-half L4 *slot* first populated after the first process exists would not
+/// propagate into the L4 tables already cloned to live processes (see `AddressSpace::new`).
 pub fn init_heap(
     mapper: &mut impl Mapper<Size4KiB>,
     frame_allocator: &mut impl FrameAllocator<Size4KiB>,

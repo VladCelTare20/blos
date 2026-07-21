@@ -59,8 +59,9 @@ const RX_STAT_DD: u8 = 1 << 0; // descriptor done
 const NUM_RX: usize = 32;
 const NUM_TX: usize = 32;
 const BUF_SIZE: usize = 2048;
-/// Virtual base the NIC's BAR0 register window is mapped to.
-const MMIO_VIRT: u64 = 0x0000_6000_0100_0000;
+/// Virtual base the NIC's BAR0 register window is mapped to (kernel-managed high-band
+/// device MMIO cluster, base 0xFFFF_D000_0000_0000).
+const MMIO_VIRT: u64 = 0xFFFF_D000_0100_0000;
 
 /// Legacy receive descriptor (16 bytes).
 #[repr(C)]

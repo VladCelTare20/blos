@@ -11,7 +11,8 @@ use crate::acpi::AcpiInfo;
 use crate::{apic, memory, serial_println};
 use core::sync::atomic::{AtomicUsize, Ordering};
 use x86_64::registers::control::Cr3;
-use x86_64::structures::paging::{FrameAllocator, OffsetPageTable, Size4KiB};
+use x86_64::structures::paging::{FrameAllocator, Mapper, OffsetPageTable, Page, Size4KiB};
+use x86_64::VirtAddr;
 
 /// Physical address the trampoline is copied to (SIPI vector = this >> 12 = 0x08).
 const TRAMPOLINE_PHYS: u64 = 0x8000;
@@ -212,6 +213,26 @@ pub fn boot_aps(
         if CPUS_ONLINE.load(Ordering::SeqCst) == before {
             serial_println!("WARNING: AP apic_id {} did not come online", apic_id);
         }
+    }
+
+    // Every AP has now either reported online or been given up on — the trampoline will not
+    // be entered again, so its low identity mapping can come down. `unmap` clears only the
+    // leaf (L1) entry: the `0x8000` translation is gone, so nothing can execute or read the
+    // trampoline page again. It does NOT prune the intermediate tables, so the PML4 slot-0
+    // entry stays present (pointing at a now-empty chain) — harmless, since the kernel runs
+    // entirely in the high half and never touches slot 0, and the canonical high/low split
+    // shares only the high-half slots (256..512) into each process, never slot 0. Removing
+    // the stale executable low mapping is correct hygiene regardless.
+    //
+    // Do NOT deallocate the returned frame: `identity_map` built it straight from
+    // `TRAMPOLINE_PHYS` (`PhysFrame::containing_address`), not via `frame_allocator`, because
+    // the trampoline lives in low reserved memory (below 1 MiB) that the frame allocator
+    // never owned. Freeing it here would hand the allocator a frame it never allocated,
+    // corrupting the free list.
+    let page = Page::<Size4KiB>::containing_address(VirtAddr::new(TRAMPOLINE_PHYS));
+    match mapper.unmap(page) {
+        Ok((_frame, flush)) => flush.flush(),
+        Err(e) => serial_println!("WARNING: failed to unmap AP trampoline page: {:?}", e),
     }
 
     // Every online core has now installed its per-CPU block, so the allocator's magazine fast

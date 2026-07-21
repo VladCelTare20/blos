@@ -27,8 +27,9 @@ use crate::pci::{self, PciDevice};
 use core::sync::atomic::{fence, Ordering};
 use spin::Mutex;
 
-/// Virtual base the controller's register window (BAR0) is mapped to (distinct from NIC/AHCI).
-const MMIO_VIRT: u64 = 0x0000_6000_0300_0000;
+/// Virtual base the controller's register window (BAR0) is mapped to (distinct from NIC/AHCI;
+/// kernel-managed high-band device MMIO cluster, base 0xFFFF_D000_0000_0000).
+const MMIO_VIRT: u64 = 0xFFFF_D000_0300_0000;
 
 // --- Capability registers (relative to BAR0). ---
 const CAP_CAPLENGTH: u64 = 0x00; // low byte: operational-register offset; +2: HCIVERSION

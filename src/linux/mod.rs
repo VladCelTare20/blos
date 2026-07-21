@@ -404,7 +404,11 @@ fn sys_brk(pid: u64, addr: u64) -> u64 {
     let cur = x86_64::instructions::interrupts::without_interrupts(|| {
         *BRK.lock().get(&pid).unwrap_or(&0)
     });
-    if addr == 0 || addr <= cur {
+    // A query (addr == 0), a shrink/no-op (addr <= cur), or an out-of-range target all report the
+    // current break unchanged — Linux `brk` returns the old break on failure. Bounding `addr` below
+    // `USER_ADDR_END` keeps `map_user_range`/`VirtAddr::new` from ever seeing a non-canonical page
+    // (a crafted non-canonical `addr` would otherwise panic the kernel — DoS).
+    if addr == 0 || addr <= cur || addr >= user::USER_ADDR_END {
         return cur;
     }
     let old_page = (cur + 0xFFF) & !0xFFF;
@@ -546,18 +550,32 @@ pub fn load(
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 {
         return None;
     }
-    if user::rd_u16(elf, 16) != 3 || user::rd_u16(elf, 18) != 0x3E {
-        return None; // must be ET_DYN (static-PIE) x86-64
+    let e_type = user::rd_u16(elf, 16);
+    if (e_type != 2 && e_type != 3) || user::rd_u16(elf, 18) != 0x3E {
+        return None; // ET_EXEC (non-PIE) or ET_DYN (static-PIE), x86-64 only
     }
     let e_entry = user::rd_u64(elf, 24);
     let e_phoff = user::rd_u64(elf, 32);
     let e_phentsize = user::rd_u16(elf, 54) as u64;
     let e_phnum = user::rd_u16(elf, 56) as u64;
 
-    // Load base inside L4[1], above native programs, below the stack.
-    const BASE: u64 = 0x0000_0088_0000_0000;
+    // Non-PIE ET_EXEC loads at its baked-in link address (0x400000, literal); ET_DYN relocates to
+    // a base inside L4[1], above native programs, below the stack.
+    let base: u64 = if e_type == 2 {
+        0
+    } else {
+        0x0000_0088_0000_0000
+    };
 
-    let mut brk_end = BASE;
+    // SECURITY: bound the entry point to the low canonical half. A non-canonical entry would `#GP`
+    // the later `iretq` in `enter_ring3` *in ring 0* → kernel panic (DoS); a kernel-half entry would
+    // hand ring 3 a kernel address. The checked add also refuses a wrapping `base + e_entry`.
+    let entry = base.checked_add(e_entry)?;
+    if !(0x1000..user::USER_ADDR_END).contains(&entry) {
+        return None; // entry point escapes the low canonical half
+    }
+
+    let mut brk_end = base;
     for i in 0..e_phnum {
         let ph = (e_phoff + i * e_phentsize) as usize;
         if ph + 56 > elf.len() || user::rd_u32(elf, ph) != 1 {
@@ -565,9 +583,21 @@ pub fn load(
         }
         let pflags = user::rd_u32(elf, ph + 4);
         let offset = user::rd_u64(elf, ph + 8) as usize;
-        let vaddr = BASE + user::rd_u64(elf, ph + 16);
+        let vaddr = base.checked_add(user::rd_u64(elf, ph + 16))?; // no wrap of base + p_vaddr
         let filesz = user::rd_u64(elf, ph + 32) as usize;
         let memsz = user::rd_u64(elf, ph + 40);
+
+        // SECURITY: bound every PT_LOAD to the low canonical half. This loader is reachable from
+        // unprivileged userspace (`linux_execve` runs an *arbitrary* on-disk ELF, checking only the
+        // 4-byte magic), so without this a crafted `p_vaddr` in the kernel high half would make
+        // `copy_to_user` write attacker bytes *through the physical map* into live kernel `.text`/
+        // `.data`, bypassing the page's RO/NX flags → ring-0 code execution. The checked adds also
+        // refuse a wrapping `base + p_vaddr` or `vaddr + memsz`, and staying below `USER_ADDR_END`
+        // guarantees `VirtAddr::new` downstream never sees a non-canonical address (no DoS panic).
+        let seg_end = vaddr.checked_add(memsz)?; // no overflow of vaddr + memsz
+        if vaddr < 0x1000 || seg_end > user::USER_ADDR_END {
+            return None; // segment escapes the low canonical half — reject the whole load
+        }
 
         let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         if pflags & 0x2 != 0 {
@@ -588,21 +618,21 @@ pub fn load(
     let stack_top = user::user_stack_top();
     user::map_user_stack(mapper, fa, phys_offset);
     let auxv: [(u64, u64); 9] = [
-        (3, BASE + e_phoff), // AT_PHDR
-        (4, e_phentsize),    // AT_PHENT
-        (5, e_phnum),        // AT_PHNUM
-        (6, 0x1000),         // AT_PAGESZ
-        (7, 0),              // AT_BASE (no interpreter)
-        (9, BASE + e_entry), // AT_ENTRY
-        (11, 0),             // AT_UID
-        (12, 0),             // AT_EUID
-        (16, 0),             // AT_HWCAP
+        (3, base.checked_add(e_phoff)?), // AT_PHDR — checked, consistent with entry/vaddr above
+        (4, e_phentsize),                // AT_PHENT
+        (5, e_phnum),                    // AT_PHNUM
+        (6, 0x1000),                     // AT_PAGESZ
+        (7, 0),                          // AT_BASE (no interpreter)
+        (9, entry),                      // AT_ENTRY
+        (11, 0),                         // AT_UID
+        (12, 0),                         // AT_EUID
+        (16, 0),                         // AT_HWCAP
     ];
     let rsp = user::build_linux_stack(mapper, phys_offset, stack_top, argv, envp, &auxv, path)?;
 
     Some((
         UserImage {
-            entry: BASE + e_entry,
+            entry,
             stack_top: rsp,
         },
         brk_end,

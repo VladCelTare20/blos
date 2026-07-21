@@ -17,6 +17,7 @@ pub mod handshake;
 pub mod keyschedule;
 pub mod pins;
 pub mod record;
+pub mod session;
 pub mod x509_spki;
 
 use crate::crypto::hkdf::expand_label;

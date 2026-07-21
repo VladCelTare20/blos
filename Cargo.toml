@@ -360,3 +360,7 @@ harness = false
 [[test]]
 name = "tls"
 harness = false
+
+[[test]]
+name = "tls_syscall"
+harness = false

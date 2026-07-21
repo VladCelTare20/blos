@@ -71,6 +71,10 @@ pub const SYS_SCREEN_DIMS: u64 = 42;
 pub const SYS_GETUID: u64 = 43;
 pub const SYS_SETUID: u64 = 44;
 pub const SYS_SECCOMP: u64 = 45;
+pub const SYS_TLS_CONNECT: u64 = 46;
+pub const SYS_TLS_SEND: u64 = 47;
+pub const SYS_TLS_RECV: u64 = 48;
+pub const SYS_TLS_CLOSE: u64 = 49;
 
 /// User virtual-address window (all of L4[1]); syscall pointer arguments must fall inside it so
 /// a program can never trick the kernel into reading or writing kernel memory on its behalf.
@@ -1460,6 +1464,41 @@ fn sys_tcp_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64
     n
 }
 
+/// `tls_connect(host_ptr, host_len, port)` → a TLS session handle, or `u64::MAX` on failure (DNS,
+/// TCP connect, or the TLS 1.3 handshake).
+fn sys_tls_connect(host_ptr: u64, host_len: u64, port: u64) -> u64 {
+    let Some(host) = user_path(host_ptr, host_len) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    crate::tls::session::connect(pid, host, port as u16).unwrap_or(u64::MAX)
+}
+
+/// `tls_send(handle, buf, len)` → bytes sent, or `u64::MAX` for a bad/foreign handle or a send
+/// failure.
+fn sys_tls_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
+    let Some(data) = user_bytes(buf_ptr, buf_len) else {
+        return u64::MAX;
+    };
+    let pid = crate::sched::thread::current_user_pid();
+    crate::tls::session::send(handle, pid, data).map_or(u64::MAX, |n| n as u64)
+}
+
+/// `tls_recv(handle, buf, buf_cap, timeout_ms)` → bytes received (0 = none / timeout), or
+/// `u64::MAX` for a bad/foreign handle.
+fn sys_tls_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64 {
+    let pid = crate::sched::thread::current_user_pid();
+    let Some(data) = crate::tls::session::recv(handle, pid, timeout_ms) else {
+        return u64::MAX;
+    };
+    let n = core::cmp::min(data.len() as u64, buf_cap);
+    let Some(dst) = user_bytes_mut(buf_ptr, n) else {
+        return u64::MAX;
+    };
+    dst.copy_from_slice(&data[..n as usize]);
+    n
+}
+
 /// Exit code recorded for a userspace program that the kernel terminated because of a fault
 /// (e.g. a W^X violation or a bad memory access) — 128 + SIGSEGV, by convention.
 pub const FAULT_EXIT_CODE: u64 = 139;
@@ -1483,8 +1522,10 @@ pub(crate) fn terminate(code: u64) -> ! {
     LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
     let pid = crate::sched::thread::current_user_pid();
     if pid != 0 {
-        // Reclaim the process's kernel-side resources: its open sockets and its exit record.
+        // Reclaim the process's kernel-side resources: its open sockets, its TLS sessions, and
+        // its exit record.
         crate::net::socket::close_owned_by(pid);
+        crate::tls::session::close_owned_by(pid);
         crate::fd::exit_process(pid);
         crate::env::exit_process(pid);
         crate::linux::exit_process(pid);
@@ -1546,6 +1587,13 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
             0
         }
         SYS_TCP_ACCEPT => sys_tcp_accept(frame.rdi, frame.rsi),
+        SYS_TLS_CONNECT => sys_tls_connect(frame.rdi, frame.rsi, frame.rdx),
+        SYS_TLS_SEND => sys_tls_send(frame.rdi, frame.rsi, frame.rdx),
+        SYS_TLS_RECV => sys_tls_recv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_TLS_CLOSE => {
+            crate::tls::session::close(frame.rdi, crate::sched::thread::current_user_pid());
+            0
+        }
         SYS_FORK => sys_fork(frame),
         SYS_OPEN => sys_open(frame.rdi, frame.rsi, frame.rdx),
         SYS_CLOSE => sys_close(frame.rdi),

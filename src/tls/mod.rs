@@ -2,6 +2,7 @@
 //! `crate::crypto`. This module starts with the key schedule ([`keyschedule`]); the
 //! handshake state machine, record layer, and transport plumbing land in later tasks.
 
+pub mod handshake;
 pub mod keyschedule;
 pub mod record;
 

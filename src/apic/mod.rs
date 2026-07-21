@@ -11,9 +11,10 @@ use crate::memory;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use x86_64::structures::paging::{FrameAllocator, OffsetPageTable, Size4KiB};
 
-/// Virtual addresses the LAPIC / IO-APIC MMIO pages are mapped to (device MMIO window).
-const LAPIC_VIRT: u64 = 0x0000_6000_0000_0000;
-const IOAPIC_VIRT: u64 = 0x0000_6000_0000_1000;
+/// Virtual addresses the LAPIC / IO-APIC MMIO pages are mapped to (kernel-managed high-band
+/// device MMIO window, above the heap at 0xFFFF_C000_0000_0000).
+const LAPIC_VIRT: u64 = 0xFFFF_D000_0000_0000;
+const IOAPIC_VIRT: u64 = 0xFFFF_D000_0000_1000;
 
 /// Target scheduler-tick / preemption frequency, per core.
 const SCHED_HZ: u32 = 1000;

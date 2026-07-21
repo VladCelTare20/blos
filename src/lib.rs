@@ -58,16 +58,19 @@ pub use bootloader_api::{entry_point, BootInfo};
 ///
 /// * **`physical_memory = Dynamic`** — map all physical RAM at a bootloader-chosen offset, exactly
 ///   as the old `map_physical_memory` feature did, so the kernel can reach any frame.
-/// * **`dynamic_range_start = 0xFFFF_8000_0000_0000`** — confine *all* of the bootloader's own
-///   dynamic mappings (physical-memory window, kernel stack, boot info, framebuffer) to the higher
-///   half. The kernel image is a low-linked non-PIE executable (L4[0]); forcing everything else
-///   high leaves the lower-half slot **L4[1] (`0x80_0000_0000`) free** — the region per-process
-///   userland address spaces claim (see [`process`]). The boot path asserts L4[1] is empty.
+/// * **`dynamic_range_start = 0xFFFF_8000_0000_0000`, `dynamic_range_end = 0xFFFF_C000_0000_0000`**
+///   — confine *all* of the bootloader's own dynamic mappings (physical-memory window, kernel
+///   stack, boot info, framebuffer) to a fixed high-half band, `[0xFFFF_8000_0000_0000,
+///   0xFFFF_C000_0000_0000)`. The kernel image itself is higher-half (linked at
+///   `0xFFFF_FFFF_8000_0000`), and the kernel-managed heap/MMIO band sits directly above the
+///   bootloader's ceiling (kernel heap at `0xFFFF_C000_0000_0000`, device MMIO at
+///   `0xFFFF_D000_0000_0000`). Userspace owns the entire low half — every process's address space
+///   claims low canonical addresses (see [`process`]).
 pub const BOOT_CONFIG: bootloader_api::BootloaderConfig = {
     let mut c = bootloader_api::BootloaderConfig::new_default();
     c.mappings.physical_memory = Some(bootloader_api::config::Mapping::Dynamic);
     c.mappings.dynamic_range_start = Some(0xFFFF_8000_0000_0000);
-    c.mappings.dynamic_range_end = Some(0xFFFF_FFFF_FFFF_F000);
+    c.mappings.dynamic_range_end = Some(0xFFFF_C000_0000_0000);
     c.kernel_stack_size = 512 * 1024;
     c
 };

@@ -546,18 +546,24 @@ pub fn load(
     if elf.len() < 64 || &elf[0..4] != b"\x7FELF" || elf[4] != 2 {
         return None;
     }
-    if user::rd_u16(elf, 16) != 3 || user::rd_u16(elf, 18) != 0x3E {
-        return None; // must be ET_DYN (static-PIE) x86-64
+    let e_type = user::rd_u16(elf, 16);
+    if (e_type != 2 && e_type != 3) || user::rd_u16(elf, 18) != 0x3E {
+        return None; // ET_EXEC (non-PIE) or ET_DYN (static-PIE), x86-64 only
     }
     let e_entry = user::rd_u64(elf, 24);
     let e_phoff = user::rd_u64(elf, 32);
     let e_phentsize = user::rd_u16(elf, 54) as u64;
     let e_phnum = user::rd_u16(elf, 56) as u64;
 
-    // Load base inside L4[1], above native programs, below the stack.
-    const BASE: u64 = 0x0000_0088_0000_0000;
+    // Non-PIE ET_EXEC loads at its baked-in link address (0x400000, literal); ET_DYN relocates to
+    // a base inside L4[1], above native programs, below the stack.
+    let base: u64 = if e_type == 2 {
+        0
+    } else {
+        0x0000_0088_0000_0000
+    };
 
-    let mut brk_end = BASE;
+    let mut brk_end = base;
     for i in 0..e_phnum {
         let ph = (e_phoff + i * e_phentsize) as usize;
         if ph + 56 > elf.len() || user::rd_u32(elf, ph) != 1 {
@@ -565,7 +571,7 @@ pub fn load(
         }
         let pflags = user::rd_u32(elf, ph + 4);
         let offset = user::rd_u64(elf, ph + 8) as usize;
-        let vaddr = BASE + user::rd_u64(elf, ph + 16);
+        let vaddr = base + user::rd_u64(elf, ph + 16);
         let filesz = user::rd_u64(elf, ph + 32) as usize;
         let memsz = user::rd_u64(elf, ph + 40);
 
@@ -588,12 +594,12 @@ pub fn load(
     let stack_top = user::user_stack_top();
     user::map_user_stack(mapper, fa, phys_offset);
     let auxv: [(u64, u64); 9] = [
-        (3, BASE + e_phoff), // AT_PHDR
+        (3, base + e_phoff), // AT_PHDR
         (4, e_phentsize),    // AT_PHENT
         (5, e_phnum),        // AT_PHNUM
         (6, 0x1000),         // AT_PAGESZ
         (7, 0),              // AT_BASE (no interpreter)
-        (9, BASE + e_entry), // AT_ENTRY
+        (9, base + e_entry), // AT_ENTRY
         (11, 0),             // AT_UID
         (12, 0),             // AT_EUID
         (16, 0),             // AT_HWCAP
@@ -602,7 +608,7 @@ pub fn load(
 
     Some((
         UserImage {
-            entry: BASE + e_entry,
+            entry: base + e_entry,
             stack_top: rsp,
         },
         brk_end,

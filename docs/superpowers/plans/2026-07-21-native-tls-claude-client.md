@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - **Toolchain:** Rust nightly pinned in `rust-toolchain.toml`; build via `just build`, test via `just test`, full gate via `just check`.
-- **Quality gate (every commit):** `cargo fmt --check` clean, `clippy -D warnings` clean, the **entire** in-QEMU suite green. Never commit red.
+- **Quality gate (tiered, to avoid hours of redundant emulation):** on **every commit**, `cargo fmt --check` clean + `cargo clippy -D warnings` clean + the **lib unit tests** green (`cargo test --lib` — runs the in-QEMU `#[test_case]` suite incl. all crypto/TLS KATs). For a task that adds or touches an **integration test** (`tests/*.rs`) or shared kernel dispatch, also run that specific integration test. The **full `just check`** (fmt + clippy + the entire integration suite) runs at each **Part boundary** (after Part A, Part B, Part C) and before the final review. Never commit red at any tier.
 - **TDD:** every cornerstone is red→green — write the failing test, watch it fail, implement minimally, watch it pass, commit.
 - **Kernel robustness:** no code path may panic the kernel on attacker-controlled input (untrusted server bytes, bad user pointers). All user pointers go through `user_bytes`/`user_bytes_mut`. Handshake/record failures return a typed error, never `panic!`/`unwrap` on network data.
 - **Userland is `#![no_std]` and heap-free:** fixed buffers + `rt::scratch()` (static BSS). No `alloc` in `userland/`.

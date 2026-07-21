@@ -4,7 +4,9 @@
 
 pub mod handshake;
 pub mod keyschedule;
+pub mod pins;
 pub mod record;
+pub mod x509_spki;
 
 /// Errors surfaced across the TLS client, from DNS resolution through the application-data
 /// record layer (spec §8).

@@ -62,9 +62,15 @@ fn main() {
     // `option_env!("ANTHROPIC_API_KEY")` value; otherwise leave it unset so the smoke test sees
     // `None` and no-ops. `rerun-if-env-changed` makes cargo notice when the var is added, changed,
     // or removed between runs (a plain source change wouldn't trigger a rebuild otherwise).
-    println!("cargo:rerun-if-env-changed=ANTHROPIC_API_KEY");
-    if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
-        println!("cargo:rustc-env=ANTHROPIC_API_KEY={key}");
+    //
+    // Gated on the `live-smoke` feature (Cargo sets `CARGO_FEATURE_LIVE_SMOKE` when it's active):
+    // without that feature this block must not even read the key, let alone embed it, so a plain
+    // `cargo build` never writes a live secret into the build cache.
+    if std::env::var_os("CARGO_FEATURE_LIVE_SMOKE").is_some() {
+        println!("cargo:rerun-if-env-changed=ANTHROPIC_API_KEY");
+        if let Ok(key) = std::env::var("ANTHROPIC_API_KEY") {
+            println!("cargo:rustc-env=ANTHROPIC_API_KEY={key}");
+        }
     }
 
     let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap();

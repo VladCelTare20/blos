@@ -128,7 +128,7 @@ TLS 1.3 handshake by a **byte-exact RFC 8448 §3 replay** (traffic secrets, the 
 HMAC, application-data decryption, the client's Finished); the CA-pin logic; and `/bin/claude`
 refusing cleanly — no network touch — when `ANTHROPIC_API_KEY` is unset. All of that is
 deterministic and needs no network or key. A real end-to-end round trip to the live Claude API is
-proven separately and opt-in via `just claude-smoke` (see `ROADMAP2.md` for the current status of
+validated, when run, via `just claude-smoke` (opt-in; see `ROADMAP2.md` for the current status of
 that run — it is not part of `just check`).
 
 ## Customization

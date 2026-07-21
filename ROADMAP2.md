@@ -118,7 +118,11 @@ then Node/Claude-Code) come last.
 
 ## Status — delivered (2026-07-21, branch `feature/native-tls-claude`)
 
-**BlOS talks to the live Claude API over its own from-scratch TLS 1.3 client — the P5 milestone.**
+**BlOS is built to talk to the live Claude API over its own from-scratch TLS 1.3 client — the
+deferred P5 milestone.** The crypto + TLS 1.3 engine and the native `/bin/claude` are delivered and
+proven deterministically (per-primitive KATs + a byte-exact RFC 8448 §3 handshake replay); the real
+end-to-end round trip is opt-in via `just claude-smoke` and has not yet been run — see the honest
+breakdown below.
 Spec: `docs/superpowers/specs/2026-07-21-native-tls-claude-client-design.md`. Plan (Parts A–C,
 tasks A1–C4): `docs/superpowers/plans/2026-07-21-native-tls-claude-client.md`.
 

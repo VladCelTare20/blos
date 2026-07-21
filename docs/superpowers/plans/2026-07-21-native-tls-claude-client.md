@@ -157,7 +157,15 @@ Each primitive is an independently KAT-tested module. Order matters: later primi
 - [ ] **Step 4:** Run → PASS.
 - [ ] **Step 5:** full gate + commit: `feat(crypto): ChaCha20-Poly1305 AEAD (RFC 8439 KAT)`.
 
-## Task A5: AES-128-GCM AEAD — software baseline + AES-NI fast path (`crypto/aes_gcm.rs`)
+## Task A5: AES-128-GCM AEAD — software (portable) implementation (`crypto/aes_gcm.rs`)
+
+> **Scope note (revised during execution):** the AES-NI + PCLMULQDQ hardware fast path is
+> **deferred to Phase 4**. The test QEMU on this box runs the `qemu64` CPU model, which exposes
+> **no AES-NI**, so a hardware path cannot be exercised by the CI KATs — shipping an untestable
+> crypto fast path violates the quality bar. Phase 1 delivers the **portable software** AES-128-GCM
+> (fully NIST-KAT tested), which is what the TLS engine and the RFC 8448 replay actually use; the
+> AES-NI optimization is validated on the real host CPU in Phase 4. `seal`/`open` keep a clean
+> internal seam so the hardware path can be slotted in later without changing their signatures.
 
 **Files:**
 - Create: `src/crypto/aes_gcm.rs`; Modify: `src/crypto/mod.rs`.
@@ -169,10 +177,9 @@ Each primitive is an independently KAT-tested module. Order matters: later primi
 
 - [ ] **Step 1: Write failing test** — a **NIST GCM** test vector (e.g. from the NIST `gcmEncryptExtIV128` set) with a 96-bit IV; assert `seal` gives the published C + tag and `open` inverts it and rejects a tampered tag. Copy exact bytes from the cited NIST vector. Include an empty-plaintext + AAD-only vector (auth-only) since TLS uses AAD.
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement software path first** (must work on the `qemu64` test CPU with no AES-NI): AES-128 key schedule + encrypt (FIPS-197; a compact table-based or bitsliced SubBytes — prefer bitsliced/`gf` to limit cache-timing leakage). GHASH over GF(2^128) (NIST SP 800-38D): `J0 = nonce‖0x00000001`, `GCTR`, `GHASH(H, aad, ct)`, tag = `GCTR(J0, GHASH) `. Constant-time tag compare.
+- [ ] **Step 3: Implement the portable software path** (must work on the `qemu64` test CPU with no AES-NI): AES-128 key schedule + encrypt (FIPS-197; a compact table-based or bitsliced SubBytes — prefer bitsliced/`gf` to limit cache-timing leakage, but correctness is the Phase-1 bar). GHASH over GF(2^128) (NIST SP 800-38D): `J0 = nonce‖0x00000001`, `GCTR`, `GHASH(H, aad, ct)`, tag = `GCTR(J0, GHASH)`. Constant-time tag compare. Keep AES-block encryption and GHASH as separate private functions so a hardware backend can replace them later behind the same `seal`/`open`.
 - [ ] **Step 4:** Run → PASS on the software path.
-- [ ] **Step 5: Add the AES-NI + PCLMULQDQ fast path** guarded by a one-time CPUID check (`is_aesni()` caching an `AtomicU8`): implement AES round via `aesenc`/`aesenclast` intrinsics and GHASH via `pclmulqdq` (carryless multiply + reduction). The public `seal`/`open` pick hardware when available, else software. **Re-run the same NIST KAT** — both paths must produce identical output. (On the `qemu64` CI CPU only the software path runs; note this in a comment. A developer can force-test the HW path under `-cpu max`.)
-- [ ] **Step 6:** full gate + commit: `feat(crypto): AES-128-GCM — software baseline + AES-NI/PCLMULQDQ fast path (NIST KAT)`.
+- [ ] **Step 5:** full gate + commit: `feat(crypto): AES-128-GCM — portable software AEAD (NIST KAT); AES-NI deferred to Phase 4`.
 
 ## Task A6: P-256 ECDSA verify (`crypto/p256.rs`)
 

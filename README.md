@@ -109,10 +109,16 @@ networking.
 On top of that sits a from-scratch **TLS 1.3 client** (`src/tls/`): the full RFC 8446 handshake
 (ClientHello…Finished), the AEAD-protected record layer, and the key schedule, backed by an
 independent **`#![no_std]` crypto suite** (`src/crypto/`) — X25519, P-256 ECDSA, AES-128-GCM,
-ChaCha20-Poly1305, HKDF/HMAC-SHA256 — no OpenSSL, no libc. Server authentication is **CA-SPKI
-pinning** (`src/tls/x509_spki.rs` + `src/tls/pins.rs`) rather than a full X.509 trust store (a
-deliberately scoped seam for a later phase): the DER `subjectPublicKeyInfo` of the issuing CA in a
-presented chain is SHA-256-hashed and checked against a pinned digest.
+ChaCha20-Poly1305, HKDF/HMAC-SHA256 — no OpenSSL, no libc. **Server authentication**
+(`src/tls/x509_spki.rs` + `src/tls/pins.rs`) is a deliberately scoped subset of X.509 that is
+nonetheless a *complete* authentication for the single pinned endpoint — it requires **all three**
+of: (1) the leaf certificate is **cryptographically issued by the pinned CA** — the pinned Google
+Trust Services `WE1` intermediate's ECDSA signature over the leaf's `tbsCertificate` is verified,
+not merely present in the chain; (2) the leaf's **SubjectAltName** `dNSName` **matches the connected
+host** (exact or single-label wildcard); and (3) the peer proves possession of the leaf's private
+key via the TLS 1.3 **CertificateVerify**. Together these defeat the classic public-CA-pin MITM (a
+valid `WE1`-issued cert for another domain is rejected on the host check). Full X.509 chain-building,
+validity/revocation, and RSA issuers are a later phase.
 
 `SYS_TLS_*` syscalls expose per-pid TLS sessions to userspace over the existing TCP transport, and
 `rt::TlsStream` plus no-alloc HTTP/JSON helpers make it easy to speak HTTPS from a ring-3 program.

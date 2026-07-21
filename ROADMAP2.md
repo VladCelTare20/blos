@@ -131,8 +131,12 @@ tasks A1–C4): `docs/superpowers/plans/2026-07-21-native-tls-claude-client.md`.
   primitive proven against **published known-answer test vectors** (NIST/Wycheproof/RFC).
 - **Part B — TLS 1.3 engine ✅** (`src/tls/`, commits `4d51d39`…`b8cf8ff`) — key schedule, AEAD
   record layer, full handshake state machine (ClientHello…Finished), ECDSA `CertificateVerify`, and
-  CA-**SPKI pinning** (`x509_spki.rs` + `pins.rs`) as the (explicitly scoped, non-X.509-chain)
-  trust seam. Proven by a **byte-exact replay of RFC 8448 §3** — the official TLS 1.3 test
+  a scoped-but-complete **server authentication** (`x509_spki.rs` + `pins.rs`): the leaf must be
+  cryptographically **issued by the pinned CA** (the pinned GTS `WE1` intermediate's ECDSA signature
+  over the leaf's `tbsCertificate` is verified — not just present in the presented chain), its
+  **SubjectAltName must match the host**, and the peer must hold the leaf key (`CertificateVerify`) —
+  which together close the classic public-CA-pin MITM; full X.509 chain-building/validity/revocation
+  and RSA issuers are Phase 4. Proven by a **byte-exact replay of RFC 8448 §3** — the official TLS 1.3 test
   vectors — reproducing the reference traffic secrets, the server's Finished HMAC, application-data
   decryption, and the client's Finished, all without a network or a server.
 - **Part C — ABI + userland ✅** (`src/user.rs` `SYS_TLS_*`, `src/tls/session.rs`; `userland/`
@@ -156,8 +160,10 @@ tasks A1–C4): `docs/superpowers/plans/2026-07-21-native-tls-claude-client.md`.
 
 ### Honest: what is proven deterministically vs. what needs the live smoke
 - **Proven deterministically, no network, no key, in this session:** every crypto KAT; the
-  RFC 8448 §3 byte-exact handshake replay (`tests/tls.rs`); the CA-pin logic
-  (`tests/tls_syscall.rs` + the pin-matching unit tests in `src/tls/x509_spki.rs`); and
+  RFC 8448 §3 byte-exact handshake replay (`tests/tls.rs`); the server-authentication logic —
+  CA-issuance binding + SubjectAltName/host matching, including tests that a validly-issued cert for
+  the **wrong** host is rejected (the public-CA MITM), in `src/tls/x509_spki.rs`, plus session-table
+  semantics in `tests/tls_syscall.rs`; and
   `/bin/claude`'s no-key refusal (`tests/claude_no_key.rs`). `src/tls/pins.rs` holds the **real**
   SPKI-SHA256 pin for `api.anthropic.com`'s issuing CA (Google Trust Services `WE1`), captured live
   on 2026-07-21 via the `openssl s_client` recipe documented in `pins.rs` — not a placeholder.

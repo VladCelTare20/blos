@@ -91,9 +91,51 @@ src/
   sched/         Hydra runtime: deque, injector, task state machine, runtime,
                  learned policy (EWMA + bandit), preemptive threads
   task/          async: Task/TaskId, single-core executor, keyboard stream
-tests/           basic_boot, heap_allocation, stack_overflow, smp, scheduler, preempt
+  net/           e1000 driver + ARP/IPv4/ICMP/TCP/DNS over QEMU user-mode networking
+  crypto/        from-scratch #![no_std] crypto suite (X25519, P-256 ECDSA, AES-GCM,
+                 ChaCha20-Poly1305, HKDF/HMAC-SHA256) backing the TLS client
+  tls/           from-scratch TLS 1.3 client (handshake, record layer, key schedule,
+                 CA-SPKI pinning) — see "Networking, TLS & Claude" below
+tests/           basic_boot, heap_allocation, stack_overflow, smp, scheduler, preempt, ...
 docs/            design spec + implementation plan (docs/superpowers/)
 ```
+
+## Networking, TLS & Claude
+
+BlOS drives a real **e1000 NIC** (`src/net/`) through its own from-scratch TCP/IP stack — ARP,
+IPv4, ICMP, TCP, and DNS resolution of real hostnames — over QEMU's user-mode (SLIRP) NAT
+networking.
+
+On top of that sits a from-scratch **TLS 1.3 client** (`src/tls/`): the full RFC 8446 handshake
+(ClientHello…Finished), the AEAD-protected record layer, and the key schedule, backed by an
+independent **`#![no_std]` crypto suite** (`src/crypto/`) — X25519, P-256 ECDSA, AES-128-GCM,
+ChaCha20-Poly1305, HKDF/HMAC-SHA256 — no OpenSSL, no libc. **Server authentication**
+(`src/tls/x509_spki.rs` + `src/tls/pins.rs`) is a deliberately scoped subset of X.509 that is
+nonetheless a *complete* authentication for the single pinned endpoint — it requires **all three**
+of: (1) the leaf certificate is **cryptographically issued by the pinned CA** — the pinned Google
+Trust Services `WE1` intermediate's ECDSA signature over the leaf's `tbsCertificate` is verified,
+not merely present in the chain; (2) the leaf's **SubjectAltName** `dNSName` **matches the connected
+host** (exact or single-label wildcard); and (3) the peer proves possession of the leaf's private
+key via the TLS 1.3 **CertificateVerify**. Together these defeat the classic public-CA-pin MITM (a
+valid `WE1`-issued cert for another domain is rejected on the host check). Full X.509 chain-building,
+validity/revocation, and RSA issuers are a later phase.
+
+`SYS_TLS_*` syscalls expose per-pid TLS sessions to userspace over the existing TCP transport, and
+`rt::TlsStream` plus no-alloc HTTP/JSON helpers make it easy to speak HTTPS from a ring-3 program.
+Two ship today:
+
+- **`/bin/claude`** — a native client for the Claude Messages API (`POST /v1/messages` on
+  `api.anthropic.com`), reading `ANTHROPIC_API_KEY` from the environment; no Node, no Python, no
+  libc anywhere in the path.
+- **`/bin/https`** — a minimal `curl`-like HTTPS client for any host.
+
+**What's proven, and how it's proven:** every crypto primitive by known-answer tests; the whole
+TLS 1.3 handshake by a **byte-exact RFC 8448 §3 replay** (traffic secrets, the server's Finished
+HMAC, application-data decryption, the client's Finished); the CA-pin logic; and `/bin/claude`
+refusing cleanly — no network touch — when `ANTHROPIC_API_KEY` is unset. All of that is
+deterministic and needs no network or key. A real end-to-end round trip to the live Claude API is
+validated, when run, via `just claude-smoke` (opt-in; see `ROADMAP2.md` for the current status of
+that run — it is not part of `just check`).
 
 ## Customization
 
@@ -112,9 +154,6 @@ custom `x86_64-blos` bare-metal target with `-Z build-std`. Tests use a custom t
 framework: each test binary boots in QEMU, reports over serial, and signals its result
 through the `isa-debug-exit` device (`panic-abort-tests` keeps the build-std sysroot
 single-cored under `cargo test`).
-
-**Out of scope for v1** (clean seams left for later): userspace/ring-3 processes,
-filesystems, networking, SMP, UEFI, and disk drivers.
 
 ## License
 

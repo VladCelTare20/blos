@@ -57,6 +57,10 @@ pub const SYS_SCREEN_DIMS: u64 = 42;
 pub const SYS_GETUID: u64 = 43;
 pub const SYS_SETUID: u64 = 44;
 pub const SYS_SECCOMP: u64 = 45;
+pub const SYS_TLS_CONNECT: u64 = 46;
+pub const SYS_TLS_SEND: u64 = 47;
+pub const SYS_TLS_RECV: u64 = 48;
+pub const SYS_TLS_CLOSE: u64 = 49;
 
 /// Exit code the kernel records for a process it killed for calling a filtered-out syscall
 /// (128 + SIGSYS). Matches `blos::user::SECCOMP_EXIT_CODE`.
@@ -639,6 +643,64 @@ impl TcpListener {
     }
 }
 
+/// A TLS connection to a remote host, opened with [`TlsStream::connect`]. The kernel resolves
+/// `host` via DNS and performs the TLS handshake itself; userspace only ever sees plaintext bytes,
+/// the same shape as [`TcpStream`] but one syscall layer higher.
+pub struct TlsStream {
+    handle: u64,
+}
+
+impl TlsStream {
+    /// Open a TLS connection to `host:port` (DNS resolution and the TLS handshake both happen in
+    /// the kernel), or `None` if either fails.
+    pub fn connect(host: &str, port: u16) -> Option<TlsStream> {
+        let h = syscall(
+            SYS_TLS_CONNECT,
+            host.as_ptr() as u64,
+            host.len() as u64,
+            port as u64,
+            0,
+        );
+        (h != u64::MAX).then_some(TlsStream { handle: h })
+    }
+
+    /// Send `data` over the connection; returns bytes accepted.
+    pub fn send(&self, data: &[u8]) -> u64 {
+        syscall(
+            SYS_TLS_SEND,
+            self.handle,
+            data.as_ptr() as u64,
+            data.len() as u64,
+            0,
+        )
+    }
+
+    /// Receive into `buf`, waiting up to `timeout_ms`; returns bytes read. `0` means no data
+    /// arrived (a timeout or a clean close) — a bad handle (`u64::MAX` from the kernel) is folded
+    /// into the same `0`, the same convention [`read`] uses, so callers can treat "nothing more to
+    /// read" uniformly instead of special-casing a giant `u64::MAX` byte count.
+    pub fn recv(&self, buf: &mut [u8], timeout_ms: u64) -> u64 {
+        let n = syscall(
+            SYS_TLS_RECV,
+            self.handle,
+            buf.as_mut_ptr() as u64,
+            buf.len() as u64,
+            timeout_ms,
+        );
+        if n == u64::MAX {
+            0
+        } else {
+            n
+        }
+    }
+}
+
+impl Drop for TlsStream {
+    fn drop(&mut self) {
+        syscall(SYS_TLS_CLOSE, self.handle, 0, 0, 0);
+    }
+}
+
 /// A `write!`-able handle to the console, for `print!`/`println!`.
 pub struct Stdout;
 
@@ -706,6 +768,341 @@ impl Exit for () {
 impl Exit for u64 {
     fn into_code(self) -> u64 {
         self
+    }
+}
+
+/// No-alloc HTTP/1.1 request/response helpers built on [`TlsStream`] — every buffer is
+/// caller-provided (no heap), the workhorse for native clients like `/bin/fetch` and, later,
+/// `/bin/claude`.
+pub mod http {
+    use super::TlsStream;
+
+    /// A truncating cursor writer into a fixed buffer: an append beyond `buf`'s capacity drops the
+    /// excess bytes (so [`Writer`] itself never panics) but latches [`Writer::overflowed`], so
+    /// [`request`] can refuse to hand back a request that would silently misstate its own
+    /// `Content-Length` — see [`Writer::finish`].
+    struct Writer<'a> {
+        buf: &'a mut [u8],
+        off: usize,
+        overflowed: bool,
+    }
+
+    impl<'a> Writer<'a> {
+        fn new(buf: &'a mut [u8]) -> Self {
+            Writer {
+                buf,
+                off: 0,
+                overflowed: false,
+            }
+        }
+
+        fn write(&mut self, data: &[u8]) {
+            let n = core::cmp::min(data.len(), self.buf.len() - self.off);
+            self.buf[self.off..self.off + n].copy_from_slice(&data[..n]);
+            self.off += n;
+            if n < data.len() {
+                self.overflowed = true;
+            }
+        }
+
+        /// Append `v` in decimal (no leading zeros, `0` prints as `"0"`).
+        fn write_usize(&mut self, mut v: usize) {
+            let mut tmp = [0u8; 20]; // u64::MAX is 20 decimal digits
+            let mut i = tmp.len();
+            if v == 0 {
+                i -= 1;
+                tmp[i] = b'0';
+            } else {
+                while v > 0 {
+                    i -= 1;
+                    tmp[i] = b'0' + (v % 10) as u8;
+                    v /= 10;
+                }
+            }
+            self.write(&tmp[i..]);
+        }
+
+        /// The filled prefix of `buf`, or `None` if any [`Writer::write`] overflowed — every byte
+        /// the caller asked for either landed in `buf` or the whole thing is refused, so a caller
+        /// never gets a well-formed-looking-but-truncated request with a `Content-Length` that
+        /// doesn't match what was actually written to the wire.
+        fn finish(self) -> Option<&'a [u8]> {
+            if self.overflowed {
+                None
+            } else {
+                Some(&self.buf[..self.off])
+            }
+        }
+    }
+
+    /// Write an HTTP/1.1 request into `buf`: the request line, `Host`, each of `headers` in order,
+    /// a `Content-Length` matching `body`, `Connection: close`, the blank line, then `body` itself.
+    /// Returns the filled prefix of `buf`, or `None` if `buf` is too small to hold the whole
+    /// request — callers must treat that as a clean error, not send the truncated prefix (a
+    /// truncated request can still look well-formed while its `Content-Length` overstates the body
+    /// that actually made it onto the wire).
+    pub fn request<'a>(
+        buf: &'a mut [u8],
+        method: &str,
+        host: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Option<&'a [u8]> {
+        let mut w = Writer::new(buf);
+        w.write(method.as_bytes());
+        w.write(b" ");
+        w.write(path.as_bytes());
+        w.write(b" HTTP/1.1\r\n");
+        w.write(b"Host: ");
+        w.write(host.as_bytes());
+        w.write(b"\r\n");
+        for (k, v) in headers {
+            w.write(k.as_bytes());
+            w.write(b": ");
+            w.write(v.as_bytes());
+            w.write(b"\r\n");
+        }
+        w.write(b"Content-Length: ");
+        w.write_usize(body.len());
+        w.write(b"\r\nConnection: close\r\n\r\n");
+        w.write(body);
+        w.finish()
+    }
+
+    /// Read a full response into `buf`: loop [`TlsStream::recv`] into it, advancing the offset,
+    /// until a call reports `0` (the peer closed, or the read timed out) or `buf` is full. Returns
+    /// the number of bytes read.
+    ///
+    /// `timeout_ms` bounds each individual `recv`, so it must cover the response's *time to first
+    /// byte*, not merely the gap between records. A non-streaming Claude completion
+    /// (`"stream":false`) sends nothing until the whole reply has been generated — that can be tens
+    /// of seconds — so `/bin/claude` passes ~120_000; `/bin/https`, fetching ordinary pages, uses a
+    /// much shorter bound. Because the request carries `connection: close`, the server writes the
+    /// whole response and then closes the TCP connection, which surfaces as a final `recv` of `0`
+    /// that ends the loop.
+    pub fn read_response(s: &TlsStream, buf: &mut [u8], timeout_ms: u64) -> usize {
+        let mut off = 0;
+        while off < buf.len() {
+            let n = s.recv(&mut buf[off..], timeout_ms) as usize;
+            if n == 0 {
+                break;
+            }
+            off += n;
+        }
+        off
+    }
+
+    /// Parse the numeric status code from a response's `HTTP/1.1 NNN …` status line.
+    pub fn parse_status(resp: &[u8]) -> Option<u16> {
+        let after_version = resp.iter().position(|&b| b == b' ')? + 1;
+        let rest = &resp[after_version..];
+        let end = rest
+            .iter()
+            .position(|&b| b == b' ' || b == b'\r' || b == b'\n')?;
+        core::str::from_utf8(&rest[..end]).ok()?.parse().ok()
+    }
+
+    /// Split a response into headers/body at the blank line (`\r\n\r\n`) and return the raw body —
+    /// correct as-is for `Content-Length`/identity bodies. A `Transfer-Encoding: chunked` body is
+    /// still chunk-framed here; run it through [`decode_chunked`] to get the real payload (a
+    /// decoded body can't be returned as a borrow of `resp` since it's a different length).
+    pub fn body_of(resp: &[u8]) -> Option<&[u8]> {
+        let pos = find(resp, b"\r\n\r\n")?;
+        Some(&resp[pos + 4..])
+    }
+
+    /// Whether a response's headers advertise `Transfer-Encoding: chunked` — callers use this to
+    /// decide between reading the body directly ([`body_of`]) and decoding it ([`decode_chunked`]).
+    pub fn is_chunked(resp: &[u8]) -> bool {
+        let headers_end = find(resp, b"\r\n\r\n").unwrap_or(resp.len());
+        let headers = &resp[..headers_end];
+        find_ci(headers, b"transfer-encoding:")
+            .map(|p| {
+                let rest = &headers[p + b"transfer-encoding:".len()..];
+                let line_end = find(rest, b"\r\n").unwrap_or(rest.len());
+                find_ci(&rest[..line_end], b"chunked").is_some()
+            })
+            .unwrap_or(false)
+    }
+
+    /// Decode an HTTP chunked-transfer body (`<hex-size>\r\n<data>\r\n… 0\r\n\r\n`) into `out`,
+    /// concatenating every chunk's data; returns the decoded length, or `None` on malformed input
+    /// or if `out` is too small.
+    pub fn decode_chunked(body: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut i = 0;
+        let mut o = 0;
+        loop {
+            let line_end = find(&body[i..], b"\r\n")? + i;
+            let size_line = core::str::from_utf8(&body[i..line_end]).ok()?;
+            // Chunk extensions (`;name=value`) are legal after the size; ignore them.
+            let size_str = size_line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_str, 16).ok()?;
+            i = line_end + 2;
+            if size == 0 {
+                return Some(o);
+            }
+            let data_end = i.checked_add(size)?;
+            if data_end > body.len() || o + size > out.len() {
+                return None;
+            }
+            out[o..o + size].copy_from_slice(&body[i..data_end]);
+            o += size;
+            i = data_end;
+            if body.get(i..i + 2) != Some(b"\r\n") {
+                return None;
+            }
+            i += 2;
+        }
+    }
+
+    /// The first index of `needle` in `haystack`, or `None`.
+    fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return None;
+        }
+        haystack.windows(needle.len()).position(|w| w == needle)
+    }
+
+    /// The first index of `needle` in `haystack`, ignoring ASCII case.
+    fn find_ci(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+        if needle.is_empty() || haystack.len() < needle.len() {
+            return None;
+        }
+        haystack
+            .windows(needle.len())
+            .position(|w| w.eq_ignore_ascii_case(needle))
+    }
+}
+
+/// No-alloc JSON string helpers: escape a Rust `&str` for embedding in a JSON document, and pull a
+/// single `"key":"value"` string field back out (unescaped) without a JSON parser or the heap.
+pub mod json {
+    /// JSON-string-escape `s` into `buf` (escaping `"`, `\`, and control characters — `\n`, `\r`,
+    /// `\t` get their short forms, the rest `\u00XX`); returns the escaped text, or `None` if it
+    /// doesn't fit in `buf`. Bytes outside the control range (including multi-byte UTF-8 sequences)
+    /// pass through unchanged.
+    pub fn escape<'a>(s: &str, buf: &'a mut [u8]) -> Option<&'a str> {
+        let mut o = 0;
+        for b in s.bytes() {
+            let mut tmp = [0u8; 6];
+            let chunk: &[u8] = match b {
+                b'"' => b"\\\"",
+                b'\\' => b"\\\\",
+                b'\n' => b"\\n",
+                b'\r' => b"\\r",
+                b'\t' => b"\\t",
+                0x00..=0x1F => {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    tmp[0] = b'\\';
+                    tmp[1] = b'u';
+                    tmp[2] = b'0';
+                    tmp[3] = b'0';
+                    tmp[4] = HEX[(b >> 4) as usize];
+                    tmp[5] = HEX[(b & 0xF) as usize];
+                    &tmp[..6]
+                }
+                _ => {
+                    tmp[0] = b;
+                    &tmp[..1]
+                }
+            };
+            if o + chunk.len() > buf.len() {
+                return None;
+            }
+            buf[o..o + chunk.len()].copy_from_slice(chunk);
+            o += chunk.len();
+        }
+        core::str::from_utf8(&buf[..o]).ok()
+    }
+
+    /// Locate `"<key>":"<value>"` in `haystack` and JSON-unescape `<value>` (`\n \t \r \" \\ \/
+    /// \uXXXX`) into `out`; returns the unescaped length. `None` if the key isn't found (as a
+    /// string field) or `out` is too small.
+    pub fn find_string(haystack: &[u8], key: &str, out: &mut [u8]) -> Option<usize> {
+        let kb = key.as_bytes();
+        let mut i = 0;
+        while i + kb.len() + 2 <= haystack.len() {
+            if haystack[i] != b'"'
+                || &haystack[i + 1..i + 1 + kb.len()] != kb
+                || haystack[i + 1 + kb.len()] != b'"'
+            {
+                i += 1;
+                continue;
+            }
+            let mut j = skip_ws(haystack, i + 2 + kb.len());
+            if haystack.get(j) != Some(&b':') {
+                i += 1;
+                continue;
+            }
+            j = skip_ws(haystack, j + 1);
+            if haystack.get(j) != Some(&b'"') {
+                i += 1;
+                continue;
+            }
+            if let Some(n) = unescape(&haystack[j + 1..], out) {
+                return Some(n);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    /// Advance past ASCII whitespace.
+    fn skip_ws(s: &[u8], mut i: usize) -> usize {
+        while matches!(s.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+            i += 1;
+        }
+        i
+    }
+
+    /// Unescape a JSON string body (the bytes just after its opening `"`) into `out`, stopping at
+    /// the closing `"`; returns the unescaped length. `None` on a malformed escape, an unterminated
+    /// string, or if `out` is too small.
+    fn unescape(s: &[u8], out: &mut [u8]) -> Option<usize> {
+        let mut i = 0;
+        let mut o = 0;
+        while i < s.len() {
+            let b = s[i];
+            if b == b'"' {
+                return Some(o);
+            }
+            if b != b'\\' {
+                if o >= out.len() {
+                    return None;
+                }
+                out[o] = b;
+                o += 1;
+                i += 1;
+                continue;
+            }
+            i += 1;
+            let cp = match *s.get(i)? {
+                b'n' => '\n' as u32,
+                b't' => '\t' as u32,
+                b'r' => '\r' as u32,
+                b'"' => '"' as u32,
+                b'\\' => '\\' as u32,
+                b'/' => '/' as u32,
+                b'u' => {
+                    let hex = s.get(i + 1..i + 5)?;
+                    let v = u32::from_str_radix(core::str::from_utf8(hex).ok()?, 16).ok()?;
+                    i += 4;
+                    v
+                }
+                _ => return None,
+            };
+            i += 1;
+            let ch = char::from_u32(cp)?;
+            let mut enc = [0u8; 4];
+            let bytes = ch.encode_utf8(&mut enc).as_bytes();
+            if o + bytes.len() > out.len() {
+                return None;
+            }
+            out[o..o + bytes.len()].copy_from_slice(bytes);
+            o += bytes.len();
+        }
+        None // unterminated string
     }
 }
 

@@ -39,6 +39,15 @@ check:
     cargo clippy --all-targets --all-features -- -D warnings
     cargo test
 
+# Opt-in LIVE smoke test (Task C4): boots BlOS, seeds ANTHROPIC_API_KEY into the guest, and makes
+# one real call to the live Claude API via /bin/claude. Needs internet + a real key + spends a few
+# tokens — never part of `check`/`test`. The key must be set at *build* time (the guest has no host
+# env at runtime; build.rs embeds it as a compile-time constant), so pass it on this same command:
+#   ANTHROPIC_API_KEY=sk-ant-... just claude-smoke
+# Without a key (or without `--features live-smoke`), the test itself no-ops and exits success.
+claude-smoke:
+    cargo test --features live-smoke --test claude_smoke
+
 # Remove build artifacts
 clean:
     cargo clean

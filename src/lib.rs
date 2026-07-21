@@ -43,6 +43,7 @@ pub mod shell;
 pub mod smp;
 pub mod task;
 pub mod time;
+pub mod tls;
 pub mod topology;
 pub mod user;
 pub mod userland;

@@ -18,6 +18,11 @@
 //! loader: a hand-built `ET_DYN` PIE that passes the `PT_LOAD` guard but carries a `DT_RELA`
 //! relocation whose `r_offset` lands in the kernel half, so `apply_relocations` would otherwise
 //! patch 8 bytes of live kernel memory through the physical map. `Process::load` must reject it.
+//! That case's `r_offset` sits so close to `u64::MAX` that `r_offset + delta` overflows, so it only
+//! exercises `apply_relocations`'s `checked_add(delta)?` overflow guard. A THIRD case
+//! (`rejects_kernel_half_relocation_target_range`) picks an `r_offset` that does NOT overflow when
+//! `delta` is added, so the *other* guard — `target >= USER_ADDR_END` — is what must reject it,
+//! giving both of FIX A's rejection branches regression coverage.
 #![no_std]
 #![no_main]
 
@@ -100,6 +105,34 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
 
     serial_println!("the relocation ELF was rejected (Process::load returned None)");
     serial_println!("linux_reject_kernel_vaddr::rejects_kernel_half_relocation_target...\t[ok]");
+
+    // --- Case 3: the relocation vector's RANGE-check branch (FIX A), not the overflow branch ---
+    // Case 2's `RELOC_EVIL_OFFSET` (0xFFFF_FFFF_8000_5000) sits so close to `u64::MAX` that
+    // `r_offset.checked_add(delta)` overflows for any positive ASLR `delta`, so case 2 only ever
+    // exercises the `checked_add(delta)?` overflow guard in `apply_relocations` — the sibling
+    // `target >= USER_ADDR_END` range check right below it is never reached. Here `r_offset =
+    // RELOC_RANGE_EVIL_OFFSET = 0xFFFF_8000_0000_0000`, the first canonical kernel-half address:
+    // it has ~128 TiB of headroom below `u64::MAX`, far more than `aslr_base()`'s ~544 GiB range
+    // (`USER_REGION_START` + 16 GiB), so `r_offset.checked_add(delta)` SUCCEEDS — and the resulting
+    // `target` (still deep in the kernel half) is what the `target >= USER_ADDR_END` bound must
+    // reject. This exercises the range-check branch specifically.
+    serial_print!("linux_reject_kernel_vaddr::rejects_kernel_half_relocation_target_range...\t");
+
+    const RELOC_RANGE_EVIL_OFFSET: u64 = 0xFFFF_8000_0000_0000;
+    let pie_range = malicious_pie_reloc_elf(RELOC_RANGE_EVIL_OFFSET);
+    let reloc_range_outcome =
+        memory::with_global(|_m, fa, phys| Process::load(&pie_range, fa, phys))
+            .expect("global mem");
+    assert!(
+        reloc_range_outcome.is_none(),
+        "SECURITY REGRESSION: the native loader applied a relocation whose r_offset + delta lands \
+         in the kernel high half without overflowing — the FIX-A range check must still reject it"
+    );
+
+    serial_println!("the relocation ELF was rejected (Process::load returned None)");
+    serial_println!(
+        "linux_reject_kernel_vaddr::rejects_kernel_half_relocation_target_range...\t[ok]"
+    );
 
     exit_qemu(QemuExitCode::Success);
 }

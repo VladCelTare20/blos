@@ -618,15 +618,15 @@ pub fn load(
     let stack_top = user::user_stack_top();
     user::map_user_stack(mapper, fa, phys_offset);
     let auxv: [(u64, u64); 9] = [
-        (3, base + e_phoff), // AT_PHDR
-        (4, e_phentsize),    // AT_PHENT
-        (5, e_phnum),        // AT_PHNUM
-        (6, 0x1000),         // AT_PAGESZ
-        (7, 0),              // AT_BASE (no interpreter)
-        (9, entry),          // AT_ENTRY
-        (11, 0),             // AT_UID
-        (12, 0),             // AT_EUID
-        (16, 0),             // AT_HWCAP
+        (3, base.checked_add(e_phoff)?), // AT_PHDR — checked, consistent with entry/vaddr above
+        (4, e_phentsize),                // AT_PHENT
+        (5, e_phnum),                    // AT_PHNUM
+        (6, 0x1000),                     // AT_PAGESZ
+        (7, 0),                          // AT_BASE (no interpreter)
+        (9, entry),                      // AT_ENTRY
+        (11, 0),                         // AT_UID
+        (12, 0),                         // AT_EUID
+        (16, 0),                         // AT_HWCAP
     ];
     let rsp = user::build_linux_stack(mapper, phys_offset, stack_top, argv, envp, &auxv, path)?;
 

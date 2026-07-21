@@ -311,20 +311,24 @@ Consumes Part A. Built bottom-up (key schedule → record → handshake messages
 - Create: `src/tls/session.rs`; Modify: `src/tls/mod.rs`, `src/user.rs`.
 
 **Interfaces:**
-- Consumes: `TlsClient`, kernel RNG (mirror what ASLR uses: RDRAND/RDSEED, fallback RDTSC), `net::dns`.
-- Produces (session.rs): a global `Mutex<BTreeMap<u64, Session>>` keyed by a globally-unique, never-reused handle (like `net::socket`), each `Session{ pid, client: TlsClient }`:
-  - `session::connect(pid:u64, host:&str, port:u16) -> Option<u64>` (builds `PinVerifier`, kernel RNG)
-  - `session::send(handle:u64, pid:u64, data:&[u8]) -> Option<usize>`
-  - `session::recv(handle:u64, pid:u64, timeout_ms:u64) -> Option<Vec<u8>>`
-  - `session::close(handle:u64, pid:u64)`
-  - `session::close_owned_by(pid:u64)`
-- Produces (user.rs): `SYS_TLS_CONNECT=46, SYS_TLS_SEND=47, SYS_TLS_RECV=48, SYS_TLS_CLOSE=49`, handlers `sys_tls_connect/send/recv/close` mirroring the `sys_tcp_*` shape, dispatch arms, and a `crate::tls::session::close_owned_by(pid)` call in `terminate` next to `net::socket::close_owned_by`.
+- Consumes: `TlsClient` (B5, generic over `Transport`), `EcdsaP256CertVerify` (B5, the PRODUCTION CertVerify strategy — **never `AcceptCertVerify`, which is test-only**), `PinVerifier` (B4), kernel RNG (mirror ASLR: RDRAND/RDSEED, fallback RDTSC-seeded), `net::dns`, `net::tcp::TcpConnection`.
+- Produces (session.rs):
+  - **`struct TcpTransport { conn: TcpConnection, rx: Vec<u8> }` implementing B5's `Transport`** — the real-socket adapter that bridges the minimal one-segment-per-call TCP to TLS records:
+    - `Transport::send`: split the record bytes into ≤~1400-byte chunks (the MTU-safe size the M3 net-install path uses) and call `conn.send` per chunk, so no TCP segment exceeds the MTU.
+    - `Transport::recv`: return exactly **one complete TLS record**. Buffer bytes from `conn.recv` in `rx`; parse the 5-byte record header to get the declared length; keep reading segments until `rx` holds a full record (`5 + length`); split it off and keep the remainder buffered for the next call. Bounded by `timeout_ms`; a closed/empty read → `TlsError::Closed`/`Timeout`.
+  - a global `Mutex<BTreeMap<u64, Session>>` keyed by a globally-unique, never-reused handle (`AtomicU64`, like `net::socket`), each `Session{ pid, client: TlsClient<TcpTransport> }`:
+  - `session::connect(pid:u64, host:&str, port:u16) -> Option<u64>` — `net::dns::resolve(host)` → `TcpConnection::connect(ip, port)` → wrap in `TcpTransport` → `TlsClient::connect(transport, host, &PinVerifier, &mut kernel_rng, EcdsaP256CertVerify)`; on success insert a `Session` and return its handle.
+  - `session::send(handle, pid, data) -> Option<usize>`, `session::recv(handle, pid, timeout_ms) -> Option<Vec<u8>>`, `session::close(handle, pid)`, `session::close_owned_by(pid)` (drops + closes every session owned by `pid`; never holds the table lock across a network wait — take the client out, act, put back, like `net::socket`).
+- Produces (user.rs): `SYS_TLS_CONNECT=46, SYS_TLS_SEND=47, SYS_TLS_RECV=48, SYS_TLS_CLOSE=49`, handlers `sys_tls_connect/send/recv/close` mirroring the `sys_tcp_*` shape (user pointers via `user_bytes`/`user_bytes_mut`; host string via `user_path`), dispatch arms, and a `crate::tls::session::close_owned_by(pid)` call in `terminate` next to `net::socket::close_owned_by`.
 
-- [ ] **Step 1: Write failing test** (`tests/tls_syscall.rs`) — a kernel-side unit test that drives `session::{connect via a scripted transport? }`… Since real connect needs the network, test the **table semantics** instead: two `connect`s (stub the `TlsClient` via a test constructor `Session::for_test`) hand out distinct never-reused handles; `send/recv` on a wrong pid returns `None`; `close_owned_by(pid)` drops exactly that pid's sessions. (Full network path is covered by the live smoke test in C4.)
+- [ ] **Step 1: Write failing tests** (`tests/tls_syscall.rs`, harness=false):
+  - **Table semantics** (deterministic): two sessions (via a test constructor `Session::for_test` holding a stub client, or a `TlsClient` over a scripted in-memory `Transport`) get distinct never-reused handles; `send/recv/close` with a wrong `pid` → `None`; `close_owned_by(pid)` drops exactly that pid's sessions and leaves others.
+  - **`TcpTransport::recv` reassembly** (deterministic, no real network): drive a `TcpTransport`-like reassembler from a mock segment source that splits one TLS record across several segments and coalesces two records in one segment; assert it returns each complete record exactly once and buffers the remainder. Truncated header/never-complete → bounded `Err`, no panic.
+  - (The real end-to-end network path is exercised by the live smoke test in C4.)
 - [ ] **Step 2:** Run → FAIL.
-- [ ] **Step 3: Implement** session.rs + the four handlers + constants + dispatch + `terminate` hook. Handles globally unique via an `AtomicU64` counter (never reuse — the M4 socket bug lesson).
-- [ ] **Step 4:** Run → PASS; `just test` full suite green.
-- [ ] **Step 5:** full gate + commit: `feat(tls): SYS_TLS_* syscalls + per-pid session table (owned-on-exit teardown)`.
+- [ ] **Step 3: Implement** `TcpTransport` + session.rs + the four handlers + constants + dispatch + the `terminate` hook. Handles globally unique via an `AtomicU64` (never reuse — the M4 socket bug lesson). Reuse the kernel RNG helper ASLR uses for the `rng` closure.
+- [ ] **Step 4:** Run the two new tests + `cargo test --lib` → PASS. (Full `just check` is the Part C boundary gate.)
+- [ ] **Step 5:** full gate + commit: `feat(tls): SYS_TLS_* syscalls + per-pid session table + TcpConnection Transport (owned-on-exit teardown)`.
 
 ## Task C2: `rt.rs` TlsStream + HTTP/JSON helpers (`userland/src/rt.rs`)
 

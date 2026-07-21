@@ -3,6 +3,7 @@
 //! handshake state machine, record layer, and transport plumbing land in later tasks.
 
 pub mod keyschedule;
+pub mod record;
 
 /// Errors surfaced across the TLS client, from DNS resolution through the application-data
 /// record layer (spec §8).

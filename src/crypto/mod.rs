@@ -5,7 +5,7 @@ pub mod aes_gcm;
 pub mod chacha20poly1305;
 pub mod hkdf;
 pub mod hmac;
+pub mod p256;
 pub mod sha256;
 pub mod x25519;
 pub use sha256::{sha256, to_hex};
-// Later tasks add: p256;

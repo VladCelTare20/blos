@@ -364,3 +364,7 @@ harness = false
 [[test]]
 name = "tls_syscall"
 harness = false
+
+[[test]]
+name = "tlsutil"
+harness = false

@@ -50,6 +50,7 @@ const PROGRAMS: &[&str] = &[
     "fuzz",
     "sectest",
     "aslrprobe",
+    "tlsutiltest",
 ];
 
 fn main() {

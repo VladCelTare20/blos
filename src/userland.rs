@@ -86,6 +86,8 @@ pub static FUZZ: &[u8] = include_bytes!(env!("USERLAND_FUZZ"));
 pub static SECTEST: &[u8] = include_bytes!(env!("USERLAND_SECTEST"));
 /// `/bin/aslrprobe` — reports its own randomized load address (for the ASLR test).
 pub static ASLRPROBE: &[u8] = include_bytes!(env!("USERLAND_ASLRPROBE"));
+/// `/bin/tlsutiltest` — exercises `rt`'s no-alloc HTTP/JSON helpers (see `tests/tlsutil.rs`).
+pub static TLSUTILTEST: &[u8] = include_bytes!(env!("USERLAND_TLSUTILTEST"));
 
 /// Every embedded program as `(filesystem path, ELF bytes)`.
 pub const PROGRAMS: &[(&str, &[u8])] = &[
@@ -131,6 +133,7 @@ pub const PROGRAMS: &[(&str, &[u8])] = &[
     ("/bin/fuzz", FUZZ),
     ("/bin/sectest", SECTEST),
     ("/bin/aslrprobe", ASLRPROBE),
+    ("/bin/tlsutiltest", TLSUTILTEST),
 ];
 
 /// Whether `path` names one of the kernel's baked-in programs. These form the immutable **base

@@ -80,11 +80,6 @@ pub const SYS_TLS_CLOSE: u64 = 49;
 /// base (see [`aslr_base`]). This bounds *placement*, not pointer validity — a running process may
 /// legitimately map (and pass the kernel pointers into) anywhere in the low canonical half.
 const USER_REGION_START: u64 = 0x80_0000_0000;
-/// Upper bound of the placement window. Retained to document the window's extent (it pairs with
-/// [`USER_REGION_START`]); pointer *validity* now spans the whole low half (see [`USER_ADDR_END`]),
-/// so nothing references this end bound directly.
-#[allow(dead_code)]
-const USER_REGION_END: u64 = 0x100_0000_0000;
 /// A user vaddr is valid iff `0x1000 <= a < USER_ADDR_END` — the low canonical half.
 /// (Page 0 stays unmapped as a null guard; the high half is kernel-only.) Syscall pointer
 /// arguments must fall inside `[0x1000, USER_ADDR_END)` so a program can never trick the kernel
@@ -94,10 +89,6 @@ pub const USER_ADDR_END: u64 = 0x0000_8000_0000_0000; // == (KERNEL_L4_START as 
 /// unmapped memory or spin forever.
 const MAX_SYSCALL_BUF: u64 = 1 << 20;
 
-/// Userspace lives entirely under L4 slot 1 (`0x80_0000_0000`..`0xFF_FFFF_FFFF`), a 512 GiB
-/// region the kernel never maps — so a process can be given a *private* L4[1] subtree while
-/// sharing every kernel entry. Code loads at the base; the stack tops out near the slot's end.
-pub const USER_L4_INDEX: usize = 1;
 /// Conventional load address for the built-in demo programs (a static, non-PIE layout).
 pub const DEMO_LOAD_ADDR: u64 = 0x80_0000_0000;
 /// Where a loaded program's user stack tops out (also under L4[1]), and its size. Programs keep
@@ -1811,9 +1802,19 @@ pub fn load_elf(
         }
         let pflags = rd_u32(elf, ph + 4);
         let offset = rd_u64(elf, ph + 8) as usize;
-        let vaddr = rd_u64(elf, ph + 16) + delta;
+        let vaddr = rd_u64(elf, ph + 16).checked_add(delta)?; // final address, no wrap of p_vaddr + delta
         let filesz = rd_u64(elf, ph + 32) as usize;
         let memsz = rd_u64(elf, ph + 40);
+
+        // SECURITY: bound every segment's final placement to the low canonical half (defense in
+        // depth, mirroring the Linux loader in `crate::linux::load`). A segment that landed in the
+        // kernel high half would let `copy_to_user` overwrite kernel memory through the physical
+        // map; a non-canonical address would panic `VirtAddr::new` downstream. The checked adds
+        // also refuse a wrapping `p_vaddr + delta` or `vaddr + memsz`.
+        let seg_end = vaddr.checked_add(memsz)?; // no overflow of vaddr + memsz
+        if vaddr < 0x1000 || seg_end > USER_ADDR_END {
+            return None; // segment escapes the low canonical half — reject the whole load
+        }
 
         // W^X: honour the segment's flags — writable only if PF_W (0x2), executable only if PF_X
         // (0x1). A writable segment is therefore mapped non-executable, and code non-writable.

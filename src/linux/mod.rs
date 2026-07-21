@@ -571,9 +571,21 @@ pub fn load(
         }
         let pflags = user::rd_u32(elf, ph + 4);
         let offset = user::rd_u64(elf, ph + 8) as usize;
-        let vaddr = base + user::rd_u64(elf, ph + 16);
+        let vaddr = base.checked_add(user::rd_u64(elf, ph + 16))?; // no wrap of base + p_vaddr
         let filesz = user::rd_u64(elf, ph + 32) as usize;
         let memsz = user::rd_u64(elf, ph + 40);
+
+        // SECURITY: bound every PT_LOAD to the low canonical half. This loader is reachable from
+        // unprivileged userspace (`linux_execve` runs an *arbitrary* on-disk ELF, checking only the
+        // 4-byte magic), so without this a crafted `p_vaddr` in the kernel high half would make
+        // `copy_to_user` write attacker bytes *through the physical map* into live kernel `.text`/
+        // `.data`, bypassing the page's RO/NX flags → ring-0 code execution. The checked adds also
+        // refuse a wrapping `base + p_vaddr` or `vaddr + memsz`, and staying below `USER_ADDR_END`
+        // guarantees `VirtAddr::new` downstream never sees a non-canonical address (no DoS panic).
+        let seg_end = vaddr.checked_add(memsz)?; // no overflow of vaddr + memsz
+        if vaddr < 0x1000 || seg_end > user::USER_ADDR_END {
+            return None; // segment escapes the low canonical half — reject the whole load
+        }
 
         let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
         if pflags & 0x2 != 0 {

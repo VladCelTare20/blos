@@ -316,6 +316,25 @@ pub struct AddressSpace {
 impl AddressSpace {
     /// Create a new address space by cloning the current (kernel) L4's high-half entries, leaving
     /// the entire low half private.
+    ///
+    /// INVARIANT (kernel high-half L4 slots are frozen after boot): this copies the source L4's
+    /// high-half entries **by pointer** (slot `i` → the same next-level table). Every process
+    /// therefore shares the kernel's page tables at slots `[256, 512)`, and a change *within* an
+    /// already-populated high-half subtree (a new heap/MMIO page under an existing L4 slot)
+    /// propagates to all of them for free. But **first-populating a new high-half L4 *slot* after
+    /// the first process is created does NOT propagate** — the new slot's entry would be written
+    /// only into the kernel L4, not into the copies already handed to live processes. So every
+    /// high-half L4 slot the kernel will ever use must be pre-populated before the first
+    /// `AddressSpace::new` (it is today: the heap and all MMIO windows are mapped during boot; see
+    /// `allocator::init_heap` and `memory::map_mmio`). The source is `Cr3::read()`, which is the
+    /// kernel table at boot and, during `execve`, a process table whose high half already equals
+    /// the kernel's by this same invariant.
+    ///
+    /// P3: a `debug_assert!` that the source high half equals the canonical kernel high half would
+    /// catch a future violation, but there is no independent handle to the boot L4 reachable here
+    /// without new infrastructure (the global kernel mapper sits behind a lock the caller already
+    /// holds; `Cr3::read()` is the source itself, so comparing it to itself proves nothing).
+    /// Deferred rather than build a stored-boot-CR3 global.
     pub fn new(fa: &mut impl FrameAllocator<Size4KiB>, phys_offset: u64) -> Option<AddressSpace> {
         let frame = fa.allocate_frame()?;
         let (kernel_l4_frame, _) = Cr3::read();
@@ -582,8 +601,8 @@ impl Process {
         x86_64::instructions::interrupts::disable();
 
         let (kernel_l4, kernel_flags) = Cr3::read();
-        // SAFETY: our L4 clones every present kernel entry, so kernel code/data/stack remain
-        // mapped after the switch; ring 3 and the syscall handler run against it, then we
+        // SAFETY: our L4 clones the kernel's high half (slots [256, 512)), so kernel code/data/stack
+        // remain mapped after the switch; ring 3 and the syscall handler run against it, then we
         // restore the kernel table below.
         unsafe { Cr3::write(self.address_space.l4_frame, Cr3Flags::empty()) };
 

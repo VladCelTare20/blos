@@ -1793,7 +1793,13 @@ pub fn load_elf(
     } else {
         0
     };
-    let entry = rd_u64(elf, 24) + delta;
+    // SECURITY: bound the entry point to the low canonical half. A non-canonical entry would `#GP`
+    // the later `iretq` in `enter_ring3` *in ring 0* → kernel panic (DoS); a kernel-half entry would
+    // hand ring 3 a kernel address. The checked add also refuses a wrapping `e_entry + delta`.
+    let entry = rd_u64(elf, 24).checked_add(delta)?;
+    if !(0x1000..USER_ADDR_END).contains(&entry) {
+        return None; // entry point escapes the low canonical half
+    }
 
     for i in 0..phnum {
         let ph = phoff + i * phentsize;
@@ -1970,7 +1976,15 @@ fn apply_relocations(
         if r_info & 0xFFFF_FFFF != 8 {
             continue; // only R_X86_64_RELATIVE (type 8)
         }
-        let target = r_offset + delta;
+        // SECURITY: bound the relocation target to the low canonical half BEFORE touching the
+        // physical map. `r_offset` comes straight from the attacker-controlled relocation table, so
+        // an unbounded `target` would let a crafted PIE patch 8 bytes of live kernel memory through
+        // the writable physical map (bypassing the page's RO/NX), or panic `VirtAddr::new` on a
+        // non-canonical address (DoS). The checked adds also refuse a wrapping `r_offset + delta`.
+        let target = r_offset.checked_add(delta)?; // no wrap
+        if target < 0x1000 || target.checked_add(8)? > USER_ADDR_END {
+            return None; // relocation target escapes the low canonical half — reject the load
+        }
         let phys = mapper.translate_addr(VirtAddr::new(target))?;
         // SAFETY: `phys` backs a mapped user page reachable via the physical map; 8 aligned bytes.
         unsafe {

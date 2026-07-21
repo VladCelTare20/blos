@@ -404,7 +404,11 @@ fn sys_brk(pid: u64, addr: u64) -> u64 {
     let cur = x86_64::instructions::interrupts::without_interrupts(|| {
         *BRK.lock().get(&pid).unwrap_or(&0)
     });
-    if addr == 0 || addr <= cur {
+    // A query (addr == 0), a shrink/no-op (addr <= cur), or an out-of-range target all report the
+    // current break unchanged — Linux `brk` returns the old break on failure. Bounding `addr` below
+    // `USER_ADDR_END` keeps `map_user_range`/`VirtAddr::new` from ever seeing a non-canonical page
+    // (a crafted non-canonical `addr` would otherwise panic the kernel — DoS).
+    if addr == 0 || addr <= cur || addr >= user::USER_ADDR_END {
         return cur;
     }
     let old_page = (cur + 0xFFF) & !0xFFF;
@@ -563,6 +567,14 @@ pub fn load(
         0x0000_0088_0000_0000
     };
 
+    // SECURITY: bound the entry point to the low canonical half. A non-canonical entry would `#GP`
+    // the later `iretq` in `enter_ring3` *in ring 0* → kernel panic (DoS); a kernel-half entry would
+    // hand ring 3 a kernel address. The checked add also refuses a wrapping `base + e_entry`.
+    let entry = base.checked_add(e_entry)?;
+    if !(0x1000..user::USER_ADDR_END).contains(&entry) {
+        return None; // entry point escapes the low canonical half
+    }
+
     let mut brk_end = base;
     for i in 0..e_phnum {
         let ph = (e_phoff + i * e_phentsize) as usize;
@@ -611,7 +623,7 @@ pub fn load(
         (5, e_phnum),        // AT_PHNUM
         (6, 0x1000),         // AT_PAGESZ
         (7, 0),              // AT_BASE (no interpreter)
-        (9, base + e_entry), // AT_ENTRY
+        (9, entry),          // AT_ENTRY
         (11, 0),             // AT_UID
         (12, 0),             // AT_EUID
         (16, 0),             // AT_HWCAP
@@ -620,7 +632,7 @@ pub fn load(
 
     Some((
         UserImage {
-            entry: base + e_entry,
+            entry,
             stack_top: rsp,
         },
         brk_end,

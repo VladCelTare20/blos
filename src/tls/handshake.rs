@@ -33,9 +33,13 @@ mod extension_type {
 /// `NamedGroup::x25519` (RFC 8446 §4.2.7) — the only key-exchange group BlOS offers.
 const GROUP_X25519: u16 = 0x001d;
 
-/// `SignatureScheme` values BlOS advertises in `signature_algorithms` (RFC 8446 §4.2.3).
+/// `SignatureScheme` value BlOS advertises in `signature_algorithms` (RFC 8446 §4.2.3).
+/// This is the only scheme BlOS's `CertificateVerify` checking (see
+/// `parse_certificate_verify` and its caller) can actually verify -- RSA-PSS and full X.509
+/// chain validation are Phase 4. RFC 8446 §4.2.3 requires a client to advertise only schemes
+/// it can verify, so `rsa_pss_rsae_sha256` (0x0804) is deliberately absent here even though
+/// `parse_certificate_verify` can still *parse* it if a server sends it anyway.
 const SIGALG_ECDSA_SECP256R1_SHA256: u16 = 0x0403;
-const SIGALG_RSA_PSS_RSAE_SHA256: u16 = 0x0804;
 
 /// `CipherSuite` values BlOS offers, in preference order (RFC 8446 Appendix B.4).
 const CIPHER_CHACHA20_POLY1305_SHA256: u16 = 0x1303;
@@ -187,12 +191,14 @@ pub fn build_client_hello(random: &[u8; 32], x25519_pub: &[u8; 32], server_name:
         push_extension(&mut ext, extension_type::SUPPORTED_GROUPS, &groups);
     }
 
-    // signature_algorithms (§4.2.3): ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256.
+    // signature_algorithms (§4.2.3): ecdsa_secp256r1_sha256 only. BlOS's CertificateVerify
+    // checking only verifies ECDSA-P256; advertising rsa_pss_rsae_sha256 here would invite
+    // a server to send an RSA CertificateVerify we can't verify and must then reject,
+    // failing the handshake. RFC 8446 §4.2.3 requires advertising only verifiable schemes.
     {
         let mut sigalgs = Vec::new();
-        sigalgs.extend_from_slice(&4u16.to_be_bytes());
+        sigalgs.extend_from_slice(&2u16.to_be_bytes());
         sigalgs.extend_from_slice(&SIGALG_ECDSA_SECP256R1_SHA256.to_be_bytes());
-        sigalgs.extend_from_slice(&SIGALG_RSA_PSS_RSAE_SHA256.to_be_bytes());
         push_extension(&mut ext, extension_type::SIGNATURE_ALGORITHMS, &sigalgs);
     }
 
@@ -514,10 +520,26 @@ mod tests {
         let mut saw_server_name = false;
         let mut saw_key_share = false;
         let mut saw_supported_versions = false;
+        let mut saw_signature_algorithms = false;
         while er.remaining() > 0 {
             let ext_type = er.u16().unwrap();
             let ext_data = er.u16_vec().unwrap();
             match ext_type {
+                extension_type::SIGNATURE_ALGORITHMS => {
+                    saw_signature_algorithms = true;
+                    let mut sr = Reader::new(ext_data);
+                    let sigalgs = sr.u16_vec().unwrap();
+                    assert_eq!(
+                        sigalgs,
+                        [0x04, 0x03],
+                        "only ecdsa_secp256r1_sha256 -- BlOS can't verify RSA-PSS yet"
+                    );
+                    assert_ne!(
+                        sigalgs,
+                        [0x08, 0x04],
+                        "rsa_pss_rsae_sha256 must not be advertised (RFC 8446 §4.2.3)"
+                    );
+                }
                 extension_type::SERVER_NAME => {
                     saw_server_name = true;
                     let mut sr = Reader::new(ext_data);
@@ -544,7 +566,9 @@ mod tests {
                 _ => {}
             }
         }
-        assert!(saw_server_name && saw_key_share && saw_supported_versions);
+        assert!(
+            saw_server_name && saw_key_share && saw_supported_versions && saw_signature_algorithms
+        );
     }
 
     // ---- Malformed input: every case below must return Err(TlsError::Handshake), never

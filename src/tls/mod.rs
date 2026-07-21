@@ -334,6 +334,7 @@ impl<T: Transport> TlsClient<T> {
             transport,
             client_hello,
             client_private_key,
+            host,
             verifier,
             cert_verify,
         )
@@ -344,10 +345,15 @@ impl<T: Transport> TlsClient<T> {
     /// trace's exact ClientHello (necessary for a byte-exact transcript, since BlOS's
     /// `build_client_hello` deliberately offers a different, ECDSA-only suite/extension set)
     /// while still exercising the real record/parse/Finished/application-data path.
+    ///
+    /// `host` is the SNI host the connection targets; it is passed to [`Verifier::verify_chain`]
+    /// so the leaf certificate's `subjectAltName` is validated against it (without this, a
+    /// certificate the pinned CA issued for *any* domain would authenticate as this host).
     pub fn handshake(
         mut transport: T,
         client_hello: Vec<u8>,
         client_private_key: [u8; 32],
+        host: &str,
         verifier: &dyn Verifier,
         cert_verify: &dyn CertVerify,
     ) -> Result<TlsClient<T>, TlsError> {
@@ -400,7 +406,7 @@ impl<T: Transport> TlsClient<T> {
                 return Err(TlsError::Handshake);
             }
             let (sigalg, signature) = parse_certificate_verify(&cv_msg[4..])?;
-            verifier.verify_chain(&chain)?;
+            verifier.verify_chain(&chain, host)?;
             cert_verify.verify(sigalg, &chain, &hash_ch_cert, &signature)?;
             transcript.extend_from_slice(&cv_msg);
             let hash_ch_cv = sha256(&transcript);

@@ -72,11 +72,13 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// A test [`Verifier`] that trusts any chain (the RFC 8448 chain is a single self-signed RSA
-/// leaf we don't pin here; chain trust is exercised separately by B4's `PinVerifier` tests).
+/// A test [`Verifier`] that trusts any chain for any host (the RFC 8448 chain is a single
+/// self-signed RSA leaf we don't pin here, and its SAN is a test value, not the replay's SNI;
+/// chain trust and host validation are exercised separately by the `PinVerifier` /
+/// `cert_matches_host` lib tests).
 struct AcceptVerifier;
 impl Verifier for AcceptVerifier {
-    fn verify_chain(&self, _chain: &[Vec<u8>]) -> Result<(), TlsError> {
+    fn verify_chain(&self, _chain: &[Vec<u8>], _host: &str) -> Result<(), TlsError> {
         Ok(())
     }
 }
@@ -223,6 +225,7 @@ fn test_a_rfc8448_pipeline_replay() {
         transport,
         h(RFC_CLIENT_HELLO),
         client_priv,
+        "server",
         &AcceptVerifier,
         &AcceptCertVerify,
     )
@@ -265,6 +268,7 @@ fn test_c_robustness() {
             transport,
             h(RFC_CLIENT_HELLO),
             client_priv,
+            "server",
             &AcceptVerifier,
             &AcceptCertVerify,
         )

@@ -1,12 +1,16 @@
 //! X.509 SPKI extraction (RFC 5280 §4.1) and a pin-based [`Verifier`].
 //!
 //! This is deliberately **not** a full certificate validator: it locates `subjectPublicKeyInfo`
-//! DER bytes (and, for a leaf, its EC point) and checks exactly one signature — that a pinned CA
-//! issued the leaf (see [`verify_issued_by`]) — without checking validity dates, extensions, name
-//! constraints, or any signature above the pinned CA. Full X.509 path validation is Phase 4; until
-//! then, [`PinVerifier`] authenticates a chain by *binding* its leaf to a pinned CA: a pinned
-//! certificate (`pins::PINNED_CA_SPKI_SHA256`) must either be the leaf itself or have
-//! cryptographically issued it, not merely appear somewhere in the chain.
+//! DER bytes (and, for a leaf, its EC point), checks exactly one signature — that a pinned CA
+//! issued the leaf (see [`verify_issued_by`]) — and matches the leaf's `subjectAltName` against the
+//! host being dialed (see [`cert_matches_host`]), without checking validity dates, other
+//! extensions, name constraints, or any signature above the pinned CA. Full X.509 path validation
+//! is Phase 4; until then, [`PinVerifier`] authenticates a chain by *binding* its leaf to a pinned
+//! CA — a pinned certificate (`pins::PINNED_CA_SPKI_SHA256`) must either be the leaf itself or have
+//! cryptographically issued it, not merely appear somewhere in the chain — **and** requiring the
+//! leaf to actually identify that host. The pin proves *which key* terminates the handshake; the
+//! host match proves that key's certificate was issued *for the host we dialed* — without it, any
+//! certificate the (public, shared) pinned CA ever issued would authenticate as any host.
 //!
 //! **Every byte the DER walk touches is attacker-controlled** (it comes straight off a
 //! `Certificate` handshake message). All parsing goes through [`Der`], a small
@@ -21,14 +25,22 @@ use alloc::vec::Vec;
 
 /// DER universal tag numbers this module matches against (ITU-T X.690 §8).
 mod tag {
+    pub const BOOLEAN: u8 = 0x01;
     pub const INTEGER: u8 = 0x02;
     pub const BIT_STRING: u8 = 0x03;
+    pub const OCTET_STRING: u8 = 0x04;
     pub const OBJECT_IDENTIFIER: u8 = 0x06;
     pub const SEQUENCE: u8 = 0x30;
     /// `[0]`, constructed, context-specific — `tbsCertificate.version`'s wrapper (RFC 5280
-    /// §4.1). The only context tag this walk needs to recognize, since `version` is the only
-    /// optional field before `subjectPublicKeyInfo`.
+    /// §4.1); the only optional field before `subjectPublicKeyInfo`, skipped by [`extract_spki`].
     pub const CONTEXT_0: u8 = 0xa0;
+    /// `[3] EXPLICIT`, constructed, context-specific — `tbsCertificate.extensions`'s wrapper (RFC
+    /// 5280 §4.1), wrapping the `SEQUENCE OF Extension` that [`cert_matches_host`] walks for the
+    /// `subjectAltName`.
+    pub const CONTEXT_3: u8 = 0xa3;
+    /// `[2]`, primitive, context-specific — a `GeneralName` `dNSName` (RFC 5280 §4.2.1.6),
+    /// carrying an IA5String (ASCII) hostname.
+    pub const DNS_NAME: u8 = 0x82;
 }
 
 /// A bounds-checked cursor over a DER-encoded byte slice. Every read validates the
@@ -247,12 +259,137 @@ pub fn verify_issued_by(issuer_cert_der: &[u8], subject_cert_der: &[u8]) -> Resu
     }
 }
 
-/// Authenticates a certificate chain. Unlike a key-returning API, `verify_chain` only
-/// answers "is this chain trustworthy" -- extracting a key for signature verification (e.g.
-/// [`leaf_ec_pubkey`]) is a separate step, so this trait stays usable even for chains whose
-/// leaf carries a key type it can't itself parse (an RSA leaf, say).
+/// DER content bytes of the `subjectAltName` extension OID (`2.5.29.17`, RFC 5280 §4.2.1.6) — the
+/// value following the `06 03` OBJECT IDENTIFIER tag/length inside an `Extension`.
+const SUBJECT_ALT_NAME_OID: &[u8] = &[0x55, 0x1d, 0x11];
+
+/// Walk a certificate to its `subjectAltName` extension and return the content of that extension's
+/// `GeneralNames` SEQUENCE (borrowed from `cert_der`), or `None` if the certificate carries no
+/// `subjectAltName`.
+///
+/// Steps `Certificate -> tbsCertificate` (RFC 5280 §4.1) over the fixed-order prefix — optional
+/// `[0] version`, `serialNumber`, `signature`, `issuer`, `validity`, `subject`,
+/// `subjectPublicKeyInfo` — then over the trailing optionals to the `[3] EXPLICIT extensions`
+/// wrapper (`tag::CONTEXT_3`): the two remaining optionals before it, `[1] issuerUniqueID` and
+/// `[2] subjectUniqueID`, are skipped, and the wrapper's absence means "no extensions" → `None`.
+/// Each `Extension ::= SEQUENCE { extnID OID, critical BOOLEAN OPTIONAL, extnValue OCTET STRING }`
+/// is scanned until `extnID` is the `subjectAltName` OID; `extnValue`'s OCTET STRING wraps the DER
+/// of `GeneralNames ::= SEQUENCE OF GeneralName`, whose content is returned. Every field is
+/// bounds-checked through [`Der`]; malformed input is [`TlsError::BadCertificate`], never a panic.
+fn subject_alt_name(cert_der: &[u8]) -> Result<Option<&[u8]>, TlsError> {
+    let cert_content = Der::new(cert_der).sequence()?;
+    let tbs_content = Der::new(cert_content).sequence()?;
+    let mut tbs = Der::new(tbs_content);
+
+    // Fixed-order prefix up to subjectPublicKeyInfo (see [`extract_spki`]).
+    if tbs.peek_tag() == Some(tag::CONTEXT_0) {
+        tbs.element()?; // optional [0] version
+    }
+    tbs.element()?; // serialNumber INTEGER
+    tbs.sequence()?; // signature
+    tbs.sequence()?; // issuer
+    tbs.sequence()?; // validity
+    tbs.sequence()?; // subject
+    tbs.sequence()?; // subjectPublicKeyInfo
+
+    // Trailing optionals: [1] issuerUniqueID / [2] subjectUniqueID are skipped; [3] (0xA3) is the
+    // extensions wrapper. No [3] at all → the cert has no extensions, hence no subjectAltName.
+    let extensions = loop {
+        match tbs.peek_tag() {
+            Some(tag::CONTEXT_3) => {
+                let (_, wrapper) = tbs.element()?;
+                break Der::new(wrapper).sequence()?; // Extensions ::= SEQUENCE OF Extension
+            }
+            Some(_) => {
+                tbs.element()?; // skip [1]/[2] unique IDs (or any stray element before [3])
+            }
+            None => return Ok(None),
+        }
+    };
+
+    // Scan Extension entries for subjectAltName.
+    let mut exts = Der::new(extensions);
+    while exts.peek_tag().is_some() {
+        let mut ext = Der::new(exts.sequence()?);
+        let (oid_tag, oid) = ext.element()?; // extnID
+        if oid_tag != tag::OBJECT_IDENTIFIER {
+            return Err(TlsError::BadCertificate);
+        }
+        if oid != SUBJECT_ALT_NAME_OID {
+            continue;
+        }
+        if ext.peek_tag() == Some(tag::BOOLEAN) {
+            ext.element()?; // optional critical BOOLEAN
+        }
+        let (val_tag, extn_value) = ext.element()?; // extnValue OCTET STRING
+        if val_tag != tag::OCTET_STRING {
+            return Err(TlsError::BadCertificate);
+        }
+        return Ok(Some(Der::new(extn_value).sequence()?)); // GeneralNames content
+    }
+
+    Ok(None)
+}
+
+/// Whether a single `subjectAltName` `dNSName` value (`san`, ASCII bytes) authenticates `host`
+/// (also ASCII bytes), per RFC 6125 §6.4:
+/// - **exact**, case-insensitive (DNS is case-insensitive); or
+/// - a **left-most wildcard** `*.<suffix>`, matching `host` iff `host == <label>.<suffix>` for
+///   exactly one non-empty leftmost label — the `*` spans exactly one DNS label, never a dot,
+///   never multiple labels, never the bare `<suffix>`.
+///
+/// Only a leading `*.` is a wildcard; a `*` anywhere else makes the name match nothing.
+fn dns_name_matches(san: &[u8], host: &[u8]) -> bool {
+    match san.strip_prefix(b"*.") {
+        Some(suffix) => {
+            // A bare `*.`, or a second `*`, is not a usable wildcard.
+            if suffix.is_empty() || suffix.contains(&b'*') {
+                return false;
+            }
+            // host must be `<label>.<suffix>`: the first dot ends a non-empty leftmost label
+            // (dot > 0), and everything after it must equal <suffix> case-insensitively. Splitting
+            // on the *first* dot is what keeps `*` from spanning a label boundary.
+            match host.iter().position(|&c| c == b'.') {
+                Some(dot) if dot > 0 => host[dot + 1..].eq_ignore_ascii_case(suffix),
+                _ => false,
+            }
+        }
+        // No leading wildcard: an exact, case-insensitive match, and no stray `*` is allowed.
+        None => !san.contains(&b'*') && san.eq_ignore_ascii_case(host),
+    }
+}
+
+/// Whether `cert_der`'s leaf `subjectAltName` authenticates `host`: `true` iff some `dNSName` in
+/// the SAN matches `host` (exact case-insensitive, or a left-most-wildcard match — see
+/// [`dns_name_matches`]).
+///
+/// A certificate with **no** `subjectAltName` extension matches nothing (`Ok(false)`): modern DV
+/// certificates always carry a SAN, and legacy CN-based hostname matching is deprecated and unsafe,
+/// so it is deliberately not attempted. Malformed DER is [`TlsError::BadCertificate`], never a
+/// panic. This is the check that stops a certificate the (public, shared) pinned CA legitimately
+/// issued for *some other* domain from authenticating as `host`.
+pub fn cert_matches_host(cert_der: &[u8], host: &str) -> Result<bool, TlsError> {
+    let host = host.as_bytes();
+    let Some(general_names) = subject_alt_name(cert_der)? else {
+        return Ok(false);
+    };
+    let mut names = Der::new(general_names);
+    while names.peek_tag().is_some() {
+        let (name_tag, value) = names.element()?;
+        if name_tag == tag::DNS_NAME && dns_name_matches(value, host) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Authenticates a certificate chain for a given `host`. Unlike a key-returning API, `verify_chain`
+/// only answers "is this chain trustworthy for `host`" -- extracting a key for signature
+/// verification (e.g. [`leaf_ec_pubkey`]) is a separate step, so this trait stays usable even for
+/// chains whose leaf carries a key type it can't itself parse (an RSA leaf, say). `host` is the SNI
+/// host the connection was opened to; the leaf's `subjectAltName` must identify it.
 pub trait Verifier {
-    fn verify_chain(&self, chain: &[Vec<u8>]) -> Result<(), TlsError>;
+    fn verify_chain(&self, chain: &[Vec<u8>], host: &str) -> Result<(), TlsError>;
 }
 
 /// Authenticates a chain by *binding* its leaf to a pinned CA (`pins::PINNED_CA_SPKI_SHA256`): a
@@ -262,39 +399,57 @@ pub trait Verifier {
 pub struct PinVerifier;
 
 impl Verifier for PinVerifier {
-    fn verify_chain(&self, chain: &[Vec<u8>]) -> Result<(), TlsError> {
-        verify_chain_against(chain, pins::PINNED_CA_SPKI_SHA256)
+    fn verify_chain(&self, chain: &[Vec<u8>], host: &str) -> Result<(), TlsError> {
+        verify_chain_against(chain, pins::PINNED_CA_SPKI_SHA256, host)
     }
 }
 
-/// The pin-matching logic behind [`PinVerifier`], factored out so tests can exercise it against a
+/// The trust logic behind [`PinVerifier`], factored out so tests can exercise it against a
 /// test-local pin list without touching the real `pins::PINNED_CA_SPKI_SHA256` table.
 ///
-/// Returns `Ok` **only** when the *leaf* (`chain[0]`) is authenticated by the pin, one of two ways:
-/// (a) the leaf's own SPKI is pinned (a direct leaf pin), or (b) some certificate in `chain[1..]`
-/// is a pinned CA that **actually issued the leaf** — its key verifies the leaf's signature, via
-/// [`verify_issued_by`]. Carrying a pinned SPKI *somewhere* in the chain is deliberately **not**
-/// enough: that was the MITM hole, where an attacker stapled the real pinned intermediate behind a
-/// self-signed leaf for the target host. Anything else is [`TlsError::PinMismatch`]; an empty chain
-/// is [`TlsError::BadCertificate`].
-fn verify_chain_against(chain: &[Vec<u8>], pinned: &[[u8; 32]]) -> Result<(), TlsError> {
+/// Returns `Ok` **only** when the *leaf* (`chain[0]`) passes **both** checks:
+///
+/// 1. **Pin binding** — the leaf is authenticated by the pin, one of two ways: (a) the leaf's own
+///    SPKI is pinned (a direct leaf pin), or (b) some certificate in `chain[1..]` is a pinned CA
+///    that **actually issued the leaf** — its key verifies the leaf's signature, via
+///    [`verify_issued_by`]. Carrying a pinned SPKI *somewhere* in the chain is deliberately **not**
+///    enough: that was one MITM hole, where an attacker stapled the real pinned intermediate behind
+///    a self-signed leaf. A binding failure is [`TlsError::PinMismatch`].
+/// 2. **Host identity** — the leaf's `subjectAltName` must match `host` ([`cert_matches_host`]).
+///    Without this, any certificate the pinned CA legitimately issued for *some other* domain would
+///    authenticate as `host`: the pinned CA (Google Trust Services `WE1`) is a public, shared DV CA
+///    that issues free certificates to anyone for a domain they control, so binding alone is not
+///    authentication. A host mismatch is [`TlsError::BadCertificate`].
+///
+/// An empty chain is [`TlsError::BadCertificate`]. Binding is checked first, so the residual-MITM
+/// case that motivates check 2 (a validly-issued leaf for the wrong host) is reached only after the
+/// leaf is provably bound to the pinned CA.
+fn verify_chain_against(
+    chain: &[Vec<u8>],
+    pinned: &[[u8; 32]],
+    host: &str,
+) -> Result<(), TlsError> {
     let leaf = chain.first().ok_or(TlsError::BadCertificate)?;
 
-    // (a) Direct leaf pin: the leaf's own SPKI is pinned.
-    if pinned.contains(&sha256(&extract_spki(leaf)?)) {
-        return Ok(());
+    // (1) Pin binding: (a) the leaf's own SPKI is pinned, or (b) a pinned CA in chain[1..]
+    // cryptographically issued the leaf. A malformed CA candidate is skipped (not fatal), so a
+    // valid pinned issuer later in the chain still authenticates.
+    let bound = pinned.contains(&sha256(&extract_spki(leaf)?))
+        || chain[1..].iter().any(|ca| {
+            extract_spki(ca).is_ok_and(|spki| {
+                pinned.contains(&sha256(&spki)) && verify_issued_by(ca, leaf).is_ok()
+            })
+        });
+    if !bound {
+        return Err(TlsError::PinMismatch);
     }
 
-    // (b) A pinned CA in chain[1..] that cryptographically issued the leaf. A malformed candidate
-    // is skipped (not fatal), so a valid pinned issuer later in the chain still authenticates.
-    for ca in &chain[1..] {
-        let Ok(spki) = extract_spki(ca) else { continue };
-        if pinned.contains(&sha256(&spki)) && verify_issued_by(ca, leaf).is_ok() {
-            return Ok(());
-        }
+    // (2) Host identity: the (now pin-bound) leaf must actually be a certificate for `host`.
+    if cert_matches_host(leaf, host)? {
+        Ok(())
+    } else {
+        Err(TlsError::BadCertificate)
     }
-
-    Err(TlsError::PinMismatch)
 }
 
 #[cfg(test)]
@@ -352,25 +507,45 @@ mod tests {
         "673a6bdad73de596ce0e2511cbf98a8e1f1df28292ff548452ecad027b3f1457";
 
     // ---- P-256 issuance test chain, generated at plan-exec time to prove the pin binds the leaf
-    //   to the pinned CA (defeating the stapled-intermediate MITM). Three ECDSA prime256v1 certs:
+    //   to the pinned CA AND the leaf's subjectAltName is validated against the host. ECDSA
+    //   prime256v1 certs (SANs added so host validation can be exercised):
     //     openssl ecparam -name prime256v1 -genkey -noout -out ca.key
-    //     openssl req -x509 -new -key ca.key -sha256 -days 2 -subj /CN=blos-test-ca -out ca.pem
-    //     openssl ecparam -name prime256v1 -genkey -noout -out leaf.key
-    //     openssl req -new -key leaf.key -subj /CN=api.anthropic.com -out leaf.csr
-    //     openssl x509 -req -in leaf.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 \
-    //         -days 2 -out leaf.pem            # leaf ISSUED BY (signed by) the CA
-    //     openssl ecparam -name prime256v1 -genkey -noout -out attacker.key
-    //     openssl req -x509 -new -key attacker.key -sha256 -days 2 \
-    //         -subj /CN=api.anthropic.com -out attacker.pem   # self-signed, NOT signed by the CA
-    //   `openssl verify -CAfile ca.pem leaf.pem` => OK; each `openssl x509 … -outform der`.
+    //     openssl req -x509 -new -key ca.key -sha256 -days 3650 -subj /CN=blos-test-ca -out ca.pem
+    //     # api leaf: SAN=api.anthropic.com, ISSUED BY the CA
+    //     openssl ecparam -name prime256v1 -genkey -noout -out api.key
+    //     openssl req -new -key api.key -subj /CN=api.anthropic.com -out api.csr
+    //     printf 'subjectAltName=DNS:api.anthropic.com\n' > api.ext
+    //     openssl x509 -req -in api.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 \
+    //         -days 3650 -extfile api.ext -out api.pem
+    //     # evil leaf: SAN=evil.example, ISSUED BY THE SAME CA (the public-CA MITM cert)
+    //     openssl ecparam -name prime256v1 -genkey -noout -out evil.key
+    //     openssl req -new -key evil.key -subj /CN=evil.example -out evil.csr
+    //     printf 'subjectAltName=DNS:evil.example\n' > evil.ext
+    //     openssl x509 -req -in evil.csr -CA ca.pem -CAkey ca.key -CAcreateserial -sha256 \
+    //         -days 3650 -extfile evil.ext -out evil.pem
+    //     # wildcard cert: SAN=*.anthropic.com, self-signed (used only by cert_matches_host)
+    //     openssl req -x509 -new -key wild.key -sha256 -days 3650 -subj /CN=wildcard \
+    //         -addext 'subjectAltName=DNS:*.anthropic.com' -out wild.pem
+    //     # attacker leaf: self-signed CN/SAN=api.anthropic.com, NOT signed by the CA
+    //     openssl req -x509 -new -key attacker.key -sha256 -days 3650 -subj /CN=api.anthropic.com \
+    //         -addext 'subjectAltName=DNS:api.anthropic.com' -out attacker.pem
+    //   `openssl verify -CAfile ca.pem api.pem` => OK; `… evil.pem` => OK; each `x509 … -outform der`.
 
     /// Self-signed ECDSA-P256 CA (the pinned issuer in these tests).
-    const CHAIN_CA_DER: &str = "3082018430820129a00302010202147db0ecf4bbceaac5398214accba65afa96a9abf6300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313136353032355a170d3236303732333136353032355a30173115301306035504030c0c626c6f732d746573742d63613059301306072a8648ce3d020106082a8648ce3d0301070342000473186ef0d10b4e0d7f6e4a011f5d7c1b1b8a72cea7f51a4f13ef81ec458ce4bffc8fc1c26914e0a357e0370b01ce6ed606d6402bbac0cbc4e6b6983c3d2facc7a3533051301d0603551d0e04160414c50578a66c24480905243e66047bc772b360fca7301f0603551d23041830168014c50578a66c24480905243e66047bc772b360fca7300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034900304602210094a8d45715b92a00c1e9cab564f012fb8a829b27bc5cdbf5f698b322ca3d7d67022100bc5aa8ed5ed745ef72b93123eb2a6a502800d564f0f6bfc406fc2be2e0a6170d";
-    /// ECDSA-P256 leaf ISSUED BY (signed by) [`CHAIN_CA_DER`], for `CN=api.anthropic.com`.
-    const CHAIN_LEAF_DER: &str = "308201763082011da00302010202142e8ca3b3a066f05a2f98d05d26095002dcd5a3f0300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313136353032355a170d3236303732333136353032355a301c311a301806035504030c116170692e616e7468726f7069632e636f6d3059301306072a8648ce3d020106082a8648ce3d030107034200048f33257b173d568a4b238d83e6e33b51bc1e9b43e8e85fe9794b34b490527bf068b0c1c3a53d9becd1172ff8f20fc1f6c2b32f32258bd6ad1188729ab77bfef9a3423040301d0603551d0e041604140296c13232d5c057f2d7da2fe53864196e57e24c301f0603551d23041830168014c50578a66c24480905243e66047bc772b360fca7300a06082a8648ce3d040302034700304402201a72bd0da0ebdc697529391a83ad0fcb2bd9bc1631f27b84bcf81d7f3e7b93970220375a79a9356a37167450ebfa97c86975dd5d86ac17a2bf3b38470d50025c7585";
-    /// Self-signed ECDSA-P256 cert for `CN=api.anthropic.com`, **not** signed by [`CHAIN_CA_DER`]
-    /// — the on-path attacker's leaf in the stapled-intermediate MITM.
-    const CHAIN_ATTACKER_DER: &str = "3082018e30820133a003020102021410081dd5e03ba310657b229dad29ef67140b58a2300a06082a8648ce3d040302301c311a301806035504030c116170692e616e7468726f7069632e636f6d301e170d3236303732313136353032355a170d3236303732333136353032355a301c311a301806035504030c116170692e616e7468726f7069632e636f6d3059301306072a8648ce3d020106082a8648ce3d030107034200049094a5901ec97f39269d8b3432caf7dc860d5ef9c6d00eb619fa3c7d1cf030e452e4b47c5b02546ccc70c140bc26492beae50f221b0fecdee1975da770c304a1a3533051301d0603551d0e041604148609f8a6187dc53ba6c476b49579df75aa0e41f5301f0603551d230418301680148609f8a6187dc53ba6c476b49579df75aa0e41f5300f0603551d130101ff040530030101ff300a06082a8648ce3d040302034900304602210089d6d34b245364598c7053e1b25cb67f56ba9225d1b2f49f2ed27937cdfce934022100cf75e5a861a313d9dff4371aea3b90ad073238c36a09bbbea08f202ef1d65c9d";
+    const CHAIN_CA_DER: &str = "3082018430820129a0030201020214318ab0aecb60426f9e02a4fab54fd1e3ffd7f600300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313137313530355a170d3336303731383137313530355a30173115301306035504030c0c626c6f732d746573742d63613059301306072a8648ce3d020106082a8648ce3d030107034200049e2c08ef988a8e8d4288e39638eb9778776543cefa238ec0fb94e926ea61654e7a118b42bf7ef4a0a7ae9b7e347a2f7a16d486909aed0d99aeead5d5a740a7bda3533051301d0603551d0e04160414dac9ff55d62c10d1df1608999ff841a430a580b3301f0603551d23041830168014dac9ff55d62c10d1df1608999ff841a430a580b3300f0603551d130101ff040530030101ff300a06082a8648ce3d0403020349003046022100ba4e870cf8312f2f24be0e9c6daabe8e098437262db6e5563c6fc4962f19b6df022100f96f499afcdacb952e5af4af4ce497790ca5811e6282c04e0e87fcdd9057a126";
+    /// ECDSA-P256 leaf ISSUED BY (signed by) [`CHAIN_CA_DER`], `CN` and **SAN = `api.anthropic.com`**
+    /// — the genuine leaf.
+    const CHAIN_LEAF_DER: &str = "308201963082013ba0030201020214103c96f11f302a9d0ecdda76cf9897b71f21c33b300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313137313530355a170d3336303731383137313530355a301c311a301806035504030c116170692e616e7468726f7069632e636f6d3059301306072a8648ce3d020106082a8648ce3d030107034200047a2b3f849f7f4b393d9af104364785c4d14207be913fede82d68c3d3d480ff22a35f7673e61d88ebe713c7ec5d756d9ec3b01a7b247a1a41be71007d3b4ef443a360305e301c0603551d110415301382116170692e616e7468726f7069632e636f6d301d0603551d0e04160414a1743448a76f3d362b319956caafcc1a26fcc74d301f0603551d23041830168014dac9ff55d62c10d1df1608999ff841a430a580b3300a06082a8648ce3d0403020349003046022100c4865300fe93a5faadc88a7e2d8795a4f503ad2b00bdc998a6e81d6c49d73dd002210098e134f069ea18916581cf342f385158eb11276f75467c259e5363466d6eb128";
+    /// ECDSA-P256 leaf ISSUED BY (signed by) [`CHAIN_CA_DER`] — a legitimately-issued cert, but with
+    /// **SAN = `evil.example`**. Simulates the public-CA MITM: the attacker holds a real WE1-issued
+    /// cert for a domain they control and staples the pinned CA behind it to impersonate the host.
+    const CHAIN_EVIL_LEAF_DER: &str = "3082018b30820131a0030201020214103c96f11f302a9d0ecdda76cf9897b71f21c33c300a06082a8648ce3d04030230173115301306035504030c0c626c6f732d746573742d6361301e170d3236303732313137313530355a170d3336303731383137313530355a30173115301306035504030c0c6576696c2e6578616d706c653059301306072a8648ce3d020106082a8648ce3d03010703420004d5c7793c4b6ea360edf56ccf7c991202e79b24e093ba0d40f42659a05ccda2c3afc7222915ac6d725aff4f11c559d54beaa83a2f2bc716a7b4b9f47fc25d3072a35b305930170603551d110410300e820c6576696c2e6578616d706c65301d0603551d0e04160414b60bc8ba999dc1d3e660e035e28daf047fe8bfa9301f0603551d23041830168014dac9ff55d62c10d1df1608999ff841a430a580b3300a06082a8648ce3d04030203480030450220153de09e4ed8b54e977e8b5a1c8bc0ef967c246527177253cfb7c5cd9c6ac42e022100ea81aa162cbed580d455ad034a7ea5b813261e2e58e6063cb7c0a60516da3191";
+    /// Self-signed ECDSA-P256 cert with **SAN = `*.anthropic.com`** (a left-most wildcard), for the
+    /// wildcard-matching tests of [`cert_matches_host`].
+    const CHAIN_WILDCARD_DER: &str = "308201963082013da00302010202147306551fdb39b29cf6862afe5668f89d89e312af300a06082a8648ce3d04030230133111300f06035504030c0877696c6463617264301e170d3236303732313137313530355a170d3336303731383137313530355a30133111300f06035504030c0877696c64636172643059301306072a8648ce3d020106082a8648ce3d0301070342000463579f421e1e985b009dc1dd33c05a89eaf65f7d8662e84a17d427a681507897f3d24e497a8c066db6b529b7338e7fff56c42c95f17fecb3f6c2ab31869f1e1ba36f306d301d0603551d0e04160414070a6295a7f054a0a07fac4c11181b8a252e1f24301f0603551d23041830168014070a6295a7f054a0a07fac4c11181b8a252e1f24300f0603551d130101ff040530030101ff301a0603551d1104133011820f2a2e616e7468726f7069632e636f6d300a06082a8648ce3d040302034700304402200969b4ffb779cacc401c808951d0eeaff875f03eda329cb62f975a67fd0e3a65022047a06d6385231dddc7eb1b2cb491ee9969be4dddacc75205a51046880dae7882";
+    /// Self-signed ECDSA-P256 cert for `CN`/SAN `api.anthropic.com`, **not** signed by
+    /// [`CHAIN_CA_DER`] — the on-path attacker's leaf in the stapled-intermediate MITM.
+    const CHAIN_ATTACKER_DER: &str = "308201ab30820151a00302010202143cd08b9efd9aae50d4bef73564752118e383d773300a06082a8648ce3d040302301c311a301806035504030c116170692e616e7468726f7069632e636f6d301e170d3236303732313137313530355a170d3336303731383137313530355a301c311a301806035504030c116170692e616e7468726f7069632e636f6d3059301306072a8648ce3d020106082a8648ce3d03010703420004699e703f0cade7049e76c7ea2ae680bfc4a4fcc4c405d23c46bded90ce38a0e743e27f206f233ae4aaee9e6d0dacafa5cfc40925b72d62463d4b73c00d63936da371306f301d0603551d0e041604148ebca2e8b993ccd0c078efde0febe958b163a9e8301f0603551d230418301680148ebca2e8b993ccd0c078efde0febe958b163a9e8300f0603551d130101ff040530030101ff301c0603551d110415301382116170692e616e7468726f7069632e636f6d300a06082a8648ce3d040302034800304502210081fba615cc1fee4cf5252ec351760774376e877c853f2bccf102a05a727b9bd1022023df13a978ace6fd42a11a8a001ea0202a8980f732a78633e8df942998b4dd68";
 
     #[test_case]
     fn extract_spki_matches_openssl_on_ec_cert() {
@@ -427,19 +602,25 @@ mod tests {
 
     #[test_case]
     fn pin_verifier_logic_accepts_a_chain_with_a_pinned_spki() {
-        let der = h(EC_LEAF_DER);
+        // Direct leaf pin + a matching host: the leaf's own SPKI is pinned and its SAN identifies
+        // the host, so the chain authenticates.
+        let der = h(CHAIN_LEAF_DER);
         let pinned = [sha256(&extract_spki(&der).unwrap())];
         let chain = vec![der];
-        assert_eq!(verify_chain_against(&chain, &pinned), Ok(()));
+        assert_eq!(
+            verify_chain_against(&chain, &pinned, "api.anthropic.com"),
+            Ok(())
+        );
     }
 
     #[test_case]
     fn pin_verifier_logic_rejects_a_chain_with_no_pinned_spki() {
+        // Fails at the pin-binding stage (before the host check), so the host value is irrelevant.
         let der = h(EC_LEAF_DER);
         let unrelated_pin = [0u8; 32];
         let chain = vec![der];
         assert_eq!(
-            verify_chain_against(&chain, &[unrelated_pin]),
+            verify_chain_against(&chain, &[unrelated_pin], "api.anthropic.com"),
             Err(TlsError::PinMismatch)
         );
     }
@@ -447,7 +628,7 @@ mod tests {
     #[test_case]
     fn pin_verifier_logic_rejects_an_empty_chain() {
         assert_eq!(
-            verify_chain_against(&[], &[[0u8; 32]]),
+            verify_chain_against(&[], &[[0u8; 32]], "api.anthropic.com"),
             Err(TlsError::BadCertificate)
         );
     }
@@ -474,29 +655,56 @@ mod tests {
 
     #[test_case]
     fn pin_binds_leaf_to_ca_accepts_real_chain() {
-        // Pin the CA; chain = [leaf, ca] where the CA really issued the leaf (branch b). This is
-        // the production shape: leaf's own SPKI is not pinned, but the pinned CA in chain[1..]
-        // signed it.
+        // The genuine path. Pin the CA; chain = [leaf, ca] where the CA really issued the leaf
+        // (branch b) and the leaf's SAN = api.anthropic.com matches the host. This is the
+        // production shape: leaf's own SPKI is not pinned, but the pinned CA in chain[1..] signed
+        // it, and it is a certificate for the host we dialed.
         let ca = h(CHAIN_CA_DER);
         let leaf = h(CHAIN_LEAF_DER);
         let pinned = [sha256(&extract_spki(&ca).unwrap())];
         let chain = vec![leaf, ca];
-        assert_eq!(verify_chain_against(&chain, &pinned), Ok(()));
+        assert_eq!(
+            verify_chain_against(&chain, &pinned, "api.anthropic.com"),
+            Ok(())
+        );
     }
 
     #[test_case]
     fn pin_binds_leaf_to_ca_blocks_stapled_intermediate_mitm() {
-        // THE EXPLOIT: an on-path attacker staples the real pinned CA behind a self-signed leaf
-        // for the target host. chain = [attacker_leaf, ca], CA pinned. Old "any pinned cert
-        // present => Ok" semantics accepted this; the binding check must reject it, because the CA
-        // did not issue the attacker's leaf.
+        // MITM #1: an on-path attacker staples the real pinned CA behind a self-signed leaf for the
+        // target host. chain = [attacker_leaf, ca], CA pinned. Old "any pinned cert present => Ok"
+        // semantics accepted this; the binding check rejects it, because the CA did not issue the
+        // attacker's leaf.
         let ca = h(CHAIN_CA_DER);
         let attacker = h(CHAIN_ATTACKER_DER);
         let pinned = [sha256(&extract_spki(&ca).unwrap())];
         let chain = vec![attacker, ca];
         assert_eq!(
-            verify_chain_against(&chain, &pinned),
+            verify_chain_against(&chain, &pinned, "api.anthropic.com"),
             Err(TlsError::PinMismatch)
+        );
+    }
+
+    #[test_case]
+    fn verify_chain_blocks_valid_cert_for_wrong_host_public_ca_mitm() {
+        // MITM #2 — THE EXPLOIT THIS FIX CLOSES. The attacker holds a certificate the pinned
+        // (public, shared) CA *legitimately issued* — but for a domain they control
+        // (SAN=evil.example) — and staples the pinned CA behind it. chain = [evil_leaf, ca], CA
+        // pinned, host = api.anthropic.com. The pin binding *passes* (the CA really did issue the
+        // evil leaf, asserted below), yet the connection must be rejected because the leaf's SAN
+        // does not identify the host. Without the SAN check this is an undetected MITM.
+        let ca = h(CHAIN_CA_DER);
+        let evil = h(CHAIN_EVIL_LEAF_DER);
+        assert_eq!(
+            verify_issued_by(&ca, &evil),
+            Ok(()),
+            "the evil leaf really is validly issued by the pinned CA"
+        );
+        let pinned = [sha256(&extract_spki(&ca).unwrap())];
+        let chain = vec![evil, ca];
+        assert_eq!(
+            verify_chain_against(&chain, &pinned, "api.anthropic.com"),
+            Err(TlsError::BadCertificate)
         );
     }
 
@@ -508,7 +716,7 @@ mod tests {
         let wrong_pin = [0u8; 32];
         let chain = vec![leaf, ca];
         assert_eq!(
-            verify_chain_against(&chain, &[wrong_pin]),
+            verify_chain_against(&chain, &[wrong_pin], "api.anthropic.com"),
             Err(TlsError::PinMismatch)
         );
     }
@@ -516,12 +724,67 @@ mod tests {
     #[test_case]
     fn pin_accepts_a_direct_leaf_pin_even_with_an_issuer_present() {
         // Branch (a): pinning the leaf's own SPKI authenticates it directly, regardless of what
-        // else is in the chain (supports a future leaf-pin).
+        // else is in the chain (supports a future leaf-pin) — the SAN still has to match the host.
         let ca = h(CHAIN_CA_DER);
         let leaf = h(CHAIN_LEAF_DER);
         let pinned = [sha256(&extract_spki(&leaf).unwrap())];
         let chain = vec![leaf.clone(), ca];
-        assert_eq!(verify_chain_against(&chain, &pinned), Ok(()));
+        assert_eq!(
+            verify_chain_against(&chain, &pinned, "api.anthropic.com"),
+            Ok(())
+        );
+    }
+
+    #[test_case]
+    fn cert_matches_host_exact_and_case_insensitive() {
+        let leaf = h(CHAIN_LEAF_DER); // SAN = api.anthropic.com
+        assert_eq!(cert_matches_host(&leaf, "api.anthropic.com"), Ok(true));
+        assert_eq!(cert_matches_host(&leaf, "evil.example"), Ok(false));
+        // DNS is case-insensitive.
+        assert_eq!(cert_matches_host(&leaf, "API.Anthropic.CoM"), Ok(true));
+        // A different host of the same length must not match.
+        assert_eq!(cert_matches_host(&leaf, "api.anthropic.cox"), Ok(false));
+    }
+
+    #[test_case]
+    fn cert_matches_host_evil_leaf_only_matches_its_own_san() {
+        let evil = h(CHAIN_EVIL_LEAF_DER); // SAN = evil.example
+        assert_eq!(cert_matches_host(&evil, "evil.example"), Ok(true));
+        assert_eq!(cert_matches_host(&evil, "api.anthropic.com"), Ok(false));
+    }
+
+    #[test_case]
+    fn cert_matches_host_wildcard_matches_exactly_one_label() {
+        let wild = h(CHAIN_WILDCARD_DER); // SAN = *.anthropic.com
+                                          // Exactly one non-empty leftmost label: matches.
+        assert_eq!(cert_matches_host(&wild, "api.anthropic.com"), Ok(true));
+        // The bare suffix has no leftmost label: no match.
+        assert_eq!(cert_matches_host(&wild, "anthropic.com"), Ok(false));
+        // Two labels: `*` must not span a dot: no match.
+        assert_eq!(cert_matches_host(&wild, "a.b.anthropic.com"), Ok(false));
+        // A different suffix: no match.
+        assert_eq!(cert_matches_host(&wild, "api.example.com"), Ok(false));
+    }
+
+    #[test_case]
+    fn cert_matches_host_no_san_matches_nothing() {
+        // EC_LEAF_DER (CN=test) carries no subjectAltName. CN-based matching is deliberately NOT
+        // done, so it identifies no host.
+        let no_san = h(EC_LEAF_DER);
+        assert_eq!(cert_matches_host(&no_san, "test"), Ok(false));
+        assert_eq!(cert_matches_host(&no_san, "api.anthropic.com"), Ok(false));
+    }
+
+    #[test_case]
+    fn cert_matches_host_rejects_malformed_der() {
+        // A truncated certificate must error (never panic, never match).
+        let leaf = h(CHAIN_LEAF_DER);
+        for cut in [0, 1, 4, 10, 50, leaf.len() - 1] {
+            assert!(
+                cert_matches_host(&leaf[..cut], "api.anthropic.com").is_err(),
+                "truncation at {cut} must error, not panic or match"
+            );
+        }
     }
 
     #[test_case]
@@ -530,7 +793,13 @@ mod tests {
         // shipped pins::PINNED_CA_SPKI_SHA256 table, not a test-local list -- neither the EC
         // nor the RSA test leaf is pinned there, so this must fail closed.
         let chain = vec![h(EC_LEAF_DER)];
-        assert_eq!(PinVerifier.verify_chain(&chain), Err(TlsError::PinMismatch));
-        assert_eq!(PinVerifier.verify_chain(&[]), Err(TlsError::BadCertificate));
+        assert_eq!(
+            PinVerifier.verify_chain(&chain, "api.anthropic.com"),
+            Err(TlsError::PinMismatch)
+        );
+        assert_eq!(
+            PinVerifier.verify_chain(&[], "api.anthropic.com"),
+            Err(TlsError::BadCertificate)
+        );
     }
 }

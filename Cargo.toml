@@ -356,3 +356,7 @@ harness = false
 [[test]]
 name = "linux_net"
 harness = false
+
+[[test]]
+name = "tls"
+harness = false

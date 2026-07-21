@@ -46,16 +46,67 @@ pub struct KeySchedule {
     pub server_application_traffic_secret_0: [u8; 32],
 }
 
+/// The handshake-stage secrets (RFC 8446 §7.1), derived from the ECDHE shared secret and
+/// `Hash(ClientHello..ServerHello)` alone — everything the client needs to install the
+/// handshake record keys and decrypt the server's first (encrypted) flight *before* the
+/// application-stage transcript (which depends on messages inside that flight) is known.
+pub struct HandshakeSecrets {
+    /// The `handshake_secret`, retained so the application stage can derive the master
+    /// secret from it without recomputing the ECDHE extract.
+    pub handshake_secret: [u8; 32],
+    pub client_handshake_traffic_secret: [u8; 32],
+    pub server_handshake_traffic_secret: [u8; 32],
+}
+
+/// The application-stage secrets (RFC 8446 §7.1), derived once `Hash(ClientHello..server
+/// Finished)` is known (i.e. after the server flight has been decrypted and verified).
+pub struct ApplicationSecrets {
+    pub master_secret: [u8; 32],
+    pub client_application_traffic_secret_0: [u8; 32],
+    pub server_application_traffic_secret_0: [u8; 32],
+}
+
 impl KeySchedule {
     /// Run the full key schedule given the ECDHE shared secret and the two running
     /// transcript hashes: `transcript_hash_ch_sh` = `Hash(ClientHello..ServerHello)` (feeds
     /// the handshake traffic secrets), `transcript_hash_ch_sf` =
     /// `Hash(ClientHello..server Finished)` (feeds the application traffic secrets).
+    ///
+    /// This eager form needs both transcript hashes up front; the [`TlsClient`] state
+    /// machine instead uses the staged [`Self::derive_handshake`] / [`Self::derive_application`]
+    /// pair (both exercised here so the eager path stays a thin wrapper over them).
+    ///
+    /// [`TlsClient`]: crate::tls::TlsClient
     pub fn new(
         ecdhe_shared_secret: &[u8],
         transcript_hash_ch_sh: &[u8],
         transcript_hash_ch_sf: &[u8],
     ) -> Self {
+        let zeros = [0u8; 32];
+        let early_secret = extract(&zeros, &zeros);
+
+        let hs = Self::derive_handshake(ecdhe_shared_secret, transcript_hash_ch_sh);
+        let app = Self::derive_application(&hs.handshake_secret, transcript_hash_ch_sf);
+
+        Self {
+            early_secret,
+            handshake_secret: hs.handshake_secret,
+            master_secret: app.master_secret,
+            client_handshake_traffic_secret: hs.client_handshake_traffic_secret,
+            server_handshake_traffic_secret: hs.server_handshake_traffic_secret,
+            client_application_traffic_secret_0: app.client_application_traffic_secret_0,
+            server_application_traffic_secret_0: app.server_application_traffic_secret_0,
+        }
+    }
+
+    /// Derive the handshake-stage secrets (RFC 8446 §7.1): `0 -> Extract = early`, `Derive-
+    /// Secret(early, "derived", "") -> derived_early`, `Extract(derived_early, ECDHE) ->
+    /// handshake_secret`, then the `{c,s} hs traffic` secrets keyed by
+    /// `Hash(ClientHello..ServerHello)`.
+    pub fn derive_handshake(
+        ecdhe_shared_secret: &[u8],
+        transcript_hash_ch_sh: &[u8],
+    ) -> HandshakeSecrets {
         let zeros = [0u8; 32];
         let empty_hash = sha256(b"");
 
@@ -68,7 +119,25 @@ impl KeySchedule {
         let server_handshake_traffic_secret =
             derive_secret(&handshake_secret, "s hs traffic", transcript_hash_ch_sh);
 
-        let derived_handshake = derive_secret(&handshake_secret, "derived", &empty_hash);
+        HandshakeSecrets {
+            handshake_secret,
+            client_handshake_traffic_secret,
+            server_handshake_traffic_secret,
+        }
+    }
+
+    /// Derive the application-stage secrets (RFC 8446 §7.1) from the `handshake_secret`
+    /// (returned by [`Self::derive_handshake`]) and `Hash(ClientHello..server Finished)`:
+    /// `Derive-Secret(handshake_secret, "derived", "") -> derived_handshake`,
+    /// `Extract(derived_handshake, 0) -> master_secret`, then the `{c,s} ap traffic` secrets.
+    pub fn derive_application(
+        handshake_secret: &[u8; 32],
+        transcript_hash_ch_sf: &[u8],
+    ) -> ApplicationSecrets {
+        let zeros = [0u8; 32];
+        let empty_hash = sha256(b"");
+
+        let derived_handshake = derive_secret(handshake_secret, "derived", &empty_hash);
         let master_secret = extract(&derived_handshake, &zeros);
 
         let client_application_traffic_secret_0 =
@@ -76,12 +145,8 @@ impl KeySchedule {
         let server_application_traffic_secret_0 =
             derive_secret(&master_secret, "s ap traffic", transcript_hash_ch_sf);
 
-        Self {
-            early_secret,
-            handshake_secret,
+        ApplicationSecrets {
             master_secret,
-            client_handshake_traffic_secret,
-            server_handshake_traffic_secret,
             client_application_traffic_secret_0,
             server_application_traffic_secret_0,
         }

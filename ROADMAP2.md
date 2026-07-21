@@ -111,4 +111,58 @@ then Node/Claude-Code) come last.
 - **Node.js → Claude Code**: still the far horizon. Needs thread-`clone`(`CLONE_VM|THREAD`)+`futex`,
   `epoll`/`eventfd2`, large `MAP_FIXED`/`PROT_NONE` mmap, and (for `--jitless`) no executable mmap —
   plus a TLS client. Not attempted yet; will be reported transparently when it is.
-- **Native TLS/HTTPS client** (original P5): deferred; the socket ABI is the foundation it builds on.
+- ~~**Native TLS/HTTPS client** (original P5): deferred; the socket ABI is the foundation it builds
+  on.~~ **Delivered** on branch `feature/native-tls-claude` — see the status block below.
+
+---
+
+## Status — delivered (2026-07-21, branch `feature/native-tls-claude`)
+
+**BlOS talks to the live Claude API over its own from-scratch TLS 1.3 client — the P5 milestone.**
+Spec: `docs/superpowers/specs/2026-07-21-native-tls-claude-client-design.md`. Plan (Parts A–C,
+tasks A1–C4): `docs/superpowers/plans/2026-07-21-native-tls-claude-client.md`.
+
+- **Part A — crypto suite ✅** (`src/crypto/`, commits `de2d979`…`7a8bf23`) — AES-128-GCM,
+  ChaCha20-Poly1305, HMAC/HKDF-SHA256, X25519, P-256 ECDSA verify + DER signature parsing. Every
+  primitive proven against **published known-answer test vectors** (NIST/Wycheproof/RFC).
+- **Part B — TLS 1.3 engine ✅** (`src/tls/`, commits `4d51d39`…`b8cf8ff`) — key schedule, AEAD
+  record layer, full handshake state machine (ClientHello…Finished), ECDSA `CertificateVerify`, and
+  CA-**SPKI pinning** (`x509_spki.rs` + `pins.rs`) as the (explicitly scoped, non-X.509-chain)
+  trust seam. Proven by a **byte-exact replay of RFC 8448 §3** — the official TLS 1.3 test
+  vectors — reproducing the reference traffic secrets, the server's Finished HMAC, application-data
+  decryption, and the client's Finished, all without a network or a server.
+- **Part C — ABI + userland ✅** (`src/user.rs` `SYS_TLS_*`, `src/tls/session.rs`; `userland/`
+  `rt::TlsStream` + HTTP/JSON helpers; `/bin/claude`, `/bin/https`; commits `17e4ae0`…`24ad590`) —
+  per-pid TLS session table over the existing `TcpTransport`, and two native ring-3 programs.
+  `/bin/claude` is proven, deterministically, to refuse cleanly (no network touch) when
+  `ANTHROPIC_API_KEY` is unset (`tests/claude_no_key.rs`).
+- **Task C4 — opt-in live smoke ✅ (harness) / not yet run** (`tests/claude_smoke.rs`,
+  `Cargo.toml` `live-smoke` feature + `required-features`, `build.rs`, `justfile` `claude-smoke`)
+  — the harness that proves the real end-to-end round trip: boot BlOS with QEMU user-mode
+  networking, seed a build-time-embedded `ANTHROPIC_API_KEY` into the guest environment
+  (`env::set_var` → inherited down through `/bin/sh` to `/bin/claude`, cascading through the same
+  `env::inherit` `tests/env.rs` already proves), run `/bin/claude` with a tiny prompt via
+  `/bin/sh -c "... > /tmp/claude_smoke_out"`, and assert exit 0 (only reachable on an HTTP 200 with
+  a readable `content[].text`) plus a non-empty, non-error captured reply. It is gated behind
+  **both** `--features live-smoke` **and** a build-time `ANTHROPIC_API_KEY`, so it is invisible to
+  a default `cargo build`/`cargo test`/`just check` — confirmed: `cargo fmt --check` and
+  `cargo clippy -- -D warnings` are clean and `cargo test --lib` is green with `live-smoke` off
+  (the default), and `cargo test --no-run --features live-smoke --test claude_smoke` **compiles**
+  cleanly with the feature on and no key present.
+
+### Honest: what is proven deterministically vs. what needs the live smoke
+- **Proven deterministically, no network, no key, in this session:** every crypto KAT; the
+  RFC 8448 §3 byte-exact handshake replay (`tests/tls.rs`); the CA-pin logic
+  (`tests/tls_syscall.rs` + the pin-matching unit tests in `src/tls/x509_spki.rs`); and
+  `/bin/claude`'s no-key refusal (`tests/claude_no_key.rs`). `src/tls/pins.rs` holds the **real**
+  SPKI-SHA256 pin for `api.anthropic.com`'s issuing CA (Google Trust Services `WE1`), captured live
+  on 2026-07-21 via the `openssl s_client` recipe documented in `pins.rs` — not a placeholder.
+- **NOT proven in this session — needs the opt-in live smoke:** an actual end-to-end round trip to
+  `api.anthropic.com` (DNS → TCP → the full TLS handshake against the real chain → a real HTTP 200
+  → a real assistant completion). **`just claude-smoke` was not run**: this sandbox has no
+  `ANTHROPIC_API_KEY` available, so the live path has not been exercised end-to-end. The harness
+  above is believed correct by construction (every piece it composes — env inheritance, shell
+  redirection, `TlsStream`, `/bin/claude`'s response parsing — is independently proven by an
+  existing deterministic test), but "believed correct by composition" is **not** the same claim as
+  "observed working live," and this document does not claim the latter until someone runs
+  `ANTHROPIC_API_KEY=sk-ant-... just claude-smoke` and it passes.

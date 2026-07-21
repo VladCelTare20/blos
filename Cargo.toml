@@ -12,6 +12,13 @@ default = ["shell", "serial-log"]
 shell = []
 # Emit boot/diagnostic messages over the serial port.
 serial-log = []
+# Opt-in: builds `tests/claude_smoke.rs`, which boots BlOS and makes one real call to the live
+# Claude API through `/bin/claude`. Off by default so `cargo build`/`cargo test` never links it.
+# Even with this feature on, the test itself no-ops unless `ANTHROPIC_API_KEY` was set in the
+# *host* environment at `cargo` invocation time (`build.rs` embeds it as a compile-time
+# `option_env!`, since the `#![no_std]` guest has no host env to read at runtime). See
+# `just claude-smoke`.
+live-smoke = []
 
 [lib]
 name = "blos"
@@ -372,3 +379,11 @@ harness = false
 [[test]]
 name = "claude_no_key"
 harness = false
+
+# Opt-in live smoke test (Task C4): requires `--features live-smoke` to even build, so it never
+# participates in a default `cargo build`/`cargo test`/`just check`. See `live-smoke` above and
+# `just claude-smoke`.
+[[test]]
+name = "claude_smoke"
+harness = false
+required-features = ["live-smoke"]

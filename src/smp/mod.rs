@@ -216,10 +216,13 @@ pub fn boot_aps(
     }
 
     // Every AP has now either reported online or been given up on — the trampoline will not
-    // be entered again, so its low identity mapping can come down. This leaves kernel L4
-    // slot 0 empty, which matters because the per-process address space clones every
-    // present kernel L4 entry except slot 1 (Task 4 will split high/low properly, but
-    // unmapping here is correct hygiene regardless).
+    // be entered again, so its low identity mapping can come down. `unmap` clears only the
+    // leaf (L1) entry: the `0x8000` translation is gone, so nothing can execute or read the
+    // trampoline page again. It does NOT prune the intermediate tables, so the PML4 slot-0
+    // entry stays present (pointing at a now-empty chain) — harmless, since the kernel runs
+    // entirely in the high half and never touches slot 0, and the canonical high/low split
+    // shares only the high-half slots (256..512) into each process, never slot 0. Removing
+    // the stale executable low mapping is correct hygiene regardless.
     //
     // Do NOT deallocate the returned frame: `identity_map` built it straight from
     // `TRAMPOLINE_PHYS` (`PhysFrame::containing_address`), not via `frame_allocator`, because

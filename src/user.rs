@@ -278,6 +278,26 @@ fn wait_for(child_pid: u64) -> Option<u64> {
 /// pending. Non-orphan children (from `run_program`/`sys_spawn`) are freed by their launcher and
 /// are never queued here, so this never double-frees them.
 pub fn reap_dead() {
+    // Reclaim off-CPU finished slots on ALL cores so a group whose LAST thread exited on a remote
+    // core (a Cornerstone 3 clone-thread) has its orphan cr3 queued now, rather than lingering until
+    // that core is next used. If a last-thread reaper is registered but still mid-exit (not yet
+    // off-CPU), briefly wait for it: a reaper is registered at the very end of `terminate`, so its
+    // next act is `exit()` and it goes off-CPU within microseconds — waiting here means its address
+    // space is freed on THIS reap instead of lagging past the next process's allocation (which under
+    // cross-core execution would otherwise leave two address spaces transiently live). Bounded, so a
+    // wedged thread can never hang the reaper; `reclaim_finished_all` releases each per-core lock
+    // between iterations, so the reaper's own core is never starved of the lock it needs to switch off.
+    let mut spins = 0u32;
+    loop {
+        crate::sched::thread::reclaim_finished_all();
+        if !crate::sched::thread::reapers_pending() || spins >= 20_000 {
+            break;
+        }
+        spins += 1;
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+    }
     let dead = crate::sched::thread::take_dead_cr3s();
     if dead.is_empty() {
         return;
@@ -493,13 +513,15 @@ pub(crate) fn linux_clone(
     // freed only by the last thread out (§3.5).
     crate::process::as_add_thread(cr3);
 
-    // Spawn the thread + stash its resume frame before it can run. Interrupts masked across both, so
-    // the child (queued on this core) cannot be scheduled — and hit `user_thread_entry` with no
-    // `FORK_FRAMES` entry to resume — until this syscall returns (mirrors `linux_fork`).
-    let tid = x86_64::instructions::interrupts::without_interrupts(|| {
-        let tid = crate::sched::thread::spawn_thread_in(cr3, tgid, tls);
+    // Place the new thread on a DIFFERENT physical core than the leader's (real parallelism — Cornerstone
+    // 3), least-loaded among online peers. `spawn_thread_on` stashes the child's returns-twice resume
+    // frame in `FORK_FRAMES` (the closure below) BEFORE the slot becomes runnable, so the target core —
+    // whose timer our local `without_interrupts` does NOT mask — can never schedule it frameless. The
+    // single-core path masked the local timer across spawn+stash; cross-core needs stash-before-install.
+    let leader_core = crate::apic::local::id() as u8;
+    let target = crate::sched::runtime::pick_clone_core(leader_core);
+    let tid = crate::sched::thread::spawn_thread_on(target, cr3, tgid, tls, |tid| {
         FORK_FRAMES.lock().insert(tid, child);
-        tid
     });
 
     // SETTID / CLEARTID. A tid is a 32-bit `int`, so every write is exactly 4 bytes (an 8-byte write
@@ -1671,7 +1693,6 @@ pub(crate) fn terminate(code: u64) -> ! {
         crate::fd::exit_process(pid);
         crate::env::exit_process(pid);
         crate::linux::exit_process(pid);
-        proc_set_exit(pid, code);
         // The shared address space itself must be freed by THIS thread — the uniquely-determined last
         // one out (it just drove the live-thread count to 0 above) — and only from its OWN off-CPU
         // reclaim. We are still ON the shared cr3 here (teardown ran against it, and `exit()` below
@@ -1683,7 +1704,12 @@ pub(crate) fn terminate(code: u64) -> ! {
         // count reach 0 while we still run this teardown) can never queue and free the cr3 out from
         // under us. A no-op for non-orphan groups (freed synchronously by their launcher), so a shared
         // cr3 is freed exactly once, at last exit (no premature free, no double-free).
+        //
+        // Register the reaper BEFORE recording the exit code: a waiter that observes the exit (e.g.
+        // `reap_dead`'s bounded wait, or `wait4`) is then guaranteed the reaper is already registered,
+        // so it reclaims THIS group's address space promptly instead of racing the registration.
         crate::sched::thread::claim_last_thread_reaper(pid, tid);
+        proc_set_exit(pid, code);
     }
     crate::sched::thread::exit();
 }

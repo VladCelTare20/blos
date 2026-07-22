@@ -174,10 +174,83 @@ unsafe fn mark_parent_cow(frame: PhysFrame, level: u8, phys_offset: u64) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Per-address-space `mm` lock (Node Stage 1, Cornerstone 3) — thread-safe page tables.
+//
+// Once two threads of one process run concurrently under one `cr3` on DIFFERENT physical cores,
+// BlOS's single-threaded memory assumptions become races: the lock-free page-table walks
+// (`user_range_mapped`, `cow_fault`) and the multi-section mm bookkeeping (`brk`'s read → map →
+// write; `mmap`'s reserve → map) can interleave across cores. This lock mirrors Linux's per-`mm`
+// `mmap_lock`: it serializes every page-table READ or MUTATE of one address space so concurrent
+// sibling threads take turns instead of corrupting each other.
+//
+// KEYED BY `cr3` — the L4 physical address. Every thread of a group shares one `cr3`, so they all
+// share ONE lock (the whole point). The active `cr3` (`Cr3::read()`) is the calling/faulting
+// thread's own, readable with no other lock — so the key needs neither `SCHED` nor the tgid map.
+// A fixed pool of shards (hashed by `cr3 >> 12`) realizes "one lock per address space" without a
+// per-fault heap allocation; two distinct live address spaces that collide on a shard merely take
+// turns (always correct, never a deadlock — see the ordering rules below).
+//
+// LOCK ORDERING (top → bottom; acquiring downward only, NEVER upward):
+//     mm-lock  >  MEMORY (global mapper + frame allocator)  >  FRAME_REFS
+// Every mm-lock holder (`cow_fault`, `user_range_mapped`, `sys_mmap`, `sys_brk`) takes the mm-lock
+// FIRST, then calls `memory::with_global`/`with_active_mapper` (the MEMORY lock) INSIDE it — so an
+// `allocate_frame` under the lock is fine. The inverse (MEMORY held, then acquiring the mm-lock) is
+// FORBIDDEN and audited absent: no `with_global`/`with_active_mapper` closure, and no code they call
+// (`map_user_range`, `copy_to_user`, `frame_unref`, …), ever acquires an mm-lock. That single rule
+// makes the shard pool AB-BA-free even across colliding address spaces.
+//
+// DISCIPLINE (violating any of these wedges the kernel):
+//   * Taken with interrupts OFF (`without_interrupts`), following the SCHED/PROC_TABLE rule. Both
+//     entry paths are already IF=0 — syscalls (int 0x80 / SFMASK clear IF, never re-enabled) and the
+//     page-fault handler (interrupt gate) — so this is belt-and-suspenders that also keeps the hold
+//     from being preempted (bounded critical section).
+//   * NEVER held across a block/yield/schedule. The wrapped operations never block: `allocate_frame`
+//     panics on OOM (it does not wait), and nothing here yields. The lock covers only the table
+//     read/mutate + its bookkeeping.
+//   * Not re-entrant on one thread. No mm-lock holder faults on its own user pages (all writes here
+//     go through the physical-memory map, never a user vaddr) or calls another mm-lock taker, so
+//     `cow_fault` can never re-enter a lock the same thread already holds. A syscall that validates a
+//     user buffer (`user_range_mapped`) RELEASES the lock before the later user access that might COW-
+//     fault, so that fault's `cow_fault` acquires a free lock — no self-deadlock.
+const MM_LOCK_SHARDS: usize = 64;
+static MM_LOCKS: [Mutex<()>; MM_LOCK_SHARDS] = [const { Mutex::new(()) }; MM_LOCK_SHARDS];
+
+/// Shard index for address space `cr3` (page-aligned physical address → frame number → shard).
+fn mm_shard(cr3: u64) -> usize {
+    ((cr3 >> 12) as usize) & (MM_LOCK_SHARDS - 1)
+}
+
+/// Run `f` while holding the per-address-space `mm` lock for `cr3`, interrupts masked. `f` MUST NOT
+/// block, yield, or acquire the mm-lock again; it MAY take the MEMORY lock (mm > MEMORY ordering).
+pub fn with_mm_lock<R>(cr3: u64, f: impl FnOnce() -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = MM_LOCKS[mm_shard(cr3)].lock();
+        f()
+    })
+}
+
+/// Run `f` while holding the mm lock for the **currently active** address space (`Cr3::read()`) — the
+/// calling process's own during a syscall, the faulting thread's own in the page-fault handler.
+pub fn with_active_mm_lock<R>(f: impl FnOnce() -> R) -> R {
+    let cr3 = Cr3::read().0.start_address().as_u64();
+    with_mm_lock(cr3, f)
+}
+
 /// Handle a copy-on-write page fault: if `cr2` lies on a present, read-only page marked `COW` in
 /// the active address space, give the faulting process a private, writable copy of it and report
 /// `true` (the faulting instruction should be retried). Any other fault returns `false` (not COW).
+///
+/// Runs under the faulting thread's [`mm` lock](with_active_mm_lock) (IF=0 in the page-fault handler):
+/// a concurrent sibling fault or `mmap`/`brk` on another core SERIALIZES here rather than racing the
+/// shared page tables. The lock is taken ABOVE the MEMORY lock (`with_global` inside) — never the
+/// reverse — and the copy/alloc under it touch only the physical map, so they cannot re-fault.
 pub fn cow_fault(cr2: VirtAddr) -> bool {
+    with_active_mm_lock(|| cow_fault_locked(cr2))
+}
+
+/// The body of [`cow_fault`], run with the address space's `mm` lock already held.
+fn cow_fault_locked(cr2: VirtAddr) -> bool {
     let (l4_frame, _) = Cr3::read();
     let idx = [
         usize::from(cr2.p4_index()),
@@ -253,6 +326,12 @@ pub fn cow_fault(cr2: VirtAddr) -> bool {
 /// write to it faults with `PROTECTION_VIOLATION | CAUSED_BY_WRITE`, which [`cow_fault`] resolves
 /// transparently. The caller (`user_bytes`) has already confined `[start, start+len)` to the user
 /// address window and bounded `len`, so no overflow occurs here.
+///
+/// The walk runs under the address space's [`mm` lock](with_active_mm_lock) (Cornerstone 3): a sibling
+/// thread `mmap`/`brk`-ing the SAME tables on another core serializes here instead of the walk reading
+/// half-linked intermediate tables. The lock scope is ONLY the walk — it is released before the caller
+/// dereferences the (now-validated) pointer, so a later COW write-fault's `cow_fault` re-takes a free
+/// lock rather than self-deadlocking.
 pub fn user_range_mapped(start: u64, len: u64, write: bool) -> bool {
     if len == 0 {
         return true; // an empty slice dereferences nothing
@@ -261,48 +340,51 @@ pub fn user_range_mapped(start: u64, len: u64, write: bool) -> bool {
     if phys_offset == 0 {
         return false; // paging not initialized — cannot vouch for any pointer
     }
-    // The current address space's L4 table — the process making this syscall. Reading CR3 (not the
-    // global mapper) means the walk works from any context and needs no lock: a process is single
-    // threaded, so nothing else mutates its own page tables while it is in this syscall.
-    let (l4_frame, _) = Cr3::read();
-    let first_page = start / 4096;
-    let last_page = (start + len - 1) / 4096;
-    for page in first_page..=last_page {
-        let va = VirtAddr::new(page * 4096);
-        let idx = [
-            usize::from(va.p4_index()),
-            usize::from(va.p3_index()),
-            usize::from(va.p2_index()),
-            usize::from(va.p1_index()),
-        ];
-        let mut frame = l4_frame;
-        let mut mapped = false;
-        for (level, &i) in idx.iter().enumerate() {
-            // SAFETY: `frame` is a live table in the active address space, via the phys map.
-            let table =
-                unsafe { &*((phys_offset + frame.start_address().as_u64()) as *const PageTable) };
-            let e = &table[i];
-            let f = e.flags();
-            if !f.contains(PageTableFlags::PRESENT) {
-                break; // a gap anywhere on the walk ⇒ this page is unmapped
+    with_active_mm_lock(|| {
+        // The current address space's L4 table — the process making this syscall. Reading CR3 (not the
+        // global mapper) keeps the walk usable from any context; the mm lock (above) serializes it
+        // against a concurrent sibling mutating these same tables from another core.
+        let (l4_frame, _) = Cr3::read();
+        let first_page = start / 4096;
+        let last_page = (start + len - 1) / 4096;
+        for page in first_page..=last_page {
+            let va = VirtAddr::new(page * 4096);
+            let idx = [
+                usize::from(va.p4_index()),
+                usize::from(va.p3_index()),
+                usize::from(va.p2_index()),
+                usize::from(va.p1_index()),
+            ];
+            let mut frame = l4_frame;
+            let mut mapped = false;
+            for (level, &i) in idx.iter().enumerate() {
+                // SAFETY: `frame` is a live table in the active address space, via the phys map.
+                let table = unsafe {
+                    &*((phys_offset + frame.start_address().as_u64()) as *const PageTable)
+                };
+                let e = &table[i];
+                let f = e.flags();
+                if !f.contains(PageTableFlags::PRESENT) {
+                    break; // a gap anywhere on the walk ⇒ this page is unmapped
+                }
+                let is_leaf = level == 3 || f.contains(PageTableFlags::HUGE_PAGE);
+                if is_leaf {
+                    // The leaf must be user-accessible (never let a syscall touch kernel memory on
+                    // userspace's behalf) and, for a write, writable — or COW, which resolves on the
+                    // write fault.
+                    mapped = f.contains(PageTableFlags::USER_ACCESSIBLE)
+                        && (!write || f.contains(PageTableFlags::WRITABLE) || f.contains(COW));
+                    break;
+                }
+                let Ok(next) = e.frame() else { break };
+                frame = next;
             }
-            let is_leaf = level == 3 || f.contains(PageTableFlags::HUGE_PAGE);
-            if is_leaf {
-                // The leaf must be user-accessible (never let a syscall touch kernel memory on
-                // userspace's behalf) and, for a write, writable — or COW, which resolves on the
-                // write fault.
-                mapped = f.contains(PageTableFlags::USER_ACCESSIBLE)
-                    && (!write || f.contains(PageTableFlags::WRITABLE) || f.contains(COW));
-                break;
+            if !mapped {
+                return false;
             }
-            let Ok(next) = e.frame() else { break };
-            frame = next;
         }
-        if !mapped {
-            return false;
-        }
-    }
-    true
+        true
+    })
 }
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);

@@ -304,8 +304,11 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_TGKILL => user::terminate(128 + (a2 & 0x7f)),
         // --- memory ---
         SYS_MMAP => sys_mmap(pid, a0, a1, a3),
-        SYS_MUNMAP => 0, // leak for now — the address space is reclaimed at process exit
-        SYS_MPROTECT => 0, // segments already carry W^X; JIT toggling comes later (P7)
+        // munmap/mprotect are no-ops that touch NO page tables yet (the address space is reclaimed at
+        // process exit; segments already carry W^X), so they need no mm lock. When they gain real
+        // behaviour (Node Stage 3) they must run under `process::with_active_mm_lock`, like mmap/brk.
+        SYS_MUNMAP => 0,
+        SYS_MPROTECT => 0,
         SYS_BRK => sys_brk(pid, a0),
         // --- process / thread / signals ---
         SYS_ARCH_PRCTL => sys_arch_prctl(a0, a1),
@@ -401,17 +404,16 @@ pub fn tap() -> alloc::vec::Vec<u8> {
 
 /// `mmap(addr, len, prot, flags, ...)` — anonymous private memory only (what a static binary's
 /// allocator + thread stacks need). Bump-allocates from a per-process region.
+///
+/// The whole reserve → map → flush sequence runs under the address space's `mm` lock (Cornerstone 3),
+/// so a sibling thread's concurrent `mmap`/`brk`/fault on another core serializes instead of racing
+/// the shared `MMAP_NEXT` bookkeeping + page tables. The lock is ABOVE the MEMORY lock taken by
+/// `with_active_mapper` inside it (mm > MEMORY ordering; never the reverse).
 fn sys_mmap(pid: u64, _addr: u64, len: u64, prot: u64) -> u64 {
     let len = (len + 0xFFF) & !0xFFF;
     if len == 0 || len > (1 << 32) {
         return (-EINVAL) as u64;
     }
-    let start = x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut m = MMAP_NEXT.lock();
-        let cur = *m.entry(pid).or_insert(MMAP_BASE);
-        m.insert(pid, cur + len);
-        cur
-    });
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     if prot & 0x2 != 0 {
         flags |= PageTableFlags::WRITABLE; // PROT_WRITE
@@ -419,47 +421,62 @@ fn sys_mmap(pid: u64, _addr: u64, len: u64, prot: u64) -> u64 {
     if prot & 0x4 == 0 {
         flags |= PageTableFlags::NO_EXECUTE; // not PROT_EXEC
     }
-    // Map into the *running process's* (active CR3) address space.
-    let ok = crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
-        user::map_user_range(mapper, fa, phys_offset, start, len / 0x1000, flags);
-        true
+    crate::process::with_active_mm_lock(|| {
+        // Reserve this thread's region (tgid-keyed `MMAP_NEXT`) and map it, atomically w.r.t. siblings.
+        let start = {
+            let mut m = MMAP_NEXT.lock();
+            let cur = *m.entry(pid).or_insert(MMAP_BASE);
+            m.insert(pid, cur + len);
+            cur
+        };
+        // Map into the *running process's* (active CR3) address space.
+        let ok = crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
+            user::map_user_range(mapper, fa, phys_offset, start, len / 0x1000, flags);
+            true
+        })
+        .unwrap_or(false);
+        x86_64::instructions::tlb::flush_all();
+        if ok {
+            start
+        } else {
+            (-EINVAL) as u64
+        }
     })
-    .unwrap_or(false);
-    x86_64::instructions::tlb::flush_all();
-    if ok {
-        start
-    } else {
-        (-EINVAL) as u64
-    }
 }
 
 /// `brk(addr)` — grow/query the program break; maps new pages on growth.
+///
+/// The whole read-`cur` → map → write-`cur` sequence runs under the address space's `mm` lock
+/// (Cornerstone 3): without it two sibling threads growing the shared break on different cores can
+/// read the same `cur`, each map from it, and lost-update the stored break. Holding the lock across
+/// the trio makes each `brk` atomic w.r.t. siblings. The lock is ABOVE the MEMORY lock taken by
+/// `with_active_mapper` inside it (mm > MEMORY ordering; never the reverse).
 fn sys_brk(pid: u64, addr: u64) -> u64 {
-    let cur = x86_64::instructions::interrupts::without_interrupts(|| {
-        *BRK.lock().get(&pid).unwrap_or(&0)
-    });
-    // A query (addr == 0), a shrink/no-op (addr <= cur), or an out-of-range target all report the
-    // current break unchanged — Linux `brk` returns the old break on failure. Bounding `addr` below
-    // `USER_ADDR_END` keeps `map_user_range`/`VirtAddr::new` from ever seeing a non-canonical page
-    // (a crafted non-canonical `addr` would otherwise panic the kernel — DoS).
-    if addr == 0 || addr <= cur || addr >= user::USER_ADDR_END {
-        return cur;
-    }
-    let old_page = (cur + 0xFFF) & !0xFFF;
-    let new_page = (addr + 0xFFF) & !0xFFF;
-    if new_page > old_page {
-        let pages = (new_page - old_page) / 0x1000;
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::USER_ACCESSIBLE
-            | PageTableFlags::NO_EXECUTE;
-        crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
-            user::map_user_range(mapper, fa, phys_offset, old_page, pages, flags);
-        });
-        x86_64::instructions::tlb::flush_all();
-    }
-    x86_64::instructions::interrupts::without_interrupts(|| BRK.lock().insert(pid, addr));
-    addr
+    crate::process::with_active_mm_lock(|| {
+        let cur = *BRK.lock().get(&pid).unwrap_or(&0);
+        // A query (addr == 0), a shrink/no-op (addr <= cur), or an out-of-range target all report the
+        // current break unchanged — Linux `brk` returns the old break on failure. Bounding `addr` below
+        // `USER_ADDR_END` keeps `map_user_range`/`VirtAddr::new` from ever seeing a non-canonical page
+        // (a crafted non-canonical `addr` would otherwise panic the kernel — DoS).
+        if addr == 0 || addr <= cur || addr >= user::USER_ADDR_END {
+            return cur;
+        }
+        let old_page = (cur + 0xFFF) & !0xFFF;
+        let new_page = (addr + 0xFFF) & !0xFFF;
+        if new_page > old_page {
+            let pages = (new_page - old_page) / 0x1000;
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::USER_ACCESSIBLE
+                | PageTableFlags::NO_EXECUTE;
+            crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
+                user::map_user_range(mapper, fa, phys_offset, old_page, pages, flags);
+            });
+            x86_64::instructions::tlb::flush_all();
+        }
+        BRK.lock().insert(pid, addr);
+        addr
+    })
 }
 
 /// `arch_prctl(code, addr)` — set the FS/GS base (musl uses FS for its thread pointer / TLS).

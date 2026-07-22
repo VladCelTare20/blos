@@ -262,6 +262,14 @@ static SWITCHES: [core::sync::atomic::AtomicU64; MAX_APIC] =
 static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
 
+/// Per-core (APIC id) `tgid` of the most recent USERSPACE thread scheduled on that core, recorded at
+/// each thread's first run in [`user_thread_entry`] (0 = none yet / kernel-only). The multi-core
+/// analogue of `SYS_GETCPU`: since userspace threads never migrate, a group whose clone-threads were
+/// placed across cores leaves its `tgid` stamped on each of those cores. [`cores_that_ran_tgid`] reads
+/// it so a test can prove real parallelism (a process's threads on DIFFERENT physical cores).
+static USER_TGID_BY_CORE: [core::sync::atomic::AtomicU64; MAX_APIC] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
+
 /// Thread-group ids (`tgid`s) of "orphan" userspace processes — launched to run on their own
 /// (`SYS_SPAWN_ASYNC` or [`crate::user::spawn_orphan`]) with no launcher that will free their address
 /// space. Membership means "free this group's shared address space once its LAST thread has exited."
@@ -395,6 +403,65 @@ fn queue_if_reaper(tid: u64, cr3: u64, tgid: u64) {
     }
 }
 
+/// Whether any orphan-group last-thread reaper is registered but not yet reclaimed — i.e. a last
+/// thread has claimed its group's teardown ([`claim_last_thread_reaper`]) but its finished slot has
+/// not yet been swept ([`queue_if_reaper`]). Because a reaper is registered at the very end of
+/// [`crate::user::terminate`], right before `exit()`, a pending reaper is always a thread about to go
+/// off-CPU; [`crate::user::reap_dead`] briefly waits on this so a reaper exiting on a remote core is
+/// reclaimed on the current reap rather than lagging past the next process's allocation.
+pub fn reapers_pending() -> bool {
+    !REAPER_TIDS.lock().is_empty()
+}
+
+/// Reclaim the off-CPU finished slots of scheduler `s` (whose core's mid-save marker is `releasing`):
+/// free each one's kernel stack and, if it was its orphan group's last-out reaper, queue the shared
+/// cr3 for reclaim ([`queue_if_reaper`]). Skips the current slot and any slot mid-context-save
+/// ([`RELEASING`]); a finished slot is otherwise provably off-CPU (its final switch completed) and safe
+/// to reclaim — the same invariant [`move_thread`] relies on. Idempotent (a reclaimed stack is `None`,
+/// a reaper is dequeued atomically). The caller holds `s`'s lock.
+fn reclaim_finished_in(s: &mut Scheduler, releasing: usize) {
+    let cur = s.current;
+    for i in 0..s.slots.len() {
+        if i != cur && i != releasing && s.slots[i].finished {
+            s.slots[i]._stack = None;
+            queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
+        }
+    }
+}
+
+/// Reclaim this core's finished (off-CPU) thread slots without a context switch. [`schedule`] already
+/// does this on every yield, but a core with nothing else to run never yields — so a thread that
+/// finishes there (e.g. a clone-thread placed on this core by Cornerstone 3, exiting as its group's
+/// LAST thread) would otherwise linger un-reclaimed, and its orphan cr3 unqueued, until the core is
+/// next used. The idle executor calls this before parking so cross-core reclaim keeps pace.
+pub fn reclaim_finished() {
+    interrupts::without_interrupts(|| {
+        let core = apic::local::id() as usize;
+        let releasing = RELEASING[core].load(Ordering::Acquire);
+        if let Some(s) = this_sched().lock().as_mut() {
+            reclaim_finished_in(s, releasing);
+        }
+    });
+}
+
+/// Reclaim off-CPU finished slots on EVERY core, not just the caller's. [`crate::user::reap_dead`]
+/// calls this so cross-core reclaim does not depend on the core where a group's LAST thread exited
+/// being scheduled again: a clone-thread (Cornerstone 3) that exits as its group's last on a remote
+/// core which then parks is reclaimed — and its orphan cr3 queued — on the next `reap_dead`, instead
+/// of lingering until that core is next used. Each scheduler is locked one at a time (a single global
+/// order, so no ABBA); a slot that is a core's current thread or mid-context-save is skipped and
+/// reclaimed later, once provably off-CPU.
+pub fn reclaim_finished_all() {
+    interrupts::without_interrupts(|| {
+        for (core, sched_lock) in SCHED.iter().enumerate() {
+            let releasing = RELEASING[core].load(Ordering::Acquire);
+            if let Some(s) = sched_lock.lock().as_mut() {
+                reclaim_finished_in(s, releasing);
+            }
+        }
+    });
+}
+
 /// Append a thread to a scheduler with the given weight and class, placing its vruntime at
 /// the runnable minimum so it starts fair.
 /// Install `slot`, recycling a finished slot's place if one is free so a core's slot vector stays
@@ -443,6 +510,11 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
 /// so all that's left is to read the program's entry/stack from our slot and drop into ring 3
 /// **preemptibly**. From then on the timer can switch us out and back; `SYS_EXIT` ends the thread.
 extern "C" fn user_thread_entry() -> ! {
+    // Record that this physical core is running a userspace thread of this thread group — the
+    // multi-core analogue of `SYS_GETCPU`. A user thread never migrates (its RSP0 lives in this
+    // core's TSS), so the core it first runs on is the core it runs on for life; a test reads
+    // [`cores_that_ran_tgid`] to prove a process's clone-threads landed on DIFFERENT cores.
+    USER_TGID_BY_CORE[apic::local::id() as usize].store(current_tgid(), Ordering::SeqCst);
     // A `fork`ed child resumes at its parent's saved trap frame (rax = 0), not a fresh program
     // entry. The scheduler has already installed its (copy-on-write) CR3 and RSP0.
     if let Some(frame) = crate::user::take_fork_frame(current_tid()) {
@@ -497,21 +569,20 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
     tid
 }
 
-/// Append a **thread** into an *existing* address space `cr3`, joining thread-group `tgid`: it gets
-/// a fresh `tid` (distinct from `tgid`), its own kernel stack/RSP0, and the given `fsbase` (the
-/// `CLONE_SETTLS` thread pointer) — but it **shares** `cr3` (the address space is NOT cloned). Its
-/// `user` is `None`: a clone thread always resumes through a `FORK_FRAMES` entry (returns-twice, like
-/// `fork`), which the caller must stash keyed by the returned `tid` **before** re-enabling interrupts
-/// (see [`crate::user::linux_clone`]) so the child cannot be scheduled with no frame to resume. This
-/// is the `CLONE_VM|CLONE_THREAD` counterpart to [`add_user_thread`] (which spawns a new group's
-/// leader with its own address space); it must NOT COW-clone anything. Returns the new `tid`.
-fn add_thread_in(s: &mut Scheduler, cr3: u64, tgid: u64, fsbase: u64) -> u64 {
+/// Build (but do NOT install) a clone-thread [`Slot`] for the *existing* address space `cr3`, joining
+/// thread-group `tgid`: a fresh `tid` (distinct from `tgid`), its own kernel stack/RSP0, the given
+/// `fsbase` (the `CLONE_SETTLS` thread pointer), and `vruntime` (the target core's fair baseline).
+/// It **shares** `cr3` (the address space is NOT cloned) and its `user` is `None`: a clone thread
+/// always resumes through a `FORK_FRAMES` entry (returns-twice, like `fork`). The caller must stash
+/// that frame keyed by the returned `tid` **before** installing the slot into any scheduler, so the
+/// target core can never schedule it with no frame to resume — then install it exactly once. This is
+/// the `CLONE_VM|CLONE_THREAD` counterpart to [`add_user_thread`] (which spawns a new group's leader
+/// with its own address space); it must NOT COW-clone anything.
+fn make_thread_slot(cr3: u64, tgid: u64, fsbase: u64, vruntime: u64) -> (Slot, u64) {
     let (rsp, stack) = new_stack(user_thread_entry);
     let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
-    let vruntime = s.min_vruntime();
     let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-    install_slot(
-        s,
+    (
         Slot {
             rsp,
             _stack: Some(stack),
@@ -527,21 +598,66 @@ fn add_thread_in(s: &mut Scheduler, cr3: u64, tgid: u64, fsbase: u64) -> u64 {
             tgid, // joins the creator's thread group
             fsbase,
         },
-    );
-    tid
+        tid,
+    )
 }
 
-/// Spawn a preemptible **thread** on the calling core into the existing address space `cr3`, joining
-/// thread-group `tgid` with a fresh `tid` and the `CLONE_SETTLS` `fsbase`. The caller stashes the
-/// child's resume frame in `FORK_FRAMES` keyed by the returned `tid`. Interrupts-off around the
-/// scheduler lock (the timer IRQ locks this same SCHED). See [`add_thread_in`].
-pub fn spawn_thread_in(cr3: u64, tgid: u64, fsbase: u64) -> u64 {
-    let tid = interrupts::without_interrupts(|| {
-        this_sched()
+/// Spawn a preemptible **clone-thread** on the core with APIC id `apic_id` — chosen by
+/// [`crate::sched::runtime::pick_clone_core`] to be a DIFFERENT physical core than the leader's, so a
+/// process's threads run in genuine parallel (Node's requirement) — into the existing address space
+/// `cr3`, joining thread-group `tgid` with a fresh `tid` and the `CLONE_SETTLS` `fsbase`.
+///
+/// `stash(tid)` is invoked with the new `tid` **after the slot is built but BEFORE it is installed
+/// into the target scheduler** — the caller uses it to insert the child's returns-twice resume frame
+/// into `FORK_FRAMES`. This ordering is load-bearing under multi-core: once the slot is installed the
+/// target core may schedule it on its very next timer tick (no IPI required), so the frame must
+/// already be present or [`user_thread_entry`] would find none and exit the thread prematurely. The
+/// single-core predecessor got this for free by masking the *local* timer across spawn+stash; a
+/// remote core's timer is not masked by our local `without_interrupts`, so we order the stash first.
+///
+/// Userspace threads never migrate (their RSP0 lives in one core's TSS), so placement is fixed here
+/// at spawn, exactly like [`spawn_user_on`]; do NOT add migration. Falls back to the calling core if
+/// `apic_id`'s scheduler is not ready (e.g. a single-core boot — the caller's own core always is).
+/// Returns the new `tid`.
+pub fn spawn_thread_on(
+    apic_id: u8,
+    cr3: u64,
+    tgid: u64,
+    fsbase: u64,
+    stash: impl FnOnce(u64),
+) -> u64 {
+    // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`), and — critically —
+    // keeps the local core from switching away between building, stashing, and installing the slot.
+    let (target, tid) = interrupts::without_interrupts(|| {
+        // Build the slot against the chosen core's fair baseline WITHOUT installing it. A core with
+        // no scheduler yet falls back to the calling core (always ready — it is running this code).
+        let mut target = apic_id;
+        let built = SCHED[target as usize]
             .lock()
             .as_mut()
-            .map_or(0, |s| add_thread_in(s, cr3, tgid, fsbase))
+            .map(|s| make_thread_slot(cr3, tgid, fsbase, s.min_vruntime()));
+        let (slot, tid) = match built {
+            Some(v) => v,
+            None => {
+                target = apic::local::id() as u8;
+                let vr = this_sched().lock().as_ref().map_or(0, |s| s.min_vruntime());
+                make_thread_slot(cr3, tgid, fsbase, vr)
+            }
+        };
+        // Stash the returns-twice resume frame BEFORE the slot becomes runnable (see the doc above).
+        // Runs outside the SCHED lock (FORK_FRAMES is a distinct lock), still interrupts-off.
+        stash(tid);
+        if let Some(s) = SCHED[target as usize].lock().as_mut() {
+            install_slot(s, slot);
+        }
+        (target, tid)
     });
+    // Wake the target so it runs the new thread promptly (it may be parked / tickless) and re-arms
+    // its own timer; also nudge an idle peer for load-balancing (mirrors `spawn_user_on`).
+    if target as u32 != apic::local::id() {
+        apic::local::send_fixed_ipi(target, crate::interrupts::WAKE_VECTOR);
+    }
+    crate::sched::runtime::wake_one_idle();
     crate::apic::timer_rearm();
     tid
 }
@@ -872,6 +988,19 @@ pub fn migrate_all_to(online_peers: &[u8]) {
         apic::local::send_fixed_ipi(peer, crate::interrupts::WAKE_VECTOR);
         i += 1;
     }
+}
+
+/// The APIC ids of every core that has run a userspace thread of thread-group `tgid` (see
+/// [`USER_TGID_BY_CORE`]). Two or more distinct cores prove the group's threads run in genuine
+/// parallel across physical cores (real SMP, what Node needs). Returns a bitmask of APIC ids.
+pub fn cores_that_ran_tgid(tgid: u64) -> u64 {
+    let mut mask = 0u64;
+    for (core, slot) in USER_TGID_BY_CORE.iter().enumerate() {
+        if core < 64 && slot.load(Ordering::SeqCst) == tgid {
+            mask |= 1 << core;
+        }
+    }
+    mask
 }
 
 /// Number of runnable (non-finished) threads on the core with APIC id `apic_id`, or

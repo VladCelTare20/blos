@@ -385,6 +385,10 @@ name = "thread_reclaim_order"
 harness = false
 
 [[test]]
+name = "thread_mm"
+harness = false
+
+[[test]]
 name = "tls"
 harness = false
 

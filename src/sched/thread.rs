@@ -469,10 +469,18 @@ pub fn reclaim_finished_all() {
 /// overwriting a recycled slot we salvage any un-reaped orphan address space it held (the same
 /// hand-off the yield-time reclaim does), so a slot recycled before the scheduler got to reclaim
 /// it never leaks its CR3.
-fn install_slot(s: &mut Scheduler, slot: Slot) {
+///
+/// A recyclable slot must be finished AND provably off-CPU: never the current thread, and never the
+/// slot mid-context-save on this core (`releasing`, the target core's [`RELEASING`] marker). The
+/// context switch drops the SCHED lock before it stores that marker and runs `switch()`, so a
+/// finished-but-still-releasing slot's kernel stack is still executing `switch()`; recycling it —
+/// this is a **cross-core** call ([`spawn_user_on`]/[`spawn_on`]/[`spawn_thread_on`]) — would drop
+/// that live stack `Box` out from under the running switch (use-after-free). This is the same
+/// off-CPU invariant [`reclaim_finished_in`]/[`move_thread`] enforce; we skip identically.
+fn install_slot(s: &mut Scheduler, slot: Slot, releasing: usize) {
     let cur = s.current;
     for i in 0..s.slots.len() {
-        if i != cur && s.slots[i].finished {
+        if i != cur && i != releasing && s.slots[i].finished {
             queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
             s.slots[i] = slot;
             return;
@@ -481,7 +489,13 @@ fn install_slot(s: &mut Scheduler, slot: Slot) {
     s.slots.push(slot);
 }
 
-fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
+fn add_thread(
+    s: &mut Scheduler,
+    entry: extern "C" fn() -> !,
+    weight: u32,
+    class: SchedClass,
+    releasing: usize,
+) {
     let (rsp, stack) = new_stack(entry);
     let vruntime = s.min_vruntime();
     install_slot(
@@ -502,6 +516,7 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
             tgid: 0,
             fsbase: 0,
         },
+        releasing,
     );
 }
 
@@ -543,7 +558,13 @@ extern "C" fn user_thread_entry() -> ! {
 /// This spawns the **group-leading** thread of a *new* process: it gets a fresh `tid` and, since a
 /// new process is its own thread group, `tgid == tid`. (A `CLONE_THREAD` child that joins an
 /// existing group — Cornerstone 2 — will spawn with a distinct `tgid`; that path is added there.)
-fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> u64 {
+fn add_user_thread(
+    s: &mut Scheduler,
+    cr3: u64,
+    entry: u64,
+    user_stack: u64,
+    releasing: usize,
+) -> u64 {
     let (rsp, stack) = new_stack(user_thread_entry);
     let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
     let vruntime = s.min_vruntime();
@@ -565,6 +586,7 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
             tgid: tid,
             fsbase: 0,
         },
+        releasing,
     );
     tid
 }
@@ -647,8 +669,12 @@ pub fn spawn_thread_on(
         // Stash the returns-twice resume frame BEFORE the slot becomes runnable (see the doc above).
         // Runs outside the SCHED lock (FORK_FRAMES is a distinct lock), still interrupts-off.
         stash(tid);
+        // Read the target core's mid-context-save marker so we never recycle a slot whose kernel
+        // stack is still executing `switch()` (the cross-core UAF this exclusion closes); same
+        // invariant as `reclaim_finished_in`/`move_thread`.
+        let releasing = RELEASING[target as usize].load(Ordering::Acquire);
         if let Some(s) = SCHED[target as usize].lock().as_mut() {
-            install_slot(s, slot);
+            install_slot(s, slot, releasing);
         }
         (target, tid)
     });
@@ -810,10 +836,11 @@ pub fn unblock((apic_id, slot): (u8, usize)) {
 pub fn spawn_user(cr3: u64, entry: u64, user_stack: u64) -> u64 {
     // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`).
     let pid = interrupts::without_interrupts(|| {
+        let releasing = RELEASING[apic::local::id() as usize].load(Ordering::Acquire);
         this_sched()
             .lock()
             .as_mut()
-            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack))
+            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack, releasing))
     });
     crate::apic::timer_rearm();
     pid
@@ -853,9 +880,10 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     // Interrupts off: the timer IRQ locks this same SCHED, so a tick landing mid-critical-
     // section would re-enter `yield_now` and self-deadlock the non-reentrant mutex.
     interrupts::without_interrupts(|| {
+        let releasing = RELEASING[apic::local::id() as usize].load(Ordering::Acquire);
         let mut guard = this_sched().lock();
         if let Some(s) = guard.as_mut() {
-            add_thread(s, entry, weight, class);
+            add_thread(s, entry, weight, class, releasing);
         }
     });
     // This core may have gone tickless while idle; re-arm so the new thread is preempted.
@@ -868,10 +896,11 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
 /// next tick / idle check.
 pub fn spawn_user_on(apic_id: u8, cr3: u64, entry: u64, user_stack: u64) -> u64 {
     let pid = interrupts::without_interrupts(|| {
+        let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
         SCHED[apic_id as usize]
             .lock()
             .as_mut()
-            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack))
+            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack, releasing))
     });
     // Wake the target so it runs the new thread and re-arms its own (possibly tickless) timer.
     if apic_id as u32 != apic::local::id() {
@@ -887,9 +916,10 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     // Interrupts off so that if `apic_id` is the calling core, its own timer IRQ can't
     // re-enter `yield_now` while we hold the lock (harmless for a remote core).
     interrupts::without_interrupts(|| {
+        let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
         let mut guard = SCHED[apic_id as usize].lock();
         if let Some(s) = guard.as_mut() {
-            add_thread(s, entry, DEFAULT_WEIGHT, SchedClass::Fair);
+            add_thread(s, entry, DEFAULT_WEIGHT, SchedClass::Fair, releasing);
         }
     });
     // The target may be parked with its timer disarmed (tickless). Poke it so it wakes, runs

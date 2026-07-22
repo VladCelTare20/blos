@@ -381,6 +381,10 @@ name = "thread_clone"
 harness = false
 
 [[test]]
+name = "thread_reclaim_order"
+harness = false
+
+[[test]]
 name = "tls"
 harness = false
 

@@ -262,12 +262,16 @@ static SWITCHES: [core::sync::atomic::AtomicU64; MAX_APIC] =
 static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
 
-/// Pids of "orphan" userspace processes — launched to run on their own (`SYS_SPAWN_ASYNC` or
-/// [`crate::user::spawn_orphan`]) with no launcher that will free their address space. When the
-/// scheduler reclaims such a process's finished thread it queues the CR3 in [`DEAD_CR3S`].
-/// Processes from `run_program`/`sys_spawn` are freed explicitly by their launcher and are
-/// deliberately absent here, so they are never queued (and never double-freed).
-static ORPHAN_PIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Thread-group ids (`tgid`s) of "orphan" userspace processes — launched to run on their own
+/// (`SYS_SPAWN_ASYNC` or [`crate::user::spawn_orphan`]) with no launcher that will free their address
+/// space. When the scheduler reclaims the **last** thread of such a group (its address-space
+/// live-thread count reaching 0) it queues the shared CR3 in [`DEAD_CR3S`] — see
+/// [`queue_if_last_orphan`]. Tracking by `tgid` (not the leader `tid`) is what makes the reclaim
+/// correct **regardless of exit order**: whichever thread of the group exits LAST queues the cr3, so a
+/// group whose leader exits *before* a still-running sibling still gets its address space freed —
+/// exactly once. Processes from `run_program`/`sys_spawn` are freed explicitly by their launcher and
+/// are deliberately absent here, so they are never queued (and never double-freed).
+static ORPHAN_TGIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// Exited orphan processes as `(cr3, pid)` awaiting reclamation. The scheduler pushes here when it
 /// reclaims a finished orphan thread (which has fully switched off the CPU); [`crate::user::reap_dead`]
@@ -275,14 +279,26 @@ static ORPHAN_PIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// process table.
 static DEAD_CR3S: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Register `pid` as an orphan process: the reaper reclaims its address space once it exits.
-pub fn mark_orphan(pid: u64) {
-    ORPHAN_PIDS.lock().insert(pid);
+/// Register a process as an orphan by its thread-group id (`tgid` — for a freshly loaded/forked/spawned
+/// process this equals the leader's pid, since `tgid == tid` until it `clone`s a thread): the reaper
+/// reclaims the group's shared address space once its **last** thread exits (see
+/// [`queue_if_last_orphan`]), regardless of whether the leader or a sibling is the last one out.
+pub fn mark_orphan(tgid: u64) {
+    ORPHAN_TGIDS.lock().insert(tgid);
 }
 
 /// Take the accumulated exited orphan processes as `(cr3, pid)` pairs awaiting reclamation.
 pub fn take_dead_cr3s() -> Vec<(u64, u64)> {
     core::mem::take(&mut DEAD_CR3S.lock())
+}
+
+/// Put a `(cr3, pid)` the reaper could not free yet — a live sibling is still on the address space —
+/// back on the reclaim queue, so a later reap frees it once the last thread exits. Defensive: the
+/// scheduler only enqueues a cr3 once its group is fully dead ([`queue_if_last_orphan`]), so under the
+/// normal invariant this is never reached; re-queueing (rather than dropping) means a premature
+/// enqueue self-heals into a correct last-thread free instead of leaking the whole address space.
+pub fn requeue_dead_cr3(cr3: u64, pid: u64) {
+    DEAD_CR3S.lock().push((cr3, pid));
 }
 
 /// This core's `(context_switches, preemptions)` counters — backs the `sched` shell command.
@@ -325,6 +341,25 @@ pub fn init_current() {
     });
 }
 
+/// If a just-reclaimed finished slot was the **last** thread of an orphan thread group, queue that
+/// group's shared `cr3` for reclaim ([`crate::user::reap_dead`]) — exactly once, regardless of exit
+/// order. Orphan-ness is tracked per **thread group** (`tgid`), not per leader `tid`, and the gate is
+/// the address space's live-thread count reaching 0: so whichever thread exits LAST (leader-first or
+/// leader-last) is the one that queues the cr3. A group whose leader exits before a still-running
+/// sibling therefore still has its address space freed. The `contains` pre-filter keeps the common
+/// (non-orphan) reclaim off the `as_live_threads` lock; the atomic `remove` is the single-queue
+/// authority — only the core that removes the tgid pushes, so a shared cr3 is enqueued once and freed
+/// once (never double-freed, never freed while a sibling can still run on it).
+fn queue_if_last_orphan(cr3: u64, tgid: u64) {
+    if tgid != 0
+        && ORPHAN_TGIDS.lock().contains(&tgid)
+        && crate::process::as_live_threads(cr3) == 0
+        && ORPHAN_TGIDS.lock().remove(&tgid)
+    {
+        DEAD_CR3S.lock().push((cr3, tgid));
+    }
+}
+
 /// Append a thread to a scheduler with the given weight and class, placing its vruntime at
 /// the runnable minimum so it starts fair.
 /// Install `slot`, recycling a finished slot's place if one is free so a core's slot vector stays
@@ -336,10 +371,7 @@ fn install_slot(s: &mut Scheduler, slot: Slot) {
     let cur = s.current;
     for i in 0..s.slots.len() {
         if i != cur && s.slots[i].finished {
-            let (tid, cr3) = (s.slots[i].tid, s.slots[i].cr3);
-            if tid != 0 && ORPHAN_PIDS.lock().remove(&tid) {
-                DEAD_CR3S.lock().push((cr3, tid));
-            }
+            queue_if_last_orphan(s.slots[i].cr3, s.slots[i].tgid);
             s.slots[i] = slot;
             return;
         }
@@ -909,10 +941,7 @@ pub fn yield_now() {
                 for i in 0..n {
                     if i != cur && Some(i) != nxt && s.slots[i].finished {
                         s.slots[i]._stack = None;
-                        let tid = s.slots[i].tid;
-                        if tid != 0 && ORPHAN_PIDS.lock().remove(&tid) {
-                            DEAD_CR3S.lock().push((s.slots[i].cr3, tid));
-                        }
+                        queue_if_last_orphan(s.slots[i].cr3, s.slots[i].tgid);
                     }
                 }
                 match nxt {

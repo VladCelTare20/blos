@@ -282,25 +282,33 @@ pub fn reap_dead() {
     if dead.is_empty() {
         return;
     }
+    // Tgids whose address space we actually freed this pass (vs. re-queued): only these get dropped
+    // from the process table below, so a re-queued entry's still-live process is left intact.
+    let mut freed: Vec<u64> = Vec::new();
     crate::memory::with_global(|_m, fa, phys| {
-        for (cr3, _pid) in &dead {
+        for (cr3, pid) in &dead {
             // Free the shared address space only once its **last** thread has exited (live-thread
-            // refcount 0). A single-threaded process hits 0 on its only thread's exit, so this is
-            // exactly the prior behavior; a thread group's space survives a sibling's exit and is
-            // freed by whichever thread's exit drops the count to 0. (A CR3 that was never
-            // refcounted also reads 0 — same as before.)
+            // refcount 0). A single-threaded process hits 0 on its only thread's exit; a thread
+            // group's space survives a sibling's exit and is freed by whichever thread's exit drops
+            // the count to 0. The scheduler enqueues a cr3 only once its group is fully dead
+            // (`queue_if_last_orphan` gates on count 0), so this normally always frees — but if an
+            // entry is ever seen with a live sibling still on the cr3, RE-QUEUE it (never drop) so a
+            // later reap frees it once the count reaches 0. Silently dropping here would leak the
+            // entire address space (the leak this reclaim exists to prevent).
             if crate::process::as_live_threads(*cr3) != 0 {
+                crate::sched::thread::requeue_dead_cr3(*cr3, *pid);
                 continue;
             }
             // SAFETY: each CR3 belongs to a process whose last thread has exited and switched off
             // every CPU, so its page table is not loaded anywhere; freeing its private mappings is
             // sound.
             unsafe { crate::process::AddressSpace::from_cr3(*cr3, phys).free(fa) };
+            freed.push(*pid);
         }
     });
     // Drop reaped *fire-and-forget* orphans from the process table too (they have no `wait` to
     // collect them). Orphans a parent still waits on keep their entry until that `wait` collects it.
-    for (_cr3, pid) in &dead {
+    for pid in &freed {
         proc_reap_if_detached(*pid);
     }
 }
@@ -658,7 +666,15 @@ pub(crate) fn linux_execve(frame: &mut TrapFrame, path_ptr: u64, argv_ptr: u64, 
     });
     x86_64::instructions::tlb::flush_all();
     // The old image is no longer mapped on any core (single thread, already switched off it) — free
-    // its private frames.
+    // its private frames. INVARIANT: this synchronous free assumes no live sibling still shares
+    // `old_cr3`. `execve` today runs only on a single-threaded process (multithreaded `execve` must
+    // first reap the other threads — a later stage), so the count is 1 (this thread never dropped it);
+    // the assert fires if a threaded `execve` is ever added without that reaping, before this frees an
+    // address space out from under a running sibling.
+    debug_assert!(
+        crate::process::as_live_threads(old_cr3) <= 1,
+        "execve freed a shared address space with live sibling threads (cr3 {old_cr3:#x})"
+    );
     crate::memory::with_global(|_m, fa, phys| unsafe {
         crate::process::AddressSpace::from_cr3(old_cr3, phys).free(fa)
     });
@@ -1289,6 +1305,13 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let cr3 = child.cr3();
     let code = child.run(); // synchronous: returns with the parent's CR3 restored
                             // The child ran to completion and its CR3 is no longer active — reclaim its address space.
+                            // INVARIANT: this nested child is single-threaded (`sys_spawn` loads a native program that
+                            // cannot `clone` threads), so its last thread's exit left the count at 0; the assert guards
+                            // against a future threaded launcher freeing a cr3 a sibling could still run on.
+    debug_assert!(
+        crate::process::as_live_threads(cr3) <= 1,
+        "sys_spawn freed a shared address space with live sibling threads (cr3 {cr3:#x})"
+    );
     crate::memory::with_global(|_m, fa, phys| {
         // SAFETY: the nested child has exited and its table is no longer loaded.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
@@ -1390,7 +1413,13 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     proc_reap(pid);
     // The child ran on this core, and `terminate` runs with interrupts off, so by the time we
     // observe its exit it has fully switched off the CPU — its address space is inactive and safe
-    // to reclaim.
+    // to reclaim. INVARIANT: this child is single-threaded (a `run_program` launch is its own group's
+    // leader and the launcher waits on that one thread), so its exit left the count at 0; the assert
+    // guards against a future threaded launcher freeing a cr3 a sibling could still run on.
+    debug_assert!(
+        crate::process::as_live_threads(cr3) <= 1,
+        "run_program freed a shared address space with live sibling threads (cr3 {cr3:#x})"
+    );
     crate::memory::with_global(|_m, fa, phys| {
         // SAFETY: the child process has exited and its CR3 is no longer loaded on any core.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
@@ -1665,8 +1694,8 @@ pub(crate) fn terminate_group(code: u64) -> ! {
                 }
             }
             // A sibling killed before it was ever scheduled still holds its returns-twice resume
-            // frame; drop it so the (now unreachable) entry does not linger.
-            drop(take_fork_frame(sib));
+            // frame; take (and discard) it so the (now unreachable) entry does not linger.
+            let _ = take_fork_frame(sib);
             crate::process::as_thread_exiting(cr3);
         }
     }

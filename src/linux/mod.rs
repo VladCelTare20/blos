@@ -208,13 +208,37 @@ fn set_brk_base(pid: u64, brk: u64) {
     });
 }
 
+/// Per-thread `clear_child_tid` addresses (set by `set_tid_address`, and by `CLONE_CHILD_CLEARTID`
+/// at clone time — Cornerstone 2), keyed by **`tid`** (this is per-thread, not per-process). On the
+/// thread's exit the kernel writes `0` to `*clear_child_tid` in user memory and (Cornerstone 4)
+/// issues a `FUTEX_WAKE` there — this is exactly how musl's `pthread_join` observes a thread's death
+/// (it futex-waits on the joinee's tid word).
+static CLEAR_CHILD_TID: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Record `uaddr` as thread `tid`'s `clear_child_tid` (`set_tid_address` on the running thread).
+pub fn set_thread_clear_child_tid(tid: u64, uaddr: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        CLEAR_CHILD_TID.lock().insert(tid, uaddr);
+    });
+}
+
+/// Take (and remove) thread `tid`'s `clear_child_tid`, if one was set — consulted once, at the
+/// thread's exit, by [`crate::user::terminate`].
+pub fn take_clear_child_tid(tid: u64) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| CLEAR_CHILD_TID.lock().remove(&tid))
+}
+
 /// Dispatch one Linux syscall for the current process, reading its arguments from — and writing its
 /// result (`rax`) into — the caller's saved register frame. Most syscalls only touch `rax`; the
 /// process/exec/signal calls (`fork`/`clone`/`execve`/`rt_sigreturn`) need the whole frame, so they
 /// take it directly and set the frame themselves. `a0..a5` are the argument registers
 /// (`rdi, rsi, rdx, r10, r8, r9`).
 pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
-    let pid = crate::sched::thread::current_user_pid();
+    // Process-scoped identity (`pid` == `tgid`): the fd table, cwd/env, `brk`/mmap, `LINUX_PIDS`,
+    // `wait4` bookkeeping, sockets and TTY state all key by the thread *group*, so sibling threads
+    // of one process share them. `gettid`/`set_tid_address` additionally use the per-thread `tid`.
+    // For a single-threaded process `tgid == tid`, so this is behaviour-preserving.
+    let pid = crate::sched::thread::current_tgid();
     let nr = frame.rax;
     let (a0, a1, a2, a3, a4, a5) = (
         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
@@ -285,7 +309,13 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_BRK => sys_brk(pid, a0),
         // --- process / thread / signals ---
         SYS_ARCH_PRCTL => sys_arch_prctl(a0, a1),
-        SYS_SET_TID_ADDRESS => pid,
+        // Record `tidptr` as this thread's `clear_child_tid` (musl passes it so `pthread_join` can
+        // futex-wait on the joinee's tid word), and return the caller's own tid — per the ABI.
+        SYS_SET_TID_ADDRESS => {
+            let tid = crate::sched::thread::current_tid();
+            set_thread_clear_child_tid(tid, a0);
+            tid
+        }
         SYS_SET_ROBUST_LIST => 0,
         SYS_RSEQ => (-ENOSYS) as u64,
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0, // no signals yet (P3)
@@ -296,7 +326,8 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
             0
         }
         SYS_NANOSLEEP => 0,
-        SYS_GETPID | SYS_GETTID => pid,
+        SYS_GETPID => pid, // the process id == this thread group's `tgid`
+        SYS_GETTID => crate::sched::thread::current_tid(), // this thread's own id
         SYS_GETPPID => 1,
         SYS_GETUID | SYS_GETEUID => crate::env::get_uid(pid) as u64,
         SYS_GETGID | SYS_GETEGID => 0,

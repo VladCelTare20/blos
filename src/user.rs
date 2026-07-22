@@ -284,8 +284,17 @@ pub fn reap_dead() {
     }
     crate::memory::with_global(|_m, fa, phys| {
         for (cr3, _pid) in &dead {
-            // SAFETY: each CR3 belongs to a process that has exited and switched off every CPU, so
-            // its page table is not loaded anywhere; freeing its private mappings is sound.
+            // Free the shared address space only once its **last** thread has exited (live-thread
+            // refcount 0). A single-threaded process hits 0 on its only thread's exit, so this is
+            // exactly the prior behavior; a thread group's space survives a sibling's exit and is
+            // freed by whichever thread's exit drops the count to 0. (A CR3 that was never
+            // refcounted also reads 0 — same as before.)
+            if crate::process::as_live_threads(*cr3) != 0 {
+                continue;
+            }
+            // SAFETY: each CR3 belongs to a process whose last thread has exited and switched off
+            // every CPU, so its page table is not loaded anywhere; freeing its private mappings is
+            // sound.
             unsafe { crate::process::AddressSpace::from_cr3(*cr3, phys).free(fa) };
         }
     });
@@ -311,8 +320,8 @@ pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         proc_register(pid, true); // fire-and-forget: the reaper drops the entry, no waiter collects
-        crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
-        crate::env::inherit(crate::sched::thread::current_user_pid(), pid);
+        crate::fd::inherit(crate::sched::thread::current_tgid(), pid);
+        crate::env::inherit(crate::sched::thread::current_tgid(), pid);
         crate::sched::thread::mark_orphan(pid);
         pid
     });
@@ -373,7 +382,7 @@ fn sys_fork(frame: &TrapFrame) -> u64 {
     // queued thread can't start until this syscall returns). The child is an orphan the parent
     // collects with `wait`, exactly like SYS_SPAWN_ASYNC.
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let parent = crate::sched::thread::current_user_pid();
+        let parent = crate::sched::thread::current_tgid();
         let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
         FORK_FRAMES.lock().insert(pid, child_frame);
         proc_register(pid, false);
@@ -409,7 +418,7 @@ pub(crate) fn linux_fork(frame: &TrapFrame) -> u64 {
     child_frame.rax = 0; // fork returns 0 in the child
     let parent_fsbase = crate::sched::thread::current_fsbase();
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let parent = crate::sched::thread::current_user_pid();
+        let parent = crate::sched::thread::current_tgid();
         let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
         FORK_FRAMES.lock().insert(pid, child_frame);
         proc_register(pid, false);
@@ -566,7 +575,7 @@ pub(crate) fn linux_execve(frame: &mut TrapFrame, path_ptr: u64, argv_ptr: u64, 
         frame.rax = (-crate::linux::ENOMEM) as u64;
         return;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let old_cr3 = x86_64::registers::control::Cr3::read()
         .0
         .start_address()
@@ -905,7 +914,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
     let Some(data) = user_bytes(ptr, len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::write(pid, fd as usize, data).map_or(u64::MAX, |n| n as u64)
 }
 
@@ -915,14 +924,14 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let path = crate::env::resolve(pid, path);
     crate::fd::open(pid, &path, flags).map_or(u64::MAX, |fd| fd as u64)
 }
 
 /// `close(fd)` → 0 on success, `u64::MAX` if it was not open.
 fn sys_close(fd: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::fd::close(pid, fd as usize) {
         0
     } else {
@@ -935,32 +944,32 @@ fn sys_read(fd: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
     let Some(dst) = user_bytes_mut(buf_ptr, buf_cap) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::read(pid, fd as usize, dst).map_or(u64::MAX, |n| n as u64)
 }
 
 /// `lseek(fd, offset, whence)` → the new offset, or `u64::MAX` on error. `offset` is a signed i64.
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::lseek(pid, fd as usize, offset as i64, whence).map_or(u64::MAX, |o| o as u64)
 }
 
 /// `dup(fd)` → a new descriptor onto the same object, or `u64::MAX`.
 fn sys_dup(fd: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::dup(pid, fd as usize).map_or(u64::MAX, |n| n as u64)
 }
 
 /// `dup2(oldfd, newfd)` → `newfd` now onto `oldfd`'s object, or `u64::MAX`.
 fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::dup2(pid, oldfd as usize, newfd as usize).map_or(u64::MAX, |n| n as u64)
 }
 
 /// `pipe(fds)` → create a pipe and write its `[read_fd, write_fd]` (two little-endian u64s) into
 /// the 16-byte user buffer at `fds`. Returns 0, or `u64::MAX` if the buffer is bad.
 fn sys_pipe(fds_ptr: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let (read, write) = crate::fd::pipe(pid);
     let Some(dst) = user_bytes_mut(fds_ptr, 16) else {
         return u64::MAX;
@@ -1000,7 +1009,7 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     crate::fs::mkdir_all(&path).map_or(u64::MAX, |()| 0)
 }
 
@@ -1010,7 +1019,7 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     crate::fs::remove(&path).map_or(u64::MAX, |()| 0)
 }
 
@@ -1020,7 +1029,7 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::env::set_cwd(pid, path) {
         0
     } else {
@@ -1031,7 +1040,7 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> u64 {
 /// `getcwd(buf, cap)` → write the process's absolute working directory into `buf`; returns its
 /// length (0 if it doesn't fit).
 fn sys_getcwd(buf_ptr: u64, buf_cap: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let cwd = crate::env::get_cwd(pid);
     let bytes = cwd.as_bytes();
     if bytes.len() as u64 > buf_cap {
@@ -1051,7 +1060,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out_ptr: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(md) = crate::fs::stat(&path) else {
         return u64::MAX;
     };
@@ -1071,7 +1080,7 @@ fn sys_getenv(name_ptr: u64, name_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
     let Some(name) = user_path(name_ptr, name_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let Some(value) = crate::env::get_var(pid, name) else {
         return u64::MAX;
     };
@@ -1093,14 +1102,14 @@ fn sys_setenv(name_ptr: u64, name_len: u64, val_ptr: u64, val_len: u64) -> u64 {
     else {
         return u64::MAX;
     };
-    crate::env::set_var(crate::sched::thread::current_user_pid(), name, val);
+    crate::env::set_var(crate::sched::thread::current_tgid(), name, val);
     0
 }
 
 /// `envlist(buf, buf_cap)` → write every environment variable as `NAME=value\n` lines into `buf`;
 /// returns the bytes written (truncated to `buf_cap`).
 fn sys_envlist(buf_ptr: u64, buf_cap: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let lines = crate::env::env_lines(pid);
     let n = core::cmp::min(lines.len() as u64, buf_cap);
     let Some(dst) = user_bytes_mut(buf_ptr, n) else {
@@ -1116,7 +1125,7 @@ fn sys_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> u64 {
     let (Some(from), Some(to)) = (user_path(from_ptr, from_len), user_path(to_ptr, to_len)) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let (from, to) = (crate::env::resolve(pid, from), crate::env::resolve(pid, to));
     crate::fs::rename(&from, &to).map_or(u64::MAX, |()| 0)
 }
@@ -1173,7 +1182,7 @@ fn sys_readfile(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(data) = crate::fs::read(&path) else {
         return u64::MAX;
     };
@@ -1193,7 +1202,7 @@ fn sys_writefile(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64) -> 
     let Some(data) = user_bytes(data_ptr, data_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     match crate::fs::write(&path, data) {
         Ok(()) => data_len,
         Err(_) => u64::MAX,
@@ -1207,7 +1216,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(elf) = crate::fs::read(&path) else {
         return u64::MAX;
     };
@@ -1237,7 +1246,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     let Some(path) = user_path(path_ptr, path_len) else {
         return 0;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     // Snapshot the args (or default to the path) before spawning, while still in the parent's
     // address space where the pointer is valid.
     let args_bytes: Vec<u8> = if args_len == 0 {
@@ -1264,8 +1273,8 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     // Its args already live on its own stack (SysV argc/argv). The parent collects the result with
     // `wait`, but nothing frees the child's address space, so the reaper reclaims it on exit.
     proc_register(pid, false); // the parent collects the result with `wait`
-    crate::fd::inherit(crate::sched::thread::current_user_pid(), pid); // child inherits our fds
-    crate::env::inherit(crate::sched::thread::current_user_pid(), pid); // …and our cwd
+    crate::fd::inherit(crate::sched::thread::current_tgid(), pid); // child inherits our fds
+    crate::env::inherit(crate::sched::thread::current_tgid(), pid); // …and our cwd
     crate::sched::thread::mark_orphan(pid);
     pid
 }
@@ -1277,7 +1286,7 @@ fn sys_listdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(entries) = crate::fs::list(&path) else {
         return u64::MAX;
     };
@@ -1313,8 +1322,8 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         proc_register(pid, false); // we wait for and collect this child below
-        crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
-        crate::env::inherit(crate::sched::thread::current_user_pid(), pid);
+        crate::fd::inherit(crate::sched::thread::current_tgid(), pid);
+        crate::env::inherit(crate::sched::thread::current_tgid(), pid);
         pid
     });
     // Block until the child exits (it wakes us on exit), then collect + drop its table entry.
@@ -1363,13 +1372,13 @@ fn sys_screen_dims() -> u64 {
 
 /// `getuid()` → the calling process's user id (0 = root).
 fn sys_getuid() -> u64 {
-    crate::env::get_uid(crate::sched::thread::current_user_pid()) as u64
+    crate::env::get_uid(crate::sched::thread::current_tgid()) as u64
 }
 
 /// `setuid(uid)` → change the calling process's user id. Returns 0 on success, or `u64::MAX` if
 /// not permitted (only root may change it; see [`crate::env::set_uid`]).
 fn sys_setuid(uid: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::env::set_uid(pid, uid as u32) {
         0
     } else {
@@ -1383,7 +1392,7 @@ fn sys_setuid(uid: u64) -> u64 {
 /// ([`SECCOMP_EXIT_CODE`]). Returns 0 on success, or `u64::MAX` if a filter was already installed
 /// (a sandbox can only be narrowed by a fresh child, never widened).
 fn sys_seccomp(mask: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::env::set_filter(pid, mask) {
         0
     } else {
@@ -1472,7 +1481,7 @@ fn sys_tls_connect(host_ptr: u64, host_len: u64, port: u64) -> u64 {
     let Some(host) = user_path(host_ptr, host_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::tls::session::connect(pid, host, port as u16).unwrap_or(u64::MAX)
 }
 
@@ -1482,7 +1491,7 @@ fn sys_tls_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
     let Some(data) = user_bytes(buf_ptr, buf_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::tls::session::send(handle, pid, data).map_or(u64::MAX, |n| n as u64)
 }
 
@@ -1491,7 +1500,7 @@ fn sys_tls_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
 /// session unusable) — same convention as `sys_tcp_recv`: a live handle with nothing to report
 /// yet is `0`, never `u64::MAX`.
 fn sys_tls_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let Some(data) = crate::tls::session::recv(handle, pid, timeout_ms) else {
         return u64::MAX;
     };
@@ -1524,10 +1533,34 @@ pub(crate) fn terminate(code: u64) -> ! {
     }
     LAST_USER_EXIT.store(code, Ordering::SeqCst);
     LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
-    let pid = crate::sched::thread::current_user_pid();
+    let tid = crate::sched::thread::current_tid();
+    let pid = crate::sched::thread::current_tgid();
+    if tid != 0 {
+        // `clear_child_tid` (set by `set_tid_address` / `CLONE_CHILD_CLEARTID`): write 0 to the
+        // thread's tid word in user memory so a joiner sees the thread has died. This runs while the
+        // exiting thread's address space is still active (we have not switched off it yet), so the
+        // validated user-write path resolves against the right CR3.
+        if let Some(uaddr) = crate::linux::take_clear_child_tid(tid) {
+            if uaddr != 0 {
+                write_user(uaddr, &0u64.to_le_bytes());
+                // TODO(T4): futex_wake(uaddr, 1) — Cornerstone 4 wakes any `pthread_join` blocked on
+                // this tid word. Until the futex wait-queue exists there is nothing to wake.
+            }
+        }
+        // Drop this thread from its address space's live-thread count. For a single-threaded process
+        // this goes 1 → 0, so the reap path frees the address space exactly as before; for a thread
+        // group the space survives until the last sibling exits (count reaches 0).
+        let cr3 = x86_64::registers::control::Cr3::read()
+            .0
+            .start_address()
+            .as_u64();
+        crate::process::as_thread_exiting(cr3);
+    }
     if pid != 0 {
         // Reclaim the process's kernel-side resources: its open sockets, its TLS sessions, and
-        // its exit record.
+        // its exit record. (Process-scoped — keyed by the thread group. Cornerstone 2 will gate this
+        // whole-process teardown on the *last* thread's exit; single-threaded, `tid == tgid`, so it
+        // is unchanged here.)
         crate::net::socket::close_owned_by(pid);
         crate::tls::session::close_owned_by(pid);
         crate::fd::exit_process(pid);
@@ -1553,7 +1586,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     // never returns, so a sandboxed program cannot proceed past a call its filter denies. The
     // `any_filter` gate keeps the unfiltered hot path to a single atomic load.
     if crate::env::any_filter() {
-        let pid = crate::sched::thread::current_user_pid();
+        let pid = crate::sched::thread::current_tgid();
         if pid != 0 && !crate::env::syscall_allowed(pid, frame.rax) {
             terminate(SECCOMP_EXIT_CODE);
         }
@@ -1561,7 +1594,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     // Linux personality: a process loaded from a Linux ELF carries Linux syscall numbers on the same
     // `syscall` instruction; route it to the Linux ABI. The `any` gate keeps native processes free.
     if crate::linux::any() {
-        let pid = crate::sched::thread::current_user_pid();
+        let pid = crate::sched::thread::current_tgid();
         if pid != 0 && crate::linux::is_linux(pid) {
             crate::linux::dispatch(frame);
             return;
@@ -1570,7 +1603,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     let ret = match frame.rax {
         SYS_EXIT => terminate(frame.rdi),
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
-        SYS_GETPID => crate::sched::thread::current_user_pid(),
+        SYS_GETPID => crate::sched::thread::current_tgid(),
         SYS_GETTIME => crate::time::now_unix(),
         SYS_READFILE => sys_readfile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
@@ -1595,7 +1628,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_TLS_SEND => sys_tls_send(frame.rdi, frame.rsi, frame.rdx),
         SYS_TLS_RECV => sys_tls_recv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_TLS_CLOSE => {
-            crate::tls::session::close(frame.rdi, crate::sched::thread::current_user_pid());
+            crate::tls::session::close(frame.rdi, crate::sched::thread::current_tgid());
             0
         }
         SYS_FORK => sys_fork(frame),

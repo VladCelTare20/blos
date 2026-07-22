@@ -203,8 +203,16 @@ struct Slot {
     /// For a userspace thread, its `(ring-3 entry, user stack)`; `None` for kernel threads. The
     /// generic userspace trampoline reads this to know which program to drop into ring 3.
     user: Option<(u64, u64)>,
-    /// Process id, for userspace threads (0 for kernel threads). Lets a parent `wait` on a child.
-    pid: u64,
+    /// Thread id, for userspace threads (0 for kernel threads). Unique per schedulable thread — the
+    /// scheduler keys everything per-thread (block/unblock, reclaim, `FORK_FRAMES`/`resume_fork`,
+    /// orphan reclamation) by this. For a single-threaded process it equals its [`tgid`](Self::tgid).
+    tid: u64,
+    /// Thread-group id (the process id), for userspace threads (0 for kernel threads). Every thread
+    /// created by `CLONE_THREAD` shares its creator's `tgid`; a fresh process (load / `fork` / spawn)
+    /// is its own group, so `tgid == tid`. Linux-personality per-*process* state (fd table, cwd/env,
+    /// `brk`/mmap, `LINUX_PIDS`, `wait4` bookkeeping, seccomp) keys by this, so all threads of a group
+    /// share it. `getpid` returns `tgid`; `gettid` returns `tid`.
+    tgid: u64,
     /// The `FS` segment base (thread pointer) to restore when scheduling this thread. Linux/musl
     /// stores its TLS block — including `errno` — off `%fs`, set via `arch_prctl(ARCH_SET_FS)`.
     /// Because the base is a per-CPU MSR the hardware does *not* save across a context switch, two
@@ -307,7 +315,8 @@ pub fn init_current() {
                 cr3: current_cr3(),
                 kstack_top: 0,
                 user: None,
-                pid: 0,
+                tid: 0,
+                tgid: 0,
                 fsbase: 0,
             }],
             current: 0,
@@ -327,9 +336,9 @@ fn install_slot(s: &mut Scheduler, slot: Slot) {
     let cur = s.current;
     for i in 0..s.slots.len() {
         if i != cur && s.slots[i].finished {
-            let (pid, cr3) = (s.slots[i].pid, s.slots[i].cr3);
-            if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
-                DEAD_CR3S.lock().push((cr3, pid));
+            let (tid, cr3) = (s.slots[i].tid, s.slots[i].cr3);
+            if tid != 0 && ORPHAN_PIDS.lock().remove(&tid) {
+                DEAD_CR3S.lock().push((cr3, tid));
             }
             s.slots[i] = slot;
             return;
@@ -355,7 +364,8 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
             cr3: current_cr3(),
             kstack_top: 0,
             user: None,
-            pid: 0,
+            tid: 0,
+            tgid: 0,
             fsbase: 0,
         },
     );
@@ -368,7 +378,7 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
 extern "C" fn user_thread_entry() -> ! {
     // A `fork`ed child resumes at its parent's saved trap frame (rax = 0), not a fresh program
     // entry. The scheduler has already installed its (copy-on-write) CR3 and RSP0.
-    if let Some(frame) = crate::user::take_fork_frame(current_user_pid()) {
+    if let Some(frame) = crate::user::take_fork_frame(current_tid()) {
         crate::user::resume_fork(frame);
     }
     let info = interrupts::without_interrupts(|| {
@@ -389,12 +399,16 @@ extern "C" fn user_thread_entry() -> ! {
 
 /// Append a userspace thread: a kernel thread whose entry drops into ring 3 running the program
 /// at `entry`/`user_stack` under the address space rooted at `cr3`. Its own kernel stack is its
-/// privilege (RSP0) stack for syscalls and preemption. Returns the new thread's process id.
+/// privilege (RSP0) stack for syscalls and preemption. Returns the new thread's id (`tid`).
+///
+/// This spawns the **group-leading** thread of a *new* process: it gets a fresh `tid` and, since a
+/// new process is its own thread group, `tgid == tid`. (A `CLONE_THREAD` child that joins an
+/// existing group — Cornerstone 2 — will spawn with a distinct `tgid`; that path is added there.)
 fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> u64 {
     let (rsp, stack) = new_stack(user_thread_entry);
     let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
     let vruntime = s.min_vruntime();
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     install_slot(
         s,
         Slot {
@@ -408,22 +422,45 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
             cr3,
             kstack_top,
             user: Some((entry, user_stack)),
-            pid,
+            tid,
+            tgid: tid,
             fsbase: 0,
         },
     );
-    pid
+    tid
 }
 
-/// The process id of the userspace thread currently running on this core (0 if the current
-/// thread is a kernel thread). Read by `SYS_EXIT` to record a process's result.
-pub fn current_user_pid() -> u64 {
+/// The **thread id** (`tid`) of the userspace thread currently running on this core (0 if the
+/// current thread is a kernel thread). This is the scheduler's own per-thread id — everything
+/// thread-scoped (block/reclaim, `FORK_FRAMES`/`resume_fork` keying, `gettid`) uses it. For a
+/// single-threaded process it equals [`current_tgid`].
+pub fn current_tid() -> u64 {
     interrupts::without_interrupts(|| {
         this_sched()
             .lock()
             .as_ref()
-            .map_or(0, |s| s.slots[s.current].pid)
+            .map_or(0, |s| s.slots[s.current].tid)
     })
+}
+
+/// The **thread-group id** (`tgid`, i.e. the process id) of the userspace thread currently running
+/// on this core (0 if it is a kernel thread). Everything process-scoped — the fd table, cwd/env,
+/// `brk`/mmap, `LINUX_PIDS`, `wait4` bookkeeping, seccomp, socket/TLS ownership, `getpid` — keys by
+/// this, so every thread of a group shares one process identity. For a single-threaded process it
+/// equals [`current_tid`].
+pub fn current_tgid() -> u64 {
+    interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_ref()
+            .map_or(0, |s| s.slots[s.current].tgid)
+    })
+}
+
+/// Legacy alias for [`current_tid`], kept for out-of-tree callers during the tid/tgid transition
+/// (in-tree code uses `current_tid`/`current_tgid` explicitly per its process-vs-thread scope).
+pub fn current_user_pid() -> u64 {
+    current_tid()
 }
 
 /// Record the current thread's `%fs` thread-pointer base (from `arch_prctl(ARCH_SET_FS)`) so the
@@ -453,7 +490,7 @@ pub fn current_fsbase() -> u64 {
 pub fn set_pid_fsbase(pid: u64, base: u64) {
     interrupts::without_interrupts(|| {
         if let Some(s) = this_sched().lock().as_mut() {
-            if let Some(sl) = s.slots.iter_mut().find(|sl| sl.pid == pid && !sl.finished) {
+            if let Some(sl) = s.slots.iter_mut().find(|sl| sl.tid == pid && !sl.finished) {
                 sl.fsbase = base;
             }
         }
@@ -663,7 +700,8 @@ fn move_thread(from: usize, to: usize) -> bool {
             cr3,
             kstack_top: 0,
             user: None,
-            pid: 0,
+            tid: 0,
+            tgid: 0,
             fsbase: 0,
         });
         true
@@ -794,9 +832,9 @@ pub fn yield_now() {
                 for i in 0..n {
                     if i != cur && Some(i) != nxt && s.slots[i].finished {
                         s.slots[i]._stack = None;
-                        let pid = s.slots[i].pid;
-                        if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
-                            DEAD_CR3S.lock().push((s.slots[i].cr3, pid));
+                        let tid = s.slots[i].tid;
+                        if tid != 0 && ORPHAN_PIDS.lock().remove(&tid) {
+                            DEAD_CR3S.lock().push((s.slots[i].cr3, tid));
                         }
                     }
                 }

@@ -32,7 +32,7 @@ static NEXT_HANDLE: AtomicU64 = AtomicU64::new(0);
 /// Insert `conn` owned by the current process, returning a fresh handle (or `None` if the table is
 /// at capacity).
 fn insert(conn: TcpConnection) -> Option<usize> {
-    let owner = crate::sched::thread::current_user_pid();
+    let owner = crate::sched::thread::current_tgid();
     let mut table = SOCKETS.lock();
     if table.len() >= MAX_SOCKETS {
         return None;

@@ -313,6 +313,67 @@ pub struct AddressSpace {
     phys_offset: u64,
 }
 
+/// Per-address-space **live-thread refcount**, keyed by CR3 (the L4 frame's physical address).
+///
+/// A single-threaded process owns its address space alone: it is registered with count 1 when its
+/// address space is created ([`AddressSpace::new`]) and reclaimed when that reaches 0 — exactly the
+/// pre-thread "one process, one CR3" lifetime. Shared-address-space threads
+/// (`CLONE_VM|CLONE_THREAD`, Cornerstone 2) bump the count on creation ([`as_add_thread`]) and drop
+/// it on exit ([`as_thread_exiting`]), so a sibling's exit never frees the address space out from
+/// under a still-running thread: the page tables are freed only by the *last* thread out (the reap
+/// path gates on [`as_live_threads`] == 0). Entries are removed when the space is freed
+/// ([`AddressSpace::free`]) so a recycled CR3 frame never inherits a stale count.
+static AS_LIVE_THREADS: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+
+/// Register a freshly created address space (`cr3`) with a live-thread count of 1 — its initial
+/// (and, until a `CLONE_THREAD`, only) thread.
+fn as_register(cr3: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        AS_LIVE_THREADS.lock().insert(cr3, 1);
+    });
+}
+
+/// Drop `cr3`'s refcount entry entirely (the address space is being freed). Idempotent.
+fn as_unregister(cr3: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        AS_LIVE_THREADS.lock().remove(&cr3);
+    });
+}
+
+/// A new thread joined the group sharing `cr3` (a `CLONE_THREAD` child — Cornerstone 2). Bumps the
+/// live-thread count so the address space outlives every sibling's exit. (Registers at 1 first if
+/// the space somehow wasn't registered, then increments — defensive; `new` always registers.)
+pub fn as_add_thread(cr3: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        *AS_LIVE_THREADS.lock().entry(cr3).or_insert(1) += 1;
+    });
+}
+
+/// A thread of the group sharing `cr3` is exiting: decrement the live-thread count. Returns the
+/// number of threads still alive afterward (0 = the last one just left, so the address space may be
+/// reclaimed). A no-op returning 0 for an unregistered `cr3`, preserving the pre-refcount
+/// free-on-exit behavior.
+pub fn as_thread_exiting(cr3: u64) -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = AS_LIVE_THREADS.lock();
+        match m.get_mut(&cr3) {
+            Some(c) => {
+                *c = c.saturating_sub(1);
+                *c
+            }
+            None => 0,
+        }
+    })
+}
+
+/// The number of live threads still sharing the address space `cr3` (0 if unregistered — matches the
+/// historical single-owner behavior). The reap path frees a queued CR3 only when this is 0.
+pub fn as_live_threads(cr3: u64) -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        AS_LIVE_THREADS.lock().get(&cr3).copied().unwrap_or(0)
+    })
+}
+
 impl AddressSpace {
     /// Create a new address space by cloning the current (kernel) L4's high-half entries, leaving
     /// the entire low half private.
@@ -355,10 +416,14 @@ impl AddressSpace {
                 new_l4[i].set_addr(entry.addr(), entry.flags());
             }
         }
-        Some(AddressSpace {
+        let space = AddressSpace {
             l4_frame: frame,
             phys_offset,
-        })
+        };
+        // A new address space starts life with a single live thread (its creator). Shared-address-
+        // space clones (Cornerstone 2) bump this; the reap path frees the space only at 0.
+        as_register(space.cr3());
+        Some(space)
     }
 
     /// This address space's CR3 value (its L4 frame's physical address).
@@ -447,6 +512,9 @@ impl AddressSpace {
     /// The address space must no longer be active (its CR3 loaded on no core) and no thread may
     /// still use it.
     pub unsafe fn free(self, fa: &mut impl FrameDeallocator<Size4KiB>) {
+        // Drop this space's live-thread refcount entry: the frame is going back to the allocator and
+        // must not carry a stale count into a future address space that recycles it.
+        as_unregister(self.cr3());
         let l4 =
             &*((self.phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable);
         for i in 0..KERNEL_L4_START {

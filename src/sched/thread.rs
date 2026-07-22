@@ -264,13 +264,19 @@ static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
 
 /// Thread-group ids (`tgid`s) of "orphan" userspace processes — launched to run on their own
 /// (`SYS_SPAWN_ASYNC` or [`crate::user::spawn_orphan`]) with no launcher that will free their address
-/// space. When the scheduler reclaims the **last** thread of such a group (its address-space
-/// live-thread count reaching 0) it queues the shared CR3 in [`DEAD_CR3S`] — see
-/// [`queue_if_last_orphan`]. Tracking by `tgid` (not the leader `tid`) is what makes the reclaim
-/// correct **regardless of exit order**: whichever thread of the group exits LAST queues the cr3, so a
-/// group whose leader exits *before* a still-running sibling still gets its address space freed —
-/// exactly once. Processes from `run_program`/`sys_spawn` are freed explicitly by their launcher and
-/// are deliberately absent here, so they are never queued (and never double-freed).
+/// space. Membership means "free this group's shared address space once its LAST thread has exited."
+/// The last thread out — uniquely, the one that drives the address-space live-thread count to 0 in
+/// [`crate::user::terminate`] — atomically *claims* the group here ([`claim_last_thread_reaper`]) and
+/// registers its OWN `tid` in [`REAPER_TIDS`]; the shared cr3 is then queued for reclaim only from that
+/// thread's own off-CPU finished-slot reclaim (see [`queue_if_reaper`]). Tracking orphan-ness per
+/// `tgid` (not the leader `tid`) makes the reclaim correct **regardless of exit order** — whichever
+/// thread exits LAST frees the space, exactly once, so a group whose leader exits *before* a
+/// still-running sibling is still reclaimed. Keying the actual queue to the last thread's own tid
+/// (rather than "any reclaim once the count hits 0") keeps it correct **by construction under
+/// multi-core execution**: an earlier sibling's finished-slot reclaim can never queue the shared cr3
+/// while the last thread still runs teardown on it (§Cornerstone 3). Processes from
+/// `run_program`/`sys_spawn` are freed explicitly by their launcher and are deliberately absent here,
+/// so they are never queued (and never double-freed).
 static ORPHAN_TGIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// Exited orphan processes as `(cr3, pid)` awaiting reclamation. The scheduler pushes here when it
@@ -279,12 +285,40 @@ static ORPHAN_TGIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// process table.
 static DEAD_CR3S: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
+/// The `tid`s whose OWN finished-slot reclaim must queue their (orphan) shared address space for
+/// reclaim — the single-queue authority that ties the free to the LAST thread's own off-CPU reclaim.
+/// Populated by [`claim_last_thread_reaper`]: only the thread that drove its orphan group's live-thread
+/// count to 0 (the uniquely-determined LAST thread, in [`crate::user::terminate`], **before** it
+/// switches off the shared cr3) registers its tid here. The finished-slot reclaim ([`queue_if_reaper`])
+/// then queues the cr3 only when it reclaims THAT tid's slot — and because a thread's own final `yield`
+/// never reclaims its own slot, that reclaim is always run by a *later* thread on its core, i.e. after
+/// the last thread has already switched off cr3. So an earlier sibling's reclaim (which under
+/// multi-core execution may observe the live count reach 0 while the last thread still runs teardown on
+/// the shared cr3) can NEVER queue it: the sibling's tid is not a reaper. `tid`s come from the
+/// monotonic [`NEXT_PID`] and are never reused, so a stale reaper tid can never alias a live thread.
+static REAPER_TIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
 /// Register a process as an orphan by its thread-group id (`tgid` — for a freshly loaded/forked/spawned
 /// process this equals the leader's pid, since `tgid == tid` until it `clone`s a thread): the reaper
-/// reclaims the group's shared address space once its **last** thread exits (see
-/// [`queue_if_last_orphan`]), regardless of whether the leader or a sibling is the last one out.
+/// reclaims the group's shared address space once its **last** thread exits, regardless of whether the
+/// leader or a sibling is the last one out. The last thread claims this and hands the free to its own
+/// off-CPU reclaim — see [`claim_last_thread_reaper`].
 pub fn mark_orphan(tgid: u64) {
     ORPHAN_TGIDS.lock().insert(tgid);
+}
+
+/// Called by the LAST thread of a group as it exits (from [`crate::user::terminate`], right after it
+/// drives the address-space live-thread count to 0 and **before** it switches off the shared cr3). If
+/// the group is an orphan (no launcher will free its address space), atomically claim it and register
+/// THIS thread's `tid` as the reaper, so the shared cr3 is queued for reclaim only from this thread's
+/// own off-CPU finished-slot reclaim — never from an earlier sibling's reclaim that merely observed the
+/// count reach 0. The atomic `ORPHAN_TGIDS` remove is the single authority (the last thread is uniquely
+/// determined, so this runs at most once per group). A no-op for non-orphan groups (freed synchronously
+/// by their launcher) and for kernel threads (tid 0).
+pub fn claim_last_thread_reaper(tgid: u64, tid: u64) {
+    if tgid != 0 && tid != 0 && ORPHAN_TGIDS.lock().remove(&tgid) {
+        REAPER_TIDS.lock().insert(tid);
+    }
 }
 
 /// Take the accumulated exited orphan processes as `(cr3, pid)` pairs awaiting reclamation.
@@ -294,9 +328,11 @@ pub fn take_dead_cr3s() -> Vec<(u64, u64)> {
 
 /// Put a `(cr3, pid)` the reaper could not free yet — a live sibling is still on the address space —
 /// back on the reclaim queue, so a later reap frees it once the last thread exits. Defensive: the
-/// scheduler only enqueues a cr3 once its group is fully dead ([`queue_if_last_orphan`]), so under the
-/// normal invariant this is never reached; re-queueing (rather than dropping) means a premature
-/// enqueue self-heals into a correct last-thread free instead of leaking the whole address space.
+/// scheduler enqueues a cr3 only from the LAST thread's own off-CPU reclaim ([`queue_if_reaper`]), by
+/// which point the live-thread count is already 0, so [`crate::user::reap_dead`] always frees on the
+/// first pass and this path is unreachable under the design. Re-queueing (rather than dropping) means
+/// that even a hypothetical premature enqueue self-heals into a correct last-thread free instead of
+/// leaking the whole address space.
 pub fn requeue_dead_cr3(cr3: u64, pid: u64) {
     DEAD_CR3S.lock().push((cr3, pid));
 }
@@ -341,21 +377,20 @@ pub fn init_current() {
     });
 }
 
-/// If a just-reclaimed finished slot was the **last** thread of an orphan thread group, queue that
-/// group's shared `cr3` for reclaim ([`crate::user::reap_dead`]) — exactly once, regardless of exit
-/// order. Orphan-ness is tracked per **thread group** (`tgid`), not per leader `tid`, and the gate is
-/// the address space's live-thread count reaching 0: so whichever thread exits LAST (leader-first or
-/// leader-last) is the one that queues the cr3. A group whose leader exits before a still-running
-/// sibling therefore still has its address space freed. The `contains` pre-filter keeps the common
-/// (non-orphan) reclaim off the `as_live_threads` lock; the atomic `remove` is the single-queue
-/// authority — only the core that removes the tgid pushes, so a shared cr3 is enqueued once and freed
-/// once (never double-freed, never freed while a sibling can still run on it).
-fn queue_if_last_orphan(cr3: u64, tgid: u64) {
-    if tgid != 0
-        && ORPHAN_TGIDS.lock().contains(&tgid)
-        && crate::process::as_live_threads(cr3) == 0
-        && ORPHAN_TGIDS.lock().remove(&tgid)
-    {
+/// If a just-reclaimed finished slot belongs to the thread that registered itself the last-out reaper
+/// of its orphan address space ([`claim_last_thread_reaper`]), queue that group's shared `cr3` for
+/// reclaim ([`crate::user::reap_dead`]) — exactly once. Only the group's LAST thread registers itself
+/// (uniquely, in [`crate::user::terminate`], after driving the live-thread count to 0), and this fires
+/// from THAT thread's own finished-slot reclaim, which runs only after it has switched off cr3 (a
+/// thread's own final `yield` skips its own slot, so a *later* reclaim on its core picks it up). So the
+/// shared cr3 is queued strictly after its last user is provably off-CPU — never from an earlier
+/// sibling's reclaim that merely observed the live count reach 0 (the bug this closes once Cornerstone 3
+/// runs a group's threads on several cores at once). The atomic `remove` is the single-queue authority
+/// (a still-finished reaper slot may be visited by several reclaims before it is recycled, so only the
+/// first queues); non-reaper slots — siblings, launcher-freed processes, kernel threads (tid 0) — are
+/// skipped for the price of a set lookup.
+fn queue_if_reaper(tid: u64, cr3: u64, tgid: u64) {
+    if tid != 0 && REAPER_TIDS.lock().remove(&tid) {
         DEAD_CR3S.lock().push((cr3, tgid));
     }
 }
@@ -371,7 +406,7 @@ fn install_slot(s: &mut Scheduler, slot: Slot) {
     let cur = s.current;
     for i in 0..s.slots.len() {
         if i != cur && s.slots[i].finished {
-            queue_if_last_orphan(s.slots[i].cr3, s.slots[i].tgid);
+            queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
             s.slots[i] = slot;
             return;
         }
@@ -934,14 +969,16 @@ pub fn yield_now() {
                 }
                 // Reclaim finished threads' stacks — never the current thread (it is running this
                 // code) nor the one we are about to switch to. A finished thread has already
-                // switched off the CPU, so a userspace thread's address space is now inactive; if
-                // it was an orphan (no launcher waiting to free it), hand its CR3 to the reaper.
-                // Runs on every yield, switch or not, so a finished orphan is reclaimed promptly
-                // even when the caller remains the only runnable thread.
+                // switched off the CPU, so a userspace thread's address space is now inactive. If
+                // the finished thread was the LAST out of an orphan group (it registered itself the
+                // reaper in `terminate`, after switching off its cr3), hand that shared CR3 to the
+                // reaper — this is the point at which the free is provably tied to the last thread
+                // being off-CPU. Runs on every yield, switch or not, so a finished reaper is picked
+                // up promptly even when the caller remains the only runnable thread.
                 for i in 0..n {
                     if i != cur && Some(i) != nxt && s.slots[i].finished {
                         s.slots[i]._stack = None;
-                        queue_if_last_orphan(s.slots[i].cr3, s.slots[i].tgid);
+                        queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
                     }
                 }
                 match nxt {

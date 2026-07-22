@@ -336,7 +336,10 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_CLOCK_GETTIME => sys_clock_gettime(pid, a0, a1),
         SYS_GETRANDOM => sys_getrandom(pid, a0, a1),
         SYS_PRLIMIT64 => 0,
-        SYS_EXIT | SYS_EXIT_GROUP => user::terminate(a0 & 0xFF),
+        // `exit` ends only THIS thread (teardown-if-last); `exit_group` ends the whole thread group
+        // (kill siblings, last one out does the process teardown) — musl's process exit.
+        SYS_EXIT => user::terminate(a0 & 0xFF),
+        SYS_EXIT_GROUP => user::terminate_group(a0 & 0xFF),
         other => {
             crate::serial_println!("linux: unimplemented syscall {other} (pid {pid})");
             (-ENOSYS) as u64

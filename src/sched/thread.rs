@@ -430,6 +430,83 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
     tid
 }
 
+/// Append a **thread** into an *existing* address space `cr3`, joining thread-group `tgid`: it gets
+/// a fresh `tid` (distinct from `tgid`), its own kernel stack/RSP0, and the given `fsbase` (the
+/// `CLONE_SETTLS` thread pointer) — but it **shares** `cr3` (the address space is NOT cloned). Its
+/// `user` is `None`: a clone thread always resumes through a `FORK_FRAMES` entry (returns-twice, like
+/// `fork`), which the caller must stash keyed by the returned `tid` **before** re-enabling interrupts
+/// (see [`crate::user::linux_clone`]) so the child cannot be scheduled with no frame to resume. This
+/// is the `CLONE_VM|CLONE_THREAD` counterpart to [`add_user_thread`] (which spawns a new group's
+/// leader with its own address space); it must NOT COW-clone anything. Returns the new `tid`.
+fn add_thread_in(s: &mut Scheduler, cr3: u64, tgid: u64, fsbase: u64) -> u64 {
+    let (rsp, stack) = new_stack(user_thread_entry);
+    let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
+    let vruntime = s.min_vruntime();
+    let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    install_slot(
+        s,
+        Slot {
+            rsp,
+            _stack: Some(stack),
+            finished: false,
+            blocked: false,
+            vruntime,
+            weight: DEFAULT_WEIGHT,
+            class: SchedClass::Fair,
+            cr3, // SHARED with the group — never cloned
+            kstack_top,
+            user: None, // resumes via its FORK_FRAMES entry, not a fresh program entry
+            tid,
+            tgid, // joins the creator's thread group
+            fsbase,
+        },
+    );
+    tid
+}
+
+/// Spawn a preemptible **thread** on the calling core into the existing address space `cr3`, joining
+/// thread-group `tgid` with a fresh `tid` and the `CLONE_SETTLS` `fsbase`. The caller stashes the
+/// child's resume frame in `FORK_FRAMES` keyed by the returned `tid`. Interrupts-off around the
+/// scheduler lock (the timer IRQ locks this same SCHED). See [`add_thread_in`].
+pub fn spawn_thread_in(cr3: u64, tgid: u64, fsbase: u64) -> u64 {
+    let tid = interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_mut()
+            .map_or(0, |s| add_thread_in(s, cr3, tgid, fsbase))
+    });
+    crate::apic::timer_rearm();
+    tid
+}
+
+/// Mark every **sibling** thread of group `tgid` (every userspace Slot with a matching `tgid`,
+/// except the caller) as finished, across all cores, returning their `tid`s. Used by `exit_group`
+/// to bring the whole thread group down: the caller then drops each returned thread's address-space
+/// refcount and clears its `clear_child_tid`, then exits itself as the last thread. A sibling
+/// currently *running* on another core is skipped (it can't be synchronously reaped without a
+/// cross-core kill — full signal/kill delivery is a later stage); it will exit on its own and, being
+/// the true last thread then, run the group teardown. A blocked or not-yet-started sibling is
+/// tombstoned here and its kernel stack reclaimed by its core's scheduler.
+pub fn kill_group_siblings(tgid: u64) -> alloc::vec::Vec<u64> {
+    let mut killed = alloc::vec::Vec::new();
+    interrupts::without_interrupts(|| {
+        let me = current_tid();
+        for sched_lock in SCHED.iter() {
+            if let Some(s) = sched_lock.lock().as_mut() {
+                let cur = s.current;
+                for i in 0..s.slots.len() {
+                    let sl = &s.slots[i];
+                    if i != cur && !sl.finished && sl.tid != 0 && sl.tid != me && sl.tgid == tgid {
+                        killed.push(sl.tid);
+                        s.slots[i].finished = true;
+                    }
+                }
+            }
+        }
+    });
+    killed
+}
+
 /// The **thread id** (`tid`) of the userspace thread currently running on this core (0 if the
 /// current thread is a kernel thread). This is the scheduler's own per-thread id — everything
 /// thread-scoped (block/reclaim, `FORK_FRAMES`/`resume_fork` keying, `gettid`) uses it. For a

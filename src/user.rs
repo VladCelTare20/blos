@@ -431,23 +431,82 @@ pub(crate) fn linux_fork(frame: &TrapFrame) -> u64 {
     })
 }
 
-/// Linux `clone(flags, child_stack, ptid, ctid, tls)`. musl implements `fork()` as
-/// `clone(SIGCHLD, 0)`, so a clone with no shared address space and no separate child stack *is* a
-/// fork — we route it there. A thread-creating clone (`CLONE_VM`, i.e. pthreads / a JS runtime)
-/// shares the address space and is deferred to the threading milestone (P7).
+/// Linux `clone(flags, child_stack, ptid, ctid, tls)`. Two shapes:
+///
+/// - **No `CLONE_VM`** — musl implements `fork()` as `clone(SIGCHLD, 0)`, a clone with a private
+///   (copy-on-write) address space: routed to [`linux_fork`] unchanged.
+/// - **`CLONE_VM`** (the pthread case — musl sends `0x3D0F00`) — a **thread**: it *shares* the
+///   caller's address space, fd table and thread group, running on its own `child_stack` with its
+///   own `tid` and `%fs` (`tls`, per `CLONE_SETTLS`). This is where two threads first run under one
+///   `cr3`. The child is built fork-shaped (a copy of the caller's frame with `rax = 0`, so it
+///   returns 0 from `clone`) but resumes on `child_stack` (musl primed it with the thread entry),
+///   and the address space is **not** cloned. `SETTID`/`CLEARTID` flags write the new tid / register
+///   the join word (all 4-byte `int`s). Returns the new `tid` to the parent.
 pub(crate) fn linux_clone(
     frame: &mut TrapFrame,
     flags: u64,
     child_stack: u64,
-    _ptid: u64,
-    _ctid: u64,
-    _tls: u64,
+    ptid: u64,
+    ctid: u64,
+    tls: u64,
 ) -> u64 {
-    const CLONE_VM: u64 = 0x100;
-    if flags & CLONE_VM != 0 || child_stack != 0 {
-        return (-crate::linux::ENOSYS) as u64;
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+    // A non-`CLONE_VM` clone is a fork (private, copy-on-write address space).
+    if flags & CLONE_VM == 0 {
+        return linux_fork(frame);
     }
-    linux_fork(frame)
+
+    // A thread needs its own stack: musl always passes one, and without it the child would run on the
+    // parent's stack and corrupt it.
+    if child_stack == 0 {
+        return (-crate::linux::EINVAL) as u64;
+    }
+
+    let cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
+    let tgid = crate::sched::thread::current_tgid();
+
+    // Fork-shaped child frame, but on its own stack: same registers/rip as the caller, `rax = 0`
+    // (the child's `clone` returns 0), `rsp = child_stack`. The address space is SHARED, not cloned.
+    let mut child = *frame;
+    child.rax = 0;
+    child.rsp = child_stack;
+
+    // One more live thread sharing this address space, so it outlives every sibling's exit and is
+    // freed only by the last thread out (§3.5).
+    crate::process::as_add_thread(cr3);
+
+    // Spawn the thread + stash its resume frame before it can run. Interrupts masked across both, so
+    // the child (queued on this core) cannot be scheduled — and hit `user_thread_entry` with no
+    // `FORK_FRAMES` entry to resume — until this syscall returns (mirrors `linux_fork`).
+    let tid = x86_64::instructions::interrupts::without_interrupts(|| {
+        let tid = crate::sched::thread::spawn_thread_in(cr3, tgid, tls);
+        FORK_FRAMES.lock().insert(tid, child);
+        tid
+    });
+
+    // SETTID / CLEARTID. A tid is a 32-bit `int`, so every write is exactly 4 bytes (an 8-byte write
+    // would clobber the adjacent word). All targets live in the shared address space, active now, so
+    // the validated user-write path resolves against the right CR3.
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        write_user(ptid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+        write_user(ctid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        // On the child's exit, write 0 to `*ctid` and (Cornerstone 4) `FUTEX_WAKE` it — how a joiner
+        // observes the thread's death.
+        crate::linux::set_thread_clear_child_tid(tid, ctid);
+    }
+
+    tid // the parent gets the new thread's tid
 }
 
 /// Encode an exit `code` as a Linux `wait`-status word and write it to `wstatus` (if non-null).
@@ -1535,7 +1594,12 @@ pub(crate) fn terminate(code: u64) -> ! {
     LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
     let tid = crate::sched::thread::current_tid();
     let pid = crate::sched::thread::current_tgid();
+    // Whether this exiting thread is the LAST of its group — the one that runs the whole-process
+    // teardown. A single-threaded process is trivially its own last thread (count 1 → 0). Determined
+    // by the per-address-space live-thread count below; assume last until a sibling proves otherwise.
+    let mut last_thread = true;
     if tid != 0 {
+        // --- PER-THREAD cleanup (ALWAYS runs, last thread or not) ---
         // `clear_child_tid` (set by `set_tid_address` / `CLONE_CHILD_CLEARTID`): write 0 to the
         // thread's tid word in user memory so a joiner sees the thread has died. This runs while the
         // exiting thread's address space is still active (we have not switched off it yet), so the
@@ -1550,19 +1614,24 @@ pub(crate) fn terminate(code: u64) -> ! {
             }
         }
         // Drop this thread from its address space's live-thread count. For a single-threaded process
-        // this goes 1 → 0, so the reap path frees the address space exactly as before; for a thread
-        // group the space survives until the last sibling exits (count reaches 0).
+        // this goes 1 → 0 (last thread); for a thread group the space survives until the last sibling
+        // exits (count reaches 0). A non-last thread's exit must NOT tear down the shared process
+        // state below (siblings still use the fd table / env / sockets / TLS / brk).
         let cr3 = x86_64::registers::control::Cr3::read()
             .0
             .start_address()
             .as_u64();
-        crate::process::as_thread_exiting(cr3);
+        last_thread = crate::process::as_thread_exiting(cr3) == 0;
     }
-    if pid != 0 {
-        // Reclaim the process's kernel-side resources: its open sockets, its TLS sessions, and
-        // its exit record. (Process-scoped — keyed by the thread group. Cornerstone 2 will gate this
-        // whole-process teardown on the *last* thread's exit; single-threaded, `tid == tgid`, so it
-        // is unchanged here.)
+    if pid != 0 && last_thread {
+        // --- WHOLE-PROCESS teardown (ONLY the last thread of the group) ---
+        // Reclaim the process's kernel-side resources shared by every thread of the group: its open
+        // sockets, TLS sessions, fd table, env/cwd, Linux brk/mmap/LINUX_PIDS, and its exit record.
+        // Gated on `last_thread` so a sibling's exit never frees these out from under a still-running
+        // thread. The shared address space itself is queued for reclaim by the scheduler when this
+        // (last) thread's finished slot is reaped — and the reap path frees it only at count 0
+        // ([`reap_dead`]), so a shared cr3 is freed exactly once, at last exit (no premature free, no
+        // double-free).
         crate::net::socket::close_owned_by(pid);
         crate::tls::session::close_owned_by(pid);
         crate::fd::exit_process(pid);
@@ -1571,6 +1640,39 @@ pub(crate) fn terminate(code: u64) -> ! {
         proc_set_exit(pid, code);
     }
     crate::sched::thread::exit();
+}
+
+/// Terminate the WHOLE thread group (`exit_group` / `_exit`): kill every sibling thread of the
+/// caller's `tgid`, then exit this thread as the group's last — so the whole-process teardown in
+/// [`terminate`] runs exactly once. This is musl's process exit (a program returning from `main`, or
+/// calling `exit()`, funnels here). A sibling still running on another core can't be synchronously
+/// reaped (full kill/signal delivery is a later stage); it is left to exit on its own and becomes the
+/// true last thread then. Never returns.
+pub(crate) fn terminate_group(code: u64) -> ! {
+    let tgid = crate::sched::thread::current_tgid();
+    if tgid != 0 {
+        let cr3 = x86_64::registers::control::Cr3::read()
+            .0
+            .start_address()
+            .as_u64();
+        // Tombstone the siblings, then account for each: clear its join word and drop the shared
+        // live-thread count, since a killed sibling never runs its own `terminate`.
+        for sib in crate::sched::thread::kill_group_siblings(tgid) {
+            if let Some(uaddr) = crate::linux::take_clear_child_tid(sib) {
+                if uaddr != 0 {
+                    write_user(uaddr, &0u32.to_le_bytes());
+                    // TODO(T4): futex_wake(uaddr, 1).
+                }
+            }
+            // A sibling killed before it was ever scheduled still holds its returns-twice resume
+            // frame; drop it so the (now unreachable) entry does not linger.
+            drop(take_fork_frame(sib));
+            crate::process::as_thread_exiting(cr3);
+        }
+    }
+    // Exit this thread; with the siblings accounted for it is (now) the last, so `terminate` runs the
+    // whole-process teardown.
+    terminate(code)
 }
 
 /// Kill the current userspace program because it faulted (a page fault taken in ring 3 — a W^X

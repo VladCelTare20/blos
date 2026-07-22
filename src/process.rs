@@ -546,6 +546,13 @@ pub struct Process {
     pub entry: u64,
     address_space: AddressSpace,
     stack_top: u64,
+    /// `Some(brk)` for a **Linux**-personality process: its Linux bookkeeping (`LINUX_PIDS`, `brk`,
+    /// mmap high-water, vfs) is registered at [`spawn`](Self::spawn) time under the *actual*
+    /// scheduler tid the leader runs as — NOT the `pid` field, which comes from a separate counter
+    /// and equals the scheduler tid only by single-threaded lockstep (a `CLONE_THREAD` child breaks
+    /// that lockstep). Keying by the real tid is what lets threads share one process identity. `None`
+    /// for a native process (no Linux bookkeeping).
+    linux_brk: Option<u64>,
 }
 
 impl Process {
@@ -574,13 +581,29 @@ impl Process {
     /// explicit [`AddressSpace::free`] once the process has exited — e.g. by
     /// [`crate::user::run_program`]).
     pub fn spawn(self) -> u64 {
-        crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top)
+        // Interrupts off across spawn + Linux marking so the leader (queued on this core) cannot be
+        // scheduled — and issue a syscall that finds itself unmarked (routed as native, not Linux) —
+        // before its Linux identity is registered under its real scheduler tid.
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let tid = crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top);
+            if let Some(brk) = self.linux_brk {
+                crate::linux::mark(tid, brk);
+            }
+            tid
+        })
     }
 
     /// Like [`Process::spawn`], but place the userspace thread on the core with APIC id
     /// `apic_id`, so processes run in parallel across cores. Returns its process id.
     pub fn spawn_on(self, apic_id: u8) -> u64 {
-        crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top)
+        let tid =
+            crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top);
+        // A Linux process placed on another core registers its Linux identity under its real tid.
+        // (Native processes — the only current `spawn_on` users — have `linux_brk == None`.)
+        if let Some(brk) = self.linux_brk {
+            crate::linux::mark(tid, brk);
+        }
+        tid
     }
 
     /// Load an ELF into a fresh, isolated address space, with no command-line arguments (`argc`
@@ -609,6 +632,7 @@ impl Process {
             address_space,
             entry,
             stack_top,
+            linux_brk: None,
         })
     }
 
@@ -627,13 +651,17 @@ impl Process {
         let (UserImage { entry, stack_top }, brk) = address_space.with_mapper(|mapper| {
             crate::linux::load(elf, mapper, fa, phys_offset, argv, envp, path)
         })?;
+        // NB: the Linux bookkeeping (`LINUX_PIDS`/`brk`/mmap/vfs) is registered at `spawn` time,
+        // under the *actual* scheduler tid the leader runs as — see `linux_brk` on `Process` and
+        // `spawn`. Marking here (under this separately-minted `pid`) would only match the runtime
+        // tid by single-threaded lockstep, which a `CLONE_THREAD` child breaks.
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-        crate::linux::mark(pid, brk);
         Some(Process {
             pid,
             address_space,
             entry,
             stack_top,
+            linux_brk: Some(brk),
         })
     }
 

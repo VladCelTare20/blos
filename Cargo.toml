@@ -377,6 +377,10 @@ name = "tgid"
 harness = false
 
 [[test]]
+name = "thread_clone"
+harness = false
+
+[[test]]
 name = "tls"
 harness = false
 

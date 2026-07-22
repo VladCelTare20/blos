@@ -522,8 +522,10 @@ fn reclaim_finished_in(s: &mut Scheduler, releasing: usize) {
 pub fn reclaim_finished() {
     interrupts::without_interrupts(|| {
         let core = apic::local::id() as usize;
-        let releasing = RELEASING[core].load(Ordering::Acquire);
         if let Some(s) = this_sched().lock().as_mut() {
+            // Read the mid-save marker UNDER the SCHED lock (same lock the switch publishes it under)
+            // so `(s.current, RELEASING)` is one atomic snapshot; matches `move_thread`'s idiom.
+            let releasing = RELEASING[core].load(Ordering::Acquire);
             reclaim_finished_in(s, releasing);
         }
     });
@@ -539,8 +541,12 @@ pub fn reclaim_finished() {
 pub fn reclaim_finished_all() {
     interrupts::without_interrupts(|| {
         for (core, sched_lock) in SCHED.iter().enumerate() {
-            let releasing = RELEASING[core].load(Ordering::Acquire);
             if let Some(s) = sched_lock.lock().as_mut() {
+                // Read the mid-save marker UNDER this core's SCHED lock (the same lock the switch
+                // publishes it under) so `(s.current, RELEASING)` is one atomic snapshot — a
+                // cross-core reclaimer never sees the outgoing slot as a finished, non-current gap
+                // with a stale `NO_SLOT` marker. Same idiom as `move_thread`.
+                let releasing = RELEASING[core].load(Ordering::Acquire);
                 reclaim_finished_in(s, releasing);
             }
         }
@@ -558,13 +564,18 @@ pub fn reclaim_finished_all() {
 /// A recyclable slot must be finished AND provably off-CPU: never the current thread, and never the
 /// slot mid-context-save on this core (`releasing`, the target core's [`RELEASING`] marker). The
 /// context switch publishes that marker *under the SCHED lock*, at the same commit point as
-/// `s.current`, then drops the lock and runs FXSAVE/CR3/`switch()`; so a finished-but-still-releasing
-/// slot's kernel stack is still executing that switch — recycling it (this is a **cross-core** call:
-/// [`spawn_user_on`]/[`spawn_on`]/[`spawn_thread_on`]) would drop that live stack `Box` out from under
-/// the running switch (use-after-free). Because the marker is set before the lock is dropped, a
-/// cross-core reclaimer that takes the lock either sees the slot still `current` or already
-/// `releasing` — never a finished slot with a stale `NO_SLOT` marker. This is the same off-CPU
-/// invariant [`reclaim_finished_in`]/[`move_thread`] enforce; we skip identically.
+/// `s.current = nxt`, then drops the lock and runs FXSAVE/CR3/`switch()`; so a finished-but-still-
+/// releasing slot's kernel stack is still executing that switch — recycling it (this is a
+/// **cross-core** call: [`spawn_user_on`]/[`spawn_on`]/[`spawn_thread_on`]) would drop that live
+/// stack `Box` out from under the running switch (use-after-free). Correctness holds because BOTH
+/// sides touch the marker under the *same per-core SCHED lock*: the switch STORES it under the lock,
+/// and every consumer (this call's `s.current`/`releasing`, and [`reclaim_finished_in`]) LOADS it
+/// under the lock, in the same critical section that reads `s.current`. So `(s.current, RELEASING)`
+/// is one atomic snapshot: a consumer that observes `s.current == nxt` necessarily also observes
+/// `RELEASING == cur` (both written under the lock it now holds) — the outgoing slot is always seen
+/// as `current` OR `releasing`, never a finished, non-current gap with a stale `NO_SLOT` marker.
+/// This is the same off-CPU invariant [`reclaim_finished_in`]/[`move_thread`] enforce; we skip
+/// identically.
 fn install_slot(s: &mut Scheduler, slot: Slot, releasing: usize) {
     let cur = s.current;
     for i in 0..s.slots.len() {
@@ -760,11 +771,13 @@ pub fn spawn_thread_on(
         // Stash the returns-twice resume frame BEFORE the slot becomes runnable (see the doc above).
         // Runs outside the SCHED lock (FORK_FRAMES is a distinct lock), still interrupts-off.
         stash(tid);
-        // Read the target core's mid-context-save marker so we never recycle a slot whose kernel
-        // stack is still executing `switch()` (the cross-core UAF this exclusion closes); same
-        // invariant as `reclaim_finished_in`/`move_thread`.
-        let releasing = RELEASING[target as usize].load(Ordering::Acquire);
         if let Some(s) = SCHED[target as usize].lock().as_mut() {
+            // Read the target core's mid-context-save marker UNDER its SCHED lock — the same lock the
+            // switch publishes it under, at the same commit point as `s.current` — so `(s.current,
+            // RELEASING)` is one atomic snapshot and we never recycle a slot whose kernel stack is
+            // still executing `switch()` (the cross-core UAF this exclusion closes); same idiom as
+            // `move_thread`/`reclaim_finished_in`.
+            let releasing = RELEASING[target as usize].load(Ordering::Acquire);
             install_slot(s, slot, releasing);
         }
         (target, tid)
@@ -940,11 +953,13 @@ pub fn unblock((apic_id, slot): (u8, usize)) {
 pub fn spawn_user(cr3: u64, entry: u64, user_stack: u64) -> u64 {
     // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`).
     let pid = interrupts::without_interrupts(|| {
-        let releasing = RELEASING[apic::local::id() as usize].load(Ordering::Acquire);
-        this_sched()
-            .lock()
-            .as_mut()
-            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack, releasing))
+        let core = apic::local::id() as usize;
+        this_sched().lock().as_mut().map_or(0, |s| {
+            // Read the mid-save marker UNDER the SCHED lock so `(s.current, RELEASING)` is one
+            // atomic snapshot; matches `move_thread`'s idiom.
+            let releasing = RELEASING[core].load(Ordering::Acquire);
+            add_user_thread(s, cr3, entry, user_stack, releasing)
+        })
     });
     crate::apic::timer_rearm();
     pid
@@ -984,9 +999,12 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     // Interrupts off: the timer IRQ locks this same SCHED, so a tick landing mid-critical-
     // section would re-enter `yield_now` and self-deadlock the non-reentrant mutex.
     interrupts::without_interrupts(|| {
-        let releasing = RELEASING[apic::local::id() as usize].load(Ordering::Acquire);
+        let core = apic::local::id() as usize;
         let mut guard = this_sched().lock();
         if let Some(s) = guard.as_mut() {
+            // Read the mid-save marker UNDER the SCHED lock so `(s.current, RELEASING)` is one
+            // atomic snapshot; matches `move_thread`'s idiom.
+            let releasing = RELEASING[core].load(Ordering::Acquire);
             add_thread(s, entry, weight, class, releasing);
         }
     });
@@ -1000,11 +1018,13 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
 /// next tick / idle check.
 pub fn spawn_user_on(apic_id: u8, cr3: u64, entry: u64, user_stack: u64) -> u64 {
     let pid = interrupts::without_interrupts(|| {
-        let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
-        SCHED[apic_id as usize]
-            .lock()
-            .as_mut()
-            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack, releasing))
+        SCHED[apic_id as usize].lock().as_mut().map_or(0, |s| {
+            // Read the target core's mid-save marker UNDER its SCHED lock — the same lock the switch
+            // publishes it under — so `(s.current, RELEASING)` is one atomic snapshot and this
+            // cross-core spawn never recycles a slot still executing `switch()`; matches `move_thread`.
+            let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
+            add_user_thread(s, cr3, entry, user_stack, releasing)
+        })
     });
     // Wake the target so it runs the new thread and re-arms its own (possibly tickless) timer.
     if apic_id as u32 != apic::local::id() {
@@ -1020,9 +1040,12 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     // Interrupts off so that if `apic_id` is the calling core, its own timer IRQ can't
     // re-enter `yield_now` while we hold the lock (harmless for a remote core).
     interrupts::without_interrupts(|| {
-        let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
         let mut guard = SCHED[apic_id as usize].lock();
         if let Some(s) = guard.as_mut() {
+            // Read the target core's mid-save marker UNDER its SCHED lock — the same lock the switch
+            // publishes it under — so `(s.current, RELEASING)` is one atomic snapshot and this
+            // cross-core spawn never recycles a slot still executing `switch()`; matches `move_thread`.
+            let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
             add_thread(s, entry, DEFAULT_WEIGHT, SchedClass::Fair, releasing);
         }
     });

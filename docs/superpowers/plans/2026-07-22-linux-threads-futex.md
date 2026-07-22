@@ -97,25 +97,27 @@ Handle the SETTID/CLEARTID flags via the validated user-write path. Keep the non
 
 ---
 
-### Task 3: Per-address-space `mm` lock (concurrency safety) — REVIEWED HARDEST
+### Task 3: Multi-core threads + per-address-space `mm` lock (concurrency safety) — REVIEWED HARDEST
 
-Now that two threads run concurrently under one cr3, protect the single-threaded mm layer.
+**Two joined pieces (T2 revealed why both are needed here):** T2's threads are **core-pinned** to the leader's core (`spawn_thread_in` uses `this_sched`, and userspace threads never migrate), so with non-preemptible (IF=0) syscalls, two threads of one process never actually run concurrently — no true parallelism, and the mm races (and T2's FIX-2 AS-free-off-CPU window) can't yet manifest or be tested. Node/libuv/V8 need **real parallelism**, so this cornerstone (a) places a process's clone-threads on **different cores**, then (b) adds the per-AS `mm` lock that real cross-core concurrency now requires.
 
-**Files:** `src/process.rs` (`mm` lock on the AS; `cow_fault`/`user_range_mapped` under it), `src/memory.rs` (`with_active_mapper` sites), `src/linux/mod.rs` (`sys_mmap`/`sys_brk`/`sys_mprotect` under the lock; tgid-keyed brk/mmap already from T1). Test: `tests/thread_mm.rs` + a fixture `tests/fixtures/thread_mm` (threads that concurrently mmap/touch/brk, placed on multiple cores).
+**Files:** `src/sched/thread.rs` (`spawn_thread_in` multi-core placement), `src/process.rs` (`mm` lock on the AS; `cow_fault`/`user_range_mapped` under it), `src/memory.rs` (`with_active_mapper` sites), `src/linux/mod.rs` (`sys_mmap`/`sys_brk`/`sys_mprotect` under the lock; tgid-keyed brk/mmap already from T1). Test: `tests/thread_mm.rs` + a fixture `tests/fixtures/thread_mm`.
 
 **Interfaces:**
-- Consumes: T1 (tgid), T2 (threads).
-- Produces: a per-AS `mm` lock (keyed by tgid/cr3) held around all page-table reads/mutations for that process; concurrent threads serialize instead of racing.
+- Consumes: T1 (tgid, AS refcount), T2 (clone-threads, REAPER free-ordering).
+- Produces: clone-threads scheduled across cores (real parallelism); a per-AS `mm` lock (keyed by tgid/cr3) held around all page-table reads/mutations for that process; concurrent threads serialize instead of racing.
 
-- [ ] **Step 1: Failing/racing test.** `tests/fixtures/thread_mm` = a static-musl program spawning K threads (K≥3) that each loop doing anonymous `mmap`s + writing every page + touching `brk`, concurrently; main joins + verifies each region holds its thread's sentinel. `tests/thread_mm.rs` runs it AND places threads across cores (a variant like `user_smp`, so real cross-core concurrency). Run first WITHOUT the lock → expect intermittent corruption/fault (demonstrate the race is real; if it's flaky, note it), which the lock fixes.
+- [ ] **Step 1: Enable multi-core thread placement.** Change `spawn_thread_in` (T2) to place a new clone-thread on a chosen core — least-loaded or round-robin across online cores (reuse the `spawn_user_on`/`spawn_thread_balanced` placement machinery), NOT always `this_sched`. Verify a process's threads actually run on **different physical cores** (a `SYS_GETCPU`-style check, like `user_smp`). This makes true parallelism real. **Watch the per-core RSP0 / TSS constraint** (a user thread's kernel stack/RSP0 lives in one core's TSS — placing at spawn is fine, like `spawn_user_on`; do not introduce migration).
 
-- [ ] **Step 2: Introduce the per-AS `mm` lock.** Add a lock owned per thread-group/address-space (e.g. a `Mutex` in a `tgid → MmState` map, or embedded in the AS owner). Hold it around: `sys_mmap`/`sys_munmap`/`sys_mprotect`/`sys_brk` (`linux/mod.rs`), and the syscall-driven `user_range_mapped`/`copy_to_user` page-table walks + `cow_fault` (`process.rs`). Follow the SCHED/PROC_TABLE interrupt discipline (mask where a mid-critical-section preemption could self-deadlock); NEVER hold across a block/frame-alloc-wait — structure so the lock covers only the table read/mutate. Re-confirm `BRK`/`MMAP_NEXT` are tgid-keyed (from T1) and mutated only under the lock.
+- [ ] **Step 2: Failing/racing test.** `tests/fixtures/thread_mm` = a static-musl program (or raw-clone, since futex/join is Cornerstone 4 — use a spin/atomic barrier, not pthread_join) spawning K≥3 threads that each loop doing anonymous `mmap`s + writing every page + touching `brk`, concurrently; a shared verifier checks each region holds its thread's sentinel. `tests/thread_mm.rs` runs it with the threads on **different cores** (from Step 1). Run first WITHOUT the mm lock → expect intermittent corruption/fault (real cross-core race — note if flaky), which the lock fixes. This test also now genuinely exercises T2's FIX-2 (concurrent last-thread teardown vs. sibling reclaim on another core).
 
-- [ ] **Step 3: cow_fault under the lock.** The page-fault handler's `cow_fault` (`process.rs:180`) takes the faulting thread's mm lock before walking/mutating; a concurrent sibling fault on another core serializes. Verify no deadlock (a fault while the same thread holds the lock elsewhere must not occur — audit the paths).
+- [ ] **Step 3: Introduce the per-AS `mm` lock.** Add a lock owned per thread-group/address-space (e.g. a `Mutex` in a `tgid → MmState` map, or embedded in the AS owner). Hold it around: `sys_mmap`/`sys_munmap`/`sys_mprotect`/`sys_brk` (`linux/mod.rs`), and the syscall-driven `user_range_mapped`/`copy_to_user` page-table walks + `cow_fault` (`process.rs`). Follow the SCHED/PROC_TABLE interrupt discipline (mask where a mid-critical-section preemption could self-deadlock); NEVER hold across a block/frame-alloc-wait — structure so the lock covers only the table read/mutate. Re-confirm `BRK`/`MMAP_NEXT` are tgid-keyed (from T1) and mutated only under the lock.
 
-- [ ] **Step 4: Green (race gone) + heavy verification.** `cargo test --test thread_mm` PASS repeatably (run several times to catch races). No-regression: `for t in fork reclaim wx aslr user_smp process; do …; done` green. Full `just check`.
+- [ ] **Step 4: cow_fault under the lock.** The page-fault handler's `cow_fault` (`process.rs:180`) takes the faulting thread's mm lock before walking/mutating; a concurrent sibling fault on another core serializes. Verify no deadlock (a fault while the same thread holds the lock must not occur — audit; the lock must not be held across the frame-alloc that a fault may trigger).
 
-- [ ] **Step 5: Commit.** `feat(mm): per-address-space mm lock (thread-safe page tables for CLONE_VM threads)`.
+- [ ] **Step 5: Green (race gone) + heavy verification.** `cargo test --test thread_mm` PASS **repeatably** (run several times to catch races). Confirm T2's FIX-2 holds under real multi-core (no premature-free UAF under concurrent teardown — the `thread_reclaim_order` + `thread_mm` combination now exercises it). No-regression: `for t in fork reclaim wx aslr user_smp process thread_clone thread_reclaim_order; do …; done` green. Full `just check`.
+
+- [ ] **Step 6: Commit.** `feat(mm): multi-core threads + per-address-space mm lock (thread-safe page tables)`.
 
 ---
 

@@ -34,6 +34,16 @@ lazy_static! {
         idt.non_maskable_interrupt.set_handler_fn(nmi_handler);
         idt.general_protection_fault
             .set_handler_fn(general_protection_fault_handler);
+        // CPU exceptions a ring-3 program can raise directly. Each handler kills only the offending
+        // process on a ring-3 fault and panics on a ring-0 fault (a genuine kernel bug); without an
+        // IDT entry a userspace `div`-by-0 / bad opcode would take the whole kernel down. #XM (SIMD
+        // FP) became deliverable once `enable_sse` set CR4.OSXMMEXCPT.
+        idt.divide_error.set_handler_fn(divide_error_handler); // #DE (vector 0)
+        idt.invalid_opcode.set_handler_fn(invalid_opcode_handler); // #UD (vector 6)
+        idt.device_not_available
+            .set_handler_fn(device_not_available_handler); // #NM (vector 7)
+        idt.simd_floating_point
+            .set_handler_fn(simd_floating_point_handler); // #XM (vector 19)
         idt.page_fault.set_handler_fn(page_fault_handler);
         // SAFETY: DOUBLE_FAULT_IST_INDEX is the valid IST slot set up by gdt::init().
         unsafe {
@@ -83,14 +93,63 @@ extern "x86-interrupt" fn double_fault_handler(
     panic!("EXCEPTION: DOUBLE FAULT\n{:#?}", stack_frame);
 }
 
+/// Whether the CPU exception in `stack_frame` was taken while running in ring 3 (userspace). The
+/// saved code-segment selector's RPL is 3 for a user fault and 0 for a kernel fault — the same
+/// user-vs-kernel split the page-fault handler makes via the error code's `USER_MODE` bit. A ring-3
+/// CPU exception is a userspace bug (kill the process); a ring-0 one is a kernel bug (panic).
+fn from_ring3(stack_frame: &InterruptStackFrame) -> bool {
+    stack_frame.code_segment.rpl() == x86_64::PrivilegeLevel::Ring3
+}
+
+/// Shared body for a no-error-code CPU exception (`#DE`/`#UD`/`#NM`/`#XM`): a ring-3 fault kills only
+/// the offending process (via [`crate::user::on_user_fault`], which never returns); a ring-0 fault is
+/// a genuine kernel bug → panic. `name` labels both paths.
+fn cpu_exception(name: &str, stack_frame: InterruptStackFrame) -> ! {
+    if from_ring3(&stack_frame) {
+        crate::serial_println!(
+            "USER FAULT: {} rip={:#x}",
+            name,
+            stack_frame.instruction_pointer.as_u64()
+        );
+        crate::user::on_user_fault();
+    }
+    panic!("EXCEPTION: {}\n{:#?}", name, stack_frame);
+}
+
 extern "x86-interrupt" fn general_protection_fault_handler(
     stack_frame: InterruptStackFrame,
     error_code: u64,
 ) {
+    // A #GP from ring 3 (a userspace bug: bad segment, non-canonical address, privileged insn, …)
+    // kills that process rather than the kernel; a #GP from ring 0 is a real kernel bug → panic.
+    if from_ring3(&stack_frame) {
+        crate::serial_println!(
+            "USER FAULT: #GP (code {:#x}) rip={:#x}",
+            error_code,
+            stack_frame.instruction_pointer.as_u64()
+        );
+        crate::user::on_user_fault();
+    }
     panic!(
         "EXCEPTION: GENERAL PROTECTION FAULT (code {:#x})\n{:#?}",
         error_code, stack_frame
     );
+}
+
+extern "x86-interrupt" fn divide_error_handler(stack_frame: InterruptStackFrame) {
+    cpu_exception("#DE (divide error)", stack_frame)
+}
+
+extern "x86-interrupt" fn invalid_opcode_handler(stack_frame: InterruptStackFrame) {
+    cpu_exception("#UD (invalid opcode)", stack_frame)
+}
+
+extern "x86-interrupt" fn device_not_available_handler(stack_frame: InterruptStackFrame) {
+    cpu_exception("#NM (device not available)", stack_frame)
+}
+
+extern "x86-interrupt" fn simd_floating_point_handler(stack_frame: InterruptStackFrame) {
+    cpu_exception("#XM (SIMD floating-point)", stack_frame)
 }
 
 extern "x86-interrupt" fn page_fault_handler(

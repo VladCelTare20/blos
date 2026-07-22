@@ -1749,11 +1749,16 @@ pub(crate) fn terminate_group(code: u64) -> ! {
     terminate(code)
 }
 
-/// Kill the current userspace program because it faulted (a page fault taken in ring 3 — a W^X
-/// violation, a wild pointer, …). Called from the page-fault handler; the process dies with
-/// [`FAULT_EXIT_CODE`] instead of taking the kernel down with it. Never returns.
+/// Kill the current userspace program because it faulted in ring 3 — a page fault (W^X violation,
+/// wild pointer, …) or a CPU exception (`#GP`/`#DE`/`#UD`/`#NM`/`#XM`; see [`crate::interrupts`]).
+/// Called from the exception handlers; the process dies with [`FAULT_EXIT_CODE`] instead of taking
+/// the kernel down with it. Routes through [`terminate_group`], not the per-thread [`terminate`]: an
+/// unhandled fatal fault in one thread kills the WHOLE thread group (as Linux delivers a fatal
+/// unhandled signal group-wide), so siblings never keep running on the now-inconsistent shared state
+/// of a crashed process. For a single-threaded process `terminate_group` == `terminate` (no siblings
+/// to kill), so this is a no-op change there. Never returns.
 pub fn on_user_fault() -> ! {
-    terminate(FAULT_EXIT_CODE)
+    terminate_group(FAULT_EXIT_CODE)
 }
 
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
@@ -2526,6 +2531,21 @@ pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
     let msg_addr = vaddr + code.len() as u64; // message sits right after the code
     code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
     code.extend_from_slice(msg);
+    wrap_elf(vaddr, &code, None)
+}
+
+/// A program that executes `ud2` (an always-invalid opcode) from ring 3 — a `#UD` CPU exception,
+/// pushed with no error code. With no `#UD` IDT entry a userspace `ud2` would take the whole kernel
+/// down; with the ring-3 guard in place the exception is recognized as a userspace fault and the
+/// process is killed with [`FAULT_EXIT_CODE`] while the kernel keeps running. If the (impossible)
+/// `ud2` ever fell through, the program exits 0, so a broken guard surfaces as a wrong exit code
+/// rather than a hang.
+pub fn demo_fault_ud(vaddr: u64) -> Vec<u8> {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x0F, 0x0B]); // ud2 → #UD (invalid opcode), no error code
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT); // only reached if ud2 did NOT fault
+    emit_movabs(&mut code, MOV_RDI, 0);
+    code.extend_from_slice(&INT80);
     wrap_elf(vaddr, &code, None)
 }
 

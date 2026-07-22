@@ -557,11 +557,14 @@ pub fn reclaim_finished_all() {
 ///
 /// A recyclable slot must be finished AND provably off-CPU: never the current thread, and never the
 /// slot mid-context-save on this core (`releasing`, the target core's [`RELEASING`] marker). The
-/// context switch drops the SCHED lock before it stores that marker and runs `switch()`, so a
-/// finished-but-still-releasing slot's kernel stack is still executing `switch()`; recycling it —
-/// this is a **cross-core** call ([`spawn_user_on`]/[`spawn_on`]/[`spawn_thread_on`]) — would drop
-/// that live stack `Box` out from under the running switch (use-after-free). This is the same
-/// off-CPU invariant [`reclaim_finished_in`]/[`move_thread`] enforce; we skip identically.
+/// context switch publishes that marker *under the SCHED lock*, at the same commit point as
+/// `s.current`, then drops the lock and runs FXSAVE/CR3/`switch()`; so a finished-but-still-releasing
+/// slot's kernel stack is still executing that switch — recycling it (this is a **cross-core** call:
+/// [`spawn_user_on`]/[`spawn_on`]/[`spawn_thread_on`]) would drop that live stack `Box` out from under
+/// the running switch (use-after-free). Because the marker is set before the lock is dropped, a
+/// cross-core reclaimer that takes the lock either sees the slot still `current` or already
+/// `releasing` — never a finished slot with a stale `NO_SLOT` marker. This is the same off-CPU
+/// invariant [`reclaim_finished_in`]/[`move_thread`] enforce; we skip identically.
 fn install_slot(s: &mut Scheduler, slot: Slot, releasing: usize) {
     let cur = s.current;
     for i in 0..s.slots.len() {
@@ -1247,6 +1250,18 @@ pub fn yield_now() {
                 match nxt {
                     Some(nxt) if nxt != cur => {
                         s.current = nxt;
+                        // Publish the OUTGOING slot's mid-save marker HERE — under the SCHED lock, at
+                        // the same commit point as `s.current = nxt` — so a migrator on another core
+                        // won't touch it, and (critically) no cross-core reclaimer (`install_slot` /
+                        // `reclaim_finished_in`, e.g. `reap_dead`'s bounded-wait loop) can ever observe
+                        // this slot as `finished && i != current && RELEASING == NO_SLOT` during the
+                        // unlocked FXSAVE/CR3/FXRSTOR/`switch()` window below and recycle it out from
+                        // under the running switch (freeing its live kernel-stack/FPU `Box`, or the
+                        // last-thread reaper's still-active page tables). Interrupts are disabled here,
+                        // so this core id is stable across the whole switch; the thread we switch *to*
+                        // clears the marker (`blos_thread_bootstrap` for a fresh thread, or the resume
+                        // point just past `switch()` below).
+                        RELEASING[apic::local::id() as usize].store(cur, Ordering::Release);
                         // Stable heap pointers to each thread's FPU save area (the `Box` outlives any
                         // `slots` realloc, so these stay valid across the unlocked switch below), plus
                         // whether the OUTGOING thread is a user thread — kernel threads are soft-float,
@@ -1258,7 +1273,6 @@ pub fn yield_now() {
                         Some((
                             &mut s.slots[cur].rsp as *mut u64,
                             s.slots[nxt].rsp,
-                            cur,
                             s.slots[nxt].cr3,
                             s.slots[nxt].kstack_top,
                             s.slots[nxt].fsbase,
@@ -1275,17 +1289,8 @@ pub fn yield_now() {
         }
     };
 
-    if let Some((
-        prev,
-        next,
-        cur,
-        next_cr3,
-        next_kstack,
-        next_fsbase,
-        cur_fpu,
-        next_fpu,
-        cur_is_user,
-    )) = choice
+    if let Some((prev, next, next_cr3, next_kstack, next_fsbase, cur_fpu, next_fpu, cur_is_user)) =
+        choice
     {
         let core = apic::local::id() as usize;
         SWITCHES[core].fetch_add(1, Ordering::Relaxed);
@@ -1331,11 +1336,11 @@ pub fn yield_now() {
             // FXSAVE image (its own or the default template); SSE is enabled on this core.
             unsafe { fxrstor(next_fpu) };
         }
-        // Mark the outgoing slot as mid-save so a migrator on another core won't touch it
-        // until its context is fully saved. The thread we switch *to* clears the marker.
-        RELEASING[core].store(cur, Ordering::Release);
+        // The outgoing slot's mid-save marker was already published under the SCHED lock at the
+        // commit point (`s.current = nxt`), so this entire FXSAVE/CR3/FXRSTOR/`switch()` window ran
+        // with the slot fenced against cross-core reclaim. The thread we switch *to* clears it.
         // SAFETY: `prev` is written before we run `next` (so before any realloc from a
-        // spawn on the resumed thread); slots are push-only so `cur`/`next` stay valid.
+        // spawn on the resumed thread); slots are push-only so the saved indices stay valid.
         unsafe { switch(prev, next) };
         // Resumed as some other thread; the predecessor we were switched away from has now
         // been fully saved, so release its slot for migration (mirrors the fresh-thread

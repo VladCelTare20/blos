@@ -389,6 +389,10 @@ name = "thread_mm"
 harness = false
 
 [[test]]
+name = "futex"
+harness = false
+
+[[test]]
 name = "tls"
 harness = false
 

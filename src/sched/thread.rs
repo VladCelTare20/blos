@@ -809,6 +809,19 @@ pub fn block_current() -> (u8, usize) {
     })
 }
 
+/// The scheduling handle `(core, slot)` of the calling thread **without** blocking it — for a waiter
+/// that must stay runnable yet still be wakeable by [`unblock`]. Unlike [`block_current`] it does not
+/// set the blocked flag, so the scheduler keeps picking the thread (it can poll its own condition,
+/// e.g. a *timed* futex wait re-checking its deadline). A userspace thread never migrates, so the
+/// handle stays valid for as long as the thread runs.
+pub fn current_handle() -> (u8, usize) {
+    interrupts::without_interrupts(|| {
+        let apic = apic::local::id() as u8;
+        let slot = this_sched().lock().as_ref().map_or(0, |s| s.current);
+        (apic, slot)
+    })
+}
+
 /// Wake a thread blocked via [`block_current`], by the handle it returned: clear its blocked flag
 /// and poke its core so the now-runnable thread is scheduled. Safe to call even if the thread has
 /// already woken — a spurious wake just makes it re-check its condition. (A blocked thread never

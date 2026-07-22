@@ -40,6 +40,7 @@ const SYS_EXIT: u64 = 60;
 const SYS_GETTID: u64 = 186;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_SIGALTSTACK: u64 = 131;
@@ -116,14 +117,17 @@ const ARCH_SET_GS: u64 = 0x1001;
 
 pub(crate) const EPERM: i64 = 1;
 pub(crate) const ENOENT: i64 = 2;
-pub(crate) const ENOEXEC: i64 = 8;
 pub(crate) const ECHILD: i64 = 10;
+pub(crate) const EAGAIN: i64 = 11;
+pub(crate) const ENOEXEC: i64 = 8;
 pub(crate) const EFAULT: i64 = 14;
 pub(crate) const ENOMEM: i64 = 12;
 pub(crate) const ENOSYS: i64 = 38;
 pub(crate) const EINVAL: i64 = 22;
 pub(crate) const ENOTTY: i64 = 25;
+pub(crate) const ETIMEDOUT: i64 = 110;
 
+pub(crate) mod futex;
 mod vfs;
 
 /// Per-pid "this process runs the Linux ABI" flag, gated by a global atomic so the native syscall
@@ -243,7 +247,6 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
     let (a0, a1, a2, a3, a4, a5) = (
         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
     );
-    let _ = a5;
     let ret = match nr {
         // --- process / thread / exec / wait: need the full frame ---
         SYS_FORK | SYS_VFORK => crate::user::linux_fork(frame),
@@ -320,6 +323,9 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
             tid
         }
         SYS_SET_ROBUST_LIST => 0,
+        // `futex` — the kernel wait-queue that backs musl's mutex/condvar/`pthread_join`. `a0`=uaddr,
+        // `a1`=op(+flags), `a2`=val/count, `a3`=`timespec*` (WAIT forms), `a5`=bitset (BITSET forms).
+        SYS_FUTEX => futex::futex_op(a0, a1, a2, a3, a5),
         SYS_RSEQ => (-ENOSYS) as u64,
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0, // no signals yet (P3)
         SYS_IOCTL => sys_ioctl(pid, a0, a1, a2),

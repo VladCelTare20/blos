@@ -1668,8 +1668,9 @@ pub(crate) fn terminate(code: u64) -> ! {
                 // The tid word is a 32-bit `int` (musl's `pthread.tid`, and what the futex/join wait
                 // on), so write exactly 4 bytes — an 8-byte write would clobber the adjacent word.
                 write_user(uaddr, &0u32.to_le_bytes());
-                // TODO(T4): futex_wake(uaddr, 1) — Cornerstone 4 wakes any `pthread_join` blocked on
-                // this tid word. Until the futex wait-queue exists there is nothing to wake.
+                // Wake any `pthread_join` (or other) waiter futex-parked on this thread's tid word:
+                // musl joins by `FUTEX_WAIT`ing on the joinee's tid until it reads 0 (just written).
+                crate::linux::futex::futex_wake(uaddr, 1, 0xFFFF_FFFF);
             }
         }
         // Drop this thread from its address space's live-thread count. For a single-threaded process
@@ -1733,7 +1734,8 @@ pub(crate) fn terminate_group(code: u64) -> ! {
             if let Some(uaddr) = crate::linux::take_clear_child_tid(sib) {
                 if uaddr != 0 {
                     write_user(uaddr, &0u32.to_le_bytes());
-                    // TODO(T4): futex_wake(uaddr, 1).
+                    // Wake a `pthread_join` parked on this (killed) sibling's tid word (see above).
+                    crate::linux::futex::futex_wake(uaddr, 1, 0xFFFF_FFFF);
                 }
             }
             // A sibling killed before it was ever scheduled still holds its returns-twice resume

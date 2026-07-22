@@ -30,5 +30,8 @@ build linux_net.rs   linux_net         # P7 fixture: TCP client (socket/connect/
 # rather than aborting the whole process as the file-wide panic=abort would. (Both link; unwind is
 # the faithful choice and also yields a ~10× smaller binary.)
 build pthreads.rs    pthreads          -C panic=unwind   # capstone: mutex/condvar/join/TLS across cores
+# Node-Stage-1 Cornerstone 6: per-thread FPU (XMM/MXCSR) survives preemption. Distinct-per-thread
+# f64 accumulators kept live in XMM across a long loop; a clobber across a switch ⇒ FPU_FAIL.
+build fpu_threads.rs fpu_threads       -C panic=unwind   # cornerstone 6: per-thread FPU across switches
 echo "Done. Sizes:"
-ls -la "$out"/linux_{coreutils,bsh,sh,proc,net} "$out"/pthreads
+ls -la "$out"/linux_{coreutils,bsh,sh,proc,net} "$out"/pthreads "$out"/fpu_threads

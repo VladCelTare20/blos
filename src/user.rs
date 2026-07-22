@@ -1854,6 +1854,30 @@ unsafe fn enter_ring3(entry: u64, user_stack: u64, rflags: u64) -> ! {
         "push {rflags}",   // RFLAGS
         "push {cs}",       // CS
         "push {entry}",    // RIP
+        // Zero every general-purpose register (except RSP, which now points at the iretq frame we
+        // just pushed) so a FRESH program enters ring 3 with a well-defined register state — the
+        // SysV entry contract (only RSP defined; RDX = 0 means "no atexit handler to register"),
+        // exactly as a real OS's `execve` does. The iretq frame is already on the (kernel) stack, so
+        // the operand registers below have served their purpose and are safe to clobber. Without this,
+        // a fresh thread inherited whatever leftover values happened to be in these registers, so a
+        // program that reads a register it never set (e.g. a demo relying on r10 = 0 for a syscall
+        // arg) behaved nondeterministically — a latent hazard that any unrelated codegen shift could
+        // trip. (Fork/clone resume through `resume_user`, which restores a saved frame, not here.)
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor esi, esi",
+        "xor edi, edi",
+        "xor ebp, ebp",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
         "iretq",
         ss = in(reg) ss,
         rsp = in(reg) user_stack,

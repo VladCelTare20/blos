@@ -127,6 +127,78 @@ unsafe fn switch(prev: *mut u64, next: u64) {
     blos_context_switch(prev, next);
 }
 
+/// A per-thread FPU/SSE save area for `FXSAVE`/`FXRSTOR`: exactly 512 bytes and **16-byte aligned**
+/// (both instructions #GP on a misaligned pointer). Each thread owns one via a `Box<FxArea>`, whose
+/// heap allocation is 16-aligned (the global allocator honours the type's alignment) and has a stable
+/// address that outlives any reallocation of the per-core `slots` Vec — so a raw pointer to it,
+/// captured under the scheduler lock, stays valid across the unlocked switch.
+#[repr(C, align(16))]
+struct FxArea([u8; 512]);
+
+/// A clean default FPU/SSE state captured ONCE at boot: `FNINIT` (x87 to its reset state) + `MXCSR =
+/// 0x1F80` (all SIMD FP exceptions masked, round-to-nearest) then `FXSAVE`. Every new thread's
+/// [`FxArea`] is initialised from this, so a fresh thread starts with a well-defined FPU control/tag
+/// word and MXCSR rather than a zeroed area (a zeroed MXCSR would unmask every FP exception and select
+/// an invalid rounding mode). Read-only after the one-time capture; the [`spin::Once`] makes it
+/// idempotent even though [`capture_fpu_template`] is reached on every core.
+static FPU_TEMPLATE: spin::Once<FxArea> = spin::Once::new();
+
+/// Capture the clean default FPU/SSE state into [`FPU_TEMPLATE`] (idempotent — only the first core to
+/// arrive does the work). Must run after [`crate::enable_sse`] (which sets `CR4.OSFXSR` and clears
+/// `CR0.EM`/`CR0.TS`, so `FXSAVE`/`FNINIT` execute rather than fault) and before any thread is
+/// created; [`init_current`] calls it as its first act, and on every core `enable_sse` precedes
+/// `init_current` (BSP via `blos::init`, APs via `smp::ap_entry`).
+pub fn capture_fpu_template() {
+    FPU_TEMPLATE.call_once(|| {
+        let mut area = FxArea([0u8; 512]);
+        let mxcsr: u32 = 0x1F80;
+        // SAFETY: SSE is enabled on this core (CR4.OSFXSR set, CR0.EM/TS clear), so FNINIT/LDMXCSR/
+        // FXSAVE run. `area` is a local `FxArea`, hence 16-aligned (FXSAVE can't #GP); `&mxcsr` is a
+        // valid, 4-aligned dword. The kernel is soft-float, so no live x87/XMM value is clobbered.
+        unsafe {
+            core::arch::asm!("fninit", options(nostack, nomem));
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly));
+            core::arch::asm!("fxsave [{}]", in(reg) area.0.as_mut_ptr(), options(nostack));
+        }
+        area
+    });
+}
+
+/// `FXSAVE` the live x87/SSE state (x87 regs, MXCSR, XMM0–15 — 512 bytes) into `area`, which MUST be
+/// 16-byte aligned. The kernel is soft-float and never uses XMM, so this only ever saves a *user*
+/// thread's registers at the switch site (see [`yield_now`]).
+///
+/// # Safety
+/// `area` must point at ≥512 bytes of 16-aligned writable memory, and SSE must be enabled.
+#[inline]
+unsafe fn fxsave(area: *mut u8) {
+    core::arch::asm!("fxsave [{}]", in(reg) area, options(nostack, preserves_flags));
+}
+
+/// `FXRSTOR` the x87/SSE state from `area` (which MUST be 16-byte aligned) into the live registers.
+///
+/// # Safety
+/// `area` must point at a 512-byte 16-aligned FXSAVE image (one written by [`fxsave`] or the default
+/// template), and SSE must be enabled.
+#[inline]
+unsafe fn fxrstor(area: *const u8) {
+    core::arch::asm!("fxrstor [{}]", in(reg) area, options(nostack, readonly, preserves_flags));
+}
+
+impl FxArea {
+    /// A freshly boxed FPU save area initialised to the clean default [`FPU_TEMPLATE`] (or a zeroed
+    /// area if, impossibly, a thread is created before the boot-time capture — every core runs
+    /// `enable_sse` → `init_current`, which captures, before spawning threads). The `Box` allocation
+    /// is 16-aligned, satisfying `FXSAVE`/`FXRSTOR`.
+    fn boxed_default() -> Box<FxArea> {
+        let mut area = Box::new(FxArea([0u8; 512]));
+        if let Some(t) = FPU_TEMPLATE.get() {
+            area.0.copy_from_slice(&t.0);
+        }
+        area
+    }
+}
+
 /// Build a fresh thread stack whose first `switch` lands in the entry trampoline, which then
 /// jumps to `entry`. The real entry is planted in the `r15` save slot (the trampoline reads it
 /// from there), and RFLAGS starts with interrupts masked — the trampoline enables them after
@@ -219,6 +291,14 @@ struct Slot {
     /// concurrent Linux threads on one core would otherwise clobber each other's thread pointer; we
     /// restore it here on every switch. 0 for kernel threads and programs that never set it.
     fsbase: u64,
+    /// This thread's saved FPU/SSE state (x87, MXCSR, XMM0–15) for `FXSAVE`/`FXRSTOR`. The context
+    /// switch saves only GP registers + RFLAGS, and neither the soft-float kernel nor the
+    /// `x86-interrupt` trap entry touches XMM — so without this a *user* thread's live XMM/MXCSR would
+    /// be clobbered by whichever sibling ran next on its core across a preemption. Saved when this
+    /// thread is switched away and restored when it is switched back (user threads only — the kernel
+    /// uses no XMM); see [`yield_now`]. Initialised to the clean default [`FPU_TEMPLATE`] for a fresh
+    /// thread. Boxed so its 512-byte, 16-aligned image has a stable address across `slots` reallocation.
+    fpu: Box<FxArea>,
 }
 
 /// Monotonic process-id source for userspace threads (0 is reserved for kernel threads).
@@ -360,6 +440,10 @@ fn this_sched() -> &'static Mutex<Option<Scheduler>> {
 /// Register the calling context as this core's thread 0 (the async executor). Call once
 /// per core before spawning threads or enabling preemption.
 pub fn init_current() {
+    // Capture the clean default FPU/SSE state once, before any thread's save area is initialised.
+    // SSE is already enabled on this core (BSP via `blos::init`, APs via `smp::ap_entry`), so FXSAVE
+    // won't fault; the `Once` inside makes this idempotent across cores.
+    capture_fpu_template();
     // Interrupts off around the lock: the timer IRQ also locks this core's SCHED (via
     // `on_timer_tick` → `yield_now`), and preemption may already be enabled by another core.
     interrupts::without_interrupts(|| {
@@ -378,6 +462,7 @@ pub fn init_current() {
                 tid: 0,
                 tgid: 0,
                 fsbase: 0,
+                fpu: FxArea::boxed_default(),
             }],
             current: 0,
             last_tsc: rdtsc(),
@@ -515,6 +600,7 @@ fn add_thread(
             tid: 0,
             tgid: 0,
             fsbase: 0,
+            fpu: FxArea::boxed_default(),
         },
         releasing,
     );
@@ -585,6 +671,7 @@ fn add_user_thread(
             tid,
             tgid: tid,
             fsbase: 0,
+            fpu: FxArea::boxed_default(),
         },
         releasing,
     );
@@ -619,6 +706,7 @@ fn make_thread_slot(cr3: u64, tgid: u64, fsbase: u64, vruntime: u64) -> (Slot, u
             tid,
             tgid, // joins the creator's thread group
             fsbase,
+            fpu: FxArea::boxed_default(),
         },
         tid,
     )
@@ -1006,6 +1094,9 @@ fn move_thread(from: usize, to: usize) -> bool {
             tid: 0,
             tgid: 0,
             fsbase: 0,
+            // A migrated thread is a *kernel* thread (only `kstack_top == 0` threads migrate), which
+            // uses no XMM — a fresh default area is correct (its FPU state is never saved/restored).
+            fpu: FxArea::boxed_default(),
         });
         true
     })
@@ -1156,6 +1247,14 @@ pub fn yield_now() {
                 match nxt {
                     Some(nxt) if nxt != cur => {
                         s.current = nxt;
+                        // Stable heap pointers to each thread's FPU save area (the `Box` outlives any
+                        // `slots` realloc, so these stay valid across the unlocked switch below), plus
+                        // whether the OUTGOING thread is a user thread — kernel threads are soft-float,
+                        // so their (absent) XMM/MXCSR is neither saved nor restored. Consumed by the
+                        // FXSAVE/FXRSTOR at the switch site.
+                        let cur_fpu = s.slots[cur].fpu.0.as_mut_ptr();
+                        let next_fpu = s.slots[nxt].fpu.0.as_ptr();
+                        let cur_is_user = s.slots[cur].kstack_top != 0;
                         Some((
                             &mut s.slots[cur].rsp as *mut u64,
                             s.slots[nxt].rsp,
@@ -1163,6 +1262,9 @@ pub fn yield_now() {
                             s.slots[nxt].cr3,
                             s.slots[nxt].kstack_top,
                             s.slots[nxt].fsbase,
+                            cur_fpu,
+                            next_fpu,
+                            cur_is_user,
                         ))
                     }
                     // `cur` is still the lowest-vruntime runnable thread — keep running it.
@@ -1173,9 +1275,31 @@ pub fn yield_now() {
         }
     };
 
-    if let Some((prev, next, cur, next_cr3, next_kstack, next_fsbase)) = choice {
+    if let Some((
+        prev,
+        next,
+        cur,
+        next_cr3,
+        next_kstack,
+        next_fsbase,
+        cur_fpu,
+        next_fpu,
+        cur_is_user,
+    )) = choice
+    {
         let core = apic::local::id() as usize;
         SWITCHES[core].fetch_add(1, Ordering::Relaxed);
+        // Save the OUTGOING user thread's live FPU/SSE state (x87, MXCSR, XMM0–15) into its own slot
+        // before touching anything else, so a sibling scheduled next on this core can't clobber the
+        // registers it still holds across this preemption. The soft-float kernel uses no XMM, so a
+        // kernel outgoing thread (`cur_is_user == false`) has nothing to save. `cur_fpu` is 16-aligned
+        // kernel heap, reachable under the current (outgoing) CR3; FXSAVE reads the *live* registers,
+        // so it must run before any FP could execute (nothing in the switch does — belt and braces).
+        if cur_is_user {
+            // SAFETY: `cur_fpu` is this thread's 512-byte, 16-aligned FxArea; SSE is enabled on this
+            // core, so FXSAVE executes rather than faulting.
+            unsafe { fxsave(cur_fpu) };
+        }
         // Install the incoming thread's privilege stack (RSP0) and address space (CR3) before
         // switching. Both the outgoing and incoming *kernel* stacks are heap allocations mapped
         // by every address space (shared kernel entries), so the CR3 load is safe to do here,
@@ -1195,6 +1319,17 @@ pub fn yield_now() {
         // would read each other's `errno`/TLS. Only userspace threads carry a nonzero base.
         if next_kstack != 0 {
             x86_64::registers::model_specific::FsBase::write(VirtAddr::new(next_fsbase));
+        }
+        // Restore the INCOMING user thread's FPU/SSE state — its own saved XMM/MXCSR, or the clean
+        // default template for a thread that has never run. Gated to user threads (`next_kstack != 0`,
+        // the same indicator RSP0/FS_BASE use): the soft-float kernel needs no XMM. Safe after the CR3
+        // switch — FXRSTOR touches only FPU registers, and `next_fpu` is kernel heap mapped in every
+        // address space (shared high-half), so it is reachable under the incoming CR3. Kernel code
+        // between here and the ring-3 return is soft-float and won't disturb the restored registers.
+        if next_kstack != 0 {
+            // SAFETY: `next_fpu` is the incoming thread's 512-byte, 16-aligned FxArea holding a valid
+            // FXSAVE image (its own or the default template); SSE is enabled on this core.
+            unsafe { fxrstor(next_fpu) };
         }
         // Mark the outgoing slot as mid-save so a migrator on another core won't touch it
         // until its context is fully saved. The thread we switch *to* clears the marker.

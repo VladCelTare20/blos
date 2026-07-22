@@ -397,6 +397,10 @@ name = "pthreads"
 harness = false
 
 [[test]]
+name = "fpu_threads"
+harness = false
+
+[[test]]
 name = "tls"
 harness = false
 

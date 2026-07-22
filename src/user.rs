@@ -278,20 +278,60 @@ fn wait_for(child_pid: u64) -> Option<u64> {
 /// pending. Non-orphan children (from `run_program`/`sys_spawn`) are freed by their launcher and
 /// are never queued here, so this never double-frees them.
 pub fn reap_dead() {
+    // Reclaim off-CPU finished slots on ALL cores so a group whose LAST thread exited on a remote
+    // core (a Cornerstone 3 clone-thread) has its orphan cr3 queued now, rather than lingering until
+    // that core is next used. If a last-thread reaper is registered but still mid-exit (not yet
+    // off-CPU), briefly wait for it: a reaper is registered at the very end of `terminate`, so its
+    // next act is `exit()` and it goes off-CPU within microseconds — waiting here means its address
+    // space is freed on THIS reap instead of lagging past the next process's allocation (which under
+    // cross-core execution would otherwise leave two address spaces transiently live). Bounded, so a
+    // wedged thread can never hang the reaper; `reclaim_finished_all` releases each per-core lock
+    // between iterations, so the reaper's own core is never starved of the lock it needs to switch off.
+    let mut spins = 0u32;
+    loop {
+        crate::sched::thread::reclaim_finished_all();
+        if !crate::sched::thread::reapers_pending() || spins >= 20_000 {
+            break;
+        }
+        spins += 1;
+        for _ in 0..64 {
+            core::hint::spin_loop();
+        }
+    }
     let dead = crate::sched::thread::take_dead_cr3s();
     if dead.is_empty() {
         return;
     }
+    // Tgids whose address space we actually freed this pass (vs. re-queued): only these get dropped
+    // from the process table below, so a re-queued entry's still-live process is left intact.
+    let mut freed: Vec<u64> = Vec::new();
     crate::memory::with_global(|_m, fa, phys| {
-        for (cr3, _pid) in &dead {
-            // SAFETY: each CR3 belongs to a process that has exited and switched off every CPU, so
-            // its page table is not loaded anywhere; freeing its private mappings is sound.
+        for (cr3, pid) in &dead {
+            // The scheduler enqueues a shared cr3 only from the group's LAST thread's own off-CPU
+            // finished-slot reclaim (`claim_last_thread_reaper` registers that thread as the reaper;
+            // `queue_if_reaper` fires only when its slot is reclaimed, which is strictly after it
+            // switched off cr3). By then the live-thread count is already 0, so the check below is
+            // always satisfied and every entry frees on its first pass. The re-queue branch is an
+            // intentional defensive self-heal that is UNREACHABLE under this design: were an entry
+            // ever seen with a live sibling still on the cr3, we RE-QUEUE it (never drop) so a later
+            // reap frees it once the count reaches 0 — silently dropping would leak the entire address
+            // space (the leak this reclaim exists to prevent).
+            if crate::process::as_live_threads(*cr3) != 0 {
+                crate::sched::thread::requeue_dead_cr3(*cr3, *pid);
+                continue;
+            }
+            // SAFETY: this cr3 was queued only from its last thread's own off-CPU reclaim, which runs
+            // after that thread switched off cr3 — so the last user of the address space is provably
+            // gone and its page table is loaded on no core. (Userspace threads never migrate, so the
+            // reaper's finished slot is reclaimed on its own core, after its final switch.) Freeing its
+            // private mappings is therefore sound.
             unsafe { crate::process::AddressSpace::from_cr3(*cr3, phys).free(fa) };
+            freed.push(*pid);
         }
     });
     // Drop reaped *fire-and-forget* orphans from the process table too (they have no `wait` to
     // collect them). Orphans a parent still waits on keep their entry until that `wait` collects it.
-    for (_cr3, pid) in &dead {
+    for pid in &freed {
         proc_reap_if_detached(*pid);
     }
 }
@@ -311,8 +351,8 @@ pub fn spawn_orphan(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         proc_register(pid, true); // fire-and-forget: the reaper drops the entry, no waiter collects
-        crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
-        crate::env::inherit(crate::sched::thread::current_user_pid(), pid);
+        crate::fd::inherit(crate::sched::thread::current_tgid(), pid);
+        crate::env::inherit(crate::sched::thread::current_tgid(), pid);
         crate::sched::thread::mark_orphan(pid);
         pid
     });
@@ -373,7 +413,7 @@ fn sys_fork(frame: &TrapFrame) -> u64 {
     // queued thread can't start until this syscall returns). The child is an orphan the parent
     // collects with `wait`, exactly like SYS_SPAWN_ASYNC.
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let parent = crate::sched::thread::current_user_pid();
+        let parent = crate::sched::thread::current_tgid();
         let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
         FORK_FRAMES.lock().insert(pid, child_frame);
         proc_register(pid, false);
@@ -409,7 +449,7 @@ pub(crate) fn linux_fork(frame: &TrapFrame) -> u64 {
     child_frame.rax = 0; // fork returns 0 in the child
     let parent_fsbase = crate::sched::thread::current_fsbase();
     x86_64::instructions::interrupts::without_interrupts(|| {
-        let parent = crate::sched::thread::current_user_pid();
+        let parent = crate::sched::thread::current_tgid();
         let pid = crate::sched::thread::spawn_user(child_cr3, frame.rip, frame.rsp);
         FORK_FRAMES.lock().insert(pid, child_frame);
         proc_register(pid, false);
@@ -422,23 +462,84 @@ pub(crate) fn linux_fork(frame: &TrapFrame) -> u64 {
     })
 }
 
-/// Linux `clone(flags, child_stack, ptid, ctid, tls)`. musl implements `fork()` as
-/// `clone(SIGCHLD, 0)`, so a clone with no shared address space and no separate child stack *is* a
-/// fork — we route it there. A thread-creating clone (`CLONE_VM`, i.e. pthreads / a JS runtime)
-/// shares the address space and is deferred to the threading milestone (P7).
+/// Linux `clone(flags, child_stack, ptid, ctid, tls)`. Two shapes:
+///
+/// - **No `CLONE_VM`** — musl implements `fork()` as `clone(SIGCHLD, 0)`, a clone with a private
+///   (copy-on-write) address space: routed to [`linux_fork`] unchanged.
+/// - **`CLONE_VM`** (the pthread case — musl sends `0x3D0F00`) — a **thread**: it *shares* the
+///   caller's address space, fd table and thread group, running on its own `child_stack` with its
+///   own `tid` and `%fs` (`tls`, per `CLONE_SETTLS`). This is where two threads first run under one
+///   `cr3`. The child is built fork-shaped (a copy of the caller's frame with `rax = 0`, so it
+///   returns 0 from `clone`) but resumes on `child_stack` (musl primed it with the thread entry),
+///   and the address space is **not** cloned. `SETTID`/`CLEARTID` flags write the new tid / register
+///   the join word (all 4-byte `int`s). Returns the new `tid` to the parent.
 pub(crate) fn linux_clone(
     frame: &mut TrapFrame,
     flags: u64,
     child_stack: u64,
-    _ptid: u64,
-    _ctid: u64,
-    _tls: u64,
+    ptid: u64,
+    ctid: u64,
+    tls: u64,
 ) -> u64 {
-    const CLONE_VM: u64 = 0x100;
-    if flags & CLONE_VM != 0 || child_stack != 0 {
-        return (-crate::linux::ENOSYS) as u64;
+    const CLONE_VM: u64 = 0x0000_0100;
+    const CLONE_PARENT_SETTID: u64 = 0x0010_0000;
+    const CLONE_CHILD_CLEARTID: u64 = 0x0020_0000;
+    const CLONE_CHILD_SETTID: u64 = 0x0100_0000;
+
+    // A non-`CLONE_VM` clone is a fork (private, copy-on-write address space).
+    if flags & CLONE_VM == 0 {
+        return linux_fork(frame);
     }
-    linux_fork(frame)
+
+    // A thread needs its own stack: musl always passes one, and without it the child would run on the
+    // parent's stack and corrupt it.
+    if child_stack == 0 {
+        return (-crate::linux::EINVAL) as u64;
+    }
+
+    let cr3 = x86_64::registers::control::Cr3::read()
+        .0
+        .start_address()
+        .as_u64();
+    let tgid = crate::sched::thread::current_tgid();
+
+    // Fork-shaped child frame, but on its own stack: same registers/rip as the caller, `rax = 0`
+    // (the child's `clone` returns 0), `rsp = child_stack`. The address space is SHARED, not cloned.
+    let mut child = *frame;
+    child.rax = 0;
+    child.rsp = child_stack;
+
+    // One more live thread sharing this address space, so it outlives every sibling's exit and is
+    // freed only by the last thread out (§3.5).
+    crate::process::as_add_thread(cr3);
+
+    // Place the new thread on a DIFFERENT physical core than the leader's (real parallelism — Cornerstone
+    // 3), least-loaded among online peers. `spawn_thread_on` stashes the child's returns-twice resume
+    // frame in `FORK_FRAMES` (the closure below) BEFORE the slot becomes runnable, so the target core —
+    // whose timer our local `without_interrupts` does NOT mask — can never schedule it frameless. The
+    // single-core path masked the local timer across spawn+stash; cross-core needs stash-before-install.
+    let leader_core = crate::apic::local::id() as u8;
+    let target = crate::sched::runtime::pick_clone_core(leader_core);
+    let tid = crate::sched::thread::spawn_thread_on(target, cr3, tgid, tls, |tid| {
+        FORK_FRAMES.lock().insert(tid, child);
+    });
+
+    // SETTID / CLEARTID. A tid is a 32-bit `int`, so every write is exactly 4 bytes (an 8-byte write
+    // would clobber the adjacent word). All targets live in the shared address space, active now, so
+    // the validated user-write path resolves against the right CR3.
+    if flags & CLONE_PARENT_SETTID != 0 && ptid != 0 {
+        write_user(ptid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CLONE_CHILD_SETTID != 0 && ctid != 0 {
+        write_user(ctid, &(tid as u32).to_le_bytes());
+    }
+    if flags & CLONE_CHILD_CLEARTID != 0 {
+        // On the child's exit, write 0 to `*ctid` and (Cornerstone 4) `FUTEX_WAKE` it — how a joiner
+        // observes the thread's death.
+        crate::linux::set_thread_clear_child_tid(tid, ctid);
+    }
+
+    tid // the parent gets the new thread's tid
 }
 
 /// Encode an exit `code` as a Linux `wait`-status word and write it to `wstatus` (if non-null).
@@ -566,7 +667,7 @@ pub(crate) fn linux_execve(frame: &mut TrapFrame, path_ptr: u64, argv_ptr: u64, 
         frame.rax = (-crate::linux::ENOMEM) as u64;
         return;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let old_cr3 = x86_64::registers::control::Cr3::read()
         .0
         .start_address()
@@ -590,7 +691,16 @@ pub(crate) fn linux_execve(frame: &mut TrapFrame, path_ptr: u64, argv_ptr: u64, 
     });
     x86_64::instructions::tlb::flush_all();
     // The old image is no longer mapped on any core (single thread, already switched off it) — free
-    // its private frames.
+    // its private frames. INVARIANT: `execve` today runs only on a single-threaded process
+    // (multithreaded `execve` must first reap the other threads — a later stage), and this thread
+    // never dropped its own live-thread count (execve does not call `as_thread_exiting`; it just
+    // switched CR3 to `new_cr3`), so `old_cr3`'s count is EXACTLY 1 here. The assert fires if a
+    // threaded `execve` is ever added without first reaping the siblings, before this frees an address
+    // space out from under a running one.
+    debug_assert!(
+        crate::process::as_live_threads(old_cr3) == 1,
+        "execve expected a single-threaded old address space (count 1); a live sibling remains (cr3 {old_cr3:#x})"
+    );
     crate::memory::with_global(|_m, fa, phys| unsafe {
         crate::process::AddressSpace::from_cr3(old_cr3, phys).free(fa)
     });
@@ -905,7 +1015,7 @@ fn sys_write(fd: u64, ptr: u64, len: u64) -> u64 {
     let Some(data) = user_bytes(ptr, len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::write(pid, fd as usize, data).map_or(u64::MAX, |n| n as u64)
 }
 
@@ -915,14 +1025,14 @@ fn sys_open(path_ptr: u64, path_len: u64, flags: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let path = crate::env::resolve(pid, path);
     crate::fd::open(pid, &path, flags).map_or(u64::MAX, |fd| fd as u64)
 }
 
 /// `close(fd)` → 0 on success, `u64::MAX` if it was not open.
 fn sys_close(fd: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::fd::close(pid, fd as usize) {
         0
     } else {
@@ -935,32 +1045,32 @@ fn sys_read(fd: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
     let Some(dst) = user_bytes_mut(buf_ptr, buf_cap) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::read(pid, fd as usize, dst).map_or(u64::MAX, |n| n as u64)
 }
 
 /// `lseek(fd, offset, whence)` → the new offset, or `u64::MAX` on error. `offset` is a signed i64.
 fn sys_lseek(fd: u64, offset: u64, whence: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::lseek(pid, fd as usize, offset as i64, whence).map_or(u64::MAX, |o| o as u64)
 }
 
 /// `dup(fd)` → a new descriptor onto the same object, or `u64::MAX`.
 fn sys_dup(fd: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::dup(pid, fd as usize).map_or(u64::MAX, |n| n as u64)
 }
 
 /// `dup2(oldfd, newfd)` → `newfd` now onto `oldfd`'s object, or `u64::MAX`.
 fn sys_dup2(oldfd: u64, newfd: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::fd::dup2(pid, oldfd as usize, newfd as usize).map_or(u64::MAX, |n| n as u64)
 }
 
 /// `pipe(fds)` → create a pipe and write its `[read_fd, write_fd]` (two little-endian u64s) into
 /// the 16-byte user buffer at `fds`. Returns 0, or `u64::MAX` if the buffer is bad.
 fn sys_pipe(fds_ptr: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let (read, write) = crate::fd::pipe(pid);
     let Some(dst) = user_bytes_mut(fds_ptr, 16) else {
         return u64::MAX;
@@ -1000,7 +1110,7 @@ fn sys_mkdir(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     crate::fs::mkdir_all(&path).map_or(u64::MAX, |()| 0)
 }
 
@@ -1010,7 +1120,7 @@ fn sys_unlink(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     crate::fs::remove(&path).map_or(u64::MAX, |()| 0)
 }
 
@@ -1020,7 +1130,7 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::env::set_cwd(pid, path) {
         0
     } else {
@@ -1031,7 +1141,7 @@ fn sys_chdir(path_ptr: u64, path_len: u64) -> u64 {
 /// `getcwd(buf, cap)` → write the process's absolute working directory into `buf`; returns its
 /// length (0 if it doesn't fit).
 fn sys_getcwd(buf_ptr: u64, buf_cap: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let cwd = crate::env::get_cwd(pid);
     let bytes = cwd.as_bytes();
     if bytes.len() as u64 > buf_cap {
@@ -1051,7 +1161,7 @@ fn sys_stat(path_ptr: u64, path_len: u64, out_ptr: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(md) = crate::fs::stat(&path) else {
         return u64::MAX;
     };
@@ -1071,7 +1181,7 @@ fn sys_getenv(name_ptr: u64, name_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 {
     let Some(name) = user_path(name_ptr, name_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let Some(value) = crate::env::get_var(pid, name) else {
         return u64::MAX;
     };
@@ -1093,14 +1203,14 @@ fn sys_setenv(name_ptr: u64, name_len: u64, val_ptr: u64, val_len: u64) -> u64 {
     else {
         return u64::MAX;
     };
-    crate::env::set_var(crate::sched::thread::current_user_pid(), name, val);
+    crate::env::set_var(crate::sched::thread::current_tgid(), name, val);
     0
 }
 
 /// `envlist(buf, buf_cap)` → write every environment variable as `NAME=value\n` lines into `buf`;
 /// returns the bytes written (truncated to `buf_cap`).
 fn sys_envlist(buf_ptr: u64, buf_cap: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let lines = crate::env::env_lines(pid);
     let n = core::cmp::min(lines.len() as u64, buf_cap);
     let Some(dst) = user_bytes_mut(buf_ptr, n) else {
@@ -1116,7 +1226,7 @@ fn sys_rename(from_ptr: u64, from_len: u64, to_ptr: u64, to_len: u64) -> u64 {
     let (Some(from), Some(to)) = (user_path(from_ptr, from_len), user_path(to_ptr, to_len)) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let (from, to) = (crate::env::resolve(pid, from), crate::env::resolve(pid, to));
     crate::fs::rename(&from, &to).map_or(u64::MAX, |()| 0)
 }
@@ -1173,7 +1283,7 @@ fn sys_readfile(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(data) = crate::fs::read(&path) else {
         return u64::MAX;
     };
@@ -1193,7 +1303,7 @@ fn sys_writefile(path_ptr: u64, path_len: u64, data_ptr: u64, data_len: u64) -> 
     let Some(data) = user_bytes(data_ptr, data_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     match crate::fs::write(&path, data) {
         Ok(()) => data_len,
         Err(_) => u64::MAX,
@@ -1207,7 +1317,7 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(elf) = crate::fs::read(&path) else {
         return u64::MAX;
     };
@@ -1221,6 +1331,15 @@ fn sys_spawn(path_ptr: u64, path_len: u64) -> u64 {
     let cr3 = child.cr3();
     let code = child.run(); // synchronous: returns with the parent's CR3 restored
                             // The child ran to completion and its CR3 is no longer active — reclaim its address space.
+                            // INVARIANT: this nested child is single-threaded (`sys_spawn` loads a native program that
+                            // cannot `clone` threads). The synchronous `run_at` model long-jumps out of `terminate`
+                            // before it reaches `as_thread_exiting`, so the child's exit never decremented the count —
+                            // it is EXACTLY 1 here (the creation count), even though the child is fully off-CPU. The
+                            // assert guards against a future threaded launcher freeing a cr3 a sibling could still run on.
+    debug_assert!(
+        crate::process::as_live_threads(cr3) == 1,
+        "sys_spawn expected a single-threaded child (synchronous count 1); a live sibling remains (cr3 {cr3:#x})"
+    );
     crate::memory::with_global(|_m, fa, phys| {
         // SAFETY: the nested child has exited and its table is no longer loaded.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
@@ -1237,7 +1356,7 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     let Some(path) = user_path(path_ptr, path_len) else {
         return 0;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     // Snapshot the args (or default to the path) before spawning, while still in the parent's
     // address space where the pointer is valid.
     let args_bytes: Vec<u8> = if args_len == 0 {
@@ -1264,8 +1383,8 @@ fn sys_spawn_async(path_ptr: u64, path_len: u64, args_ptr: u64, args_len: u64) -
     // Its args already live on its own stack (SysV argc/argv). The parent collects the result with
     // `wait`, but nothing frees the child's address space, so the reaper reclaims it on exit.
     proc_register(pid, false); // the parent collects the result with `wait`
-    crate::fd::inherit(crate::sched::thread::current_user_pid(), pid); // child inherits our fds
-    crate::env::inherit(crate::sched::thread::current_user_pid(), pid); // …and our cwd
+    crate::fd::inherit(crate::sched::thread::current_tgid(), pid); // child inherits our fds
+    crate::env::inherit(crate::sched::thread::current_tgid(), pid); // …and our cwd
     crate::sched::thread::mark_orphan(pid);
     pid
 }
@@ -1277,7 +1396,7 @@ fn sys_listdir(path_ptr: u64, path_len: u64, buf_ptr: u64, buf_cap: u64) -> u64 
     let Some(path) = user_path(path_ptr, path_len) else {
         return u64::MAX;
     };
-    let path = crate::env::resolve(crate::sched::thread::current_user_pid(), path);
+    let path = crate::env::resolve(crate::sched::thread::current_tgid(), path);
     let Ok(entries) = crate::fs::list(&path) else {
         return u64::MAX;
     };
@@ -1313,8 +1432,8 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     let pid = x86_64::instructions::interrupts::without_interrupts(|| {
         let pid = proc.spawn();
         proc_register(pid, false); // we wait for and collect this child below
-        crate::fd::inherit(crate::sched::thread::current_user_pid(), pid);
-        crate::env::inherit(crate::sched::thread::current_user_pid(), pid);
+        crate::fd::inherit(crate::sched::thread::current_tgid(), pid);
+        crate::env::inherit(crate::sched::thread::current_tgid(), pid);
         pid
     });
     // Block until the child exits (it wakes us on exit), then collect + drop its table entry.
@@ -1322,7 +1441,15 @@ pub fn run_program(path: &str, args: &str) -> Option<u64> {
     proc_reap(pid);
     // The child ran on this core, and `terminate` runs with interrupts off, so by the time we
     // observe its exit it has fully switched off the CPU — its address space is inactive and safe
-    // to reclaim.
+    // to reclaim. INVARIANT: this child is single-threaded (a `run_program` launch is its own group's
+    // leader and the launcher waits on that one thread). Unlike `sys_spawn`, it runs as a real
+    // preemptible thread, so its `terminate` reached `as_thread_exiting` and dropped the count 1 → 0
+    // before waking us — it is EXACTLY 0 here. The assert guards against a future threaded launcher
+    // freeing a cr3 a sibling could still run on.
+    debug_assert!(
+        crate::process::as_live_threads(cr3) == 0,
+        "run_program expected the child's last thread to have exited (count 0); a live sibling remains (cr3 {cr3:#x})"
+    );
     crate::memory::with_global(|_m, fa, phys| {
         // SAFETY: the child process has exited and its CR3 is no longer loaded on any core.
         unsafe { crate::process::AddressSpace::from_cr3(cr3, phys).free(fa) };
@@ -1363,13 +1490,13 @@ fn sys_screen_dims() -> u64 {
 
 /// `getuid()` → the calling process's user id (0 = root).
 fn sys_getuid() -> u64 {
-    crate::env::get_uid(crate::sched::thread::current_user_pid()) as u64
+    crate::env::get_uid(crate::sched::thread::current_tgid()) as u64
 }
 
 /// `setuid(uid)` → change the calling process's user id. Returns 0 on success, or `u64::MAX` if
 /// not permitted (only root may change it; see [`crate::env::set_uid`]).
 fn sys_setuid(uid: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::env::set_uid(pid, uid as u32) {
         0
     } else {
@@ -1383,7 +1510,7 @@ fn sys_setuid(uid: u64) -> u64 {
 /// ([`SECCOMP_EXIT_CODE`]). Returns 0 on success, or `u64::MAX` if a filter was already installed
 /// (a sandbox can only be narrowed by a fresh child, never widened).
 fn sys_seccomp(mask: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     if crate::env::set_filter(pid, mask) {
         0
     } else {
@@ -1472,7 +1599,7 @@ fn sys_tls_connect(host_ptr: u64, host_len: u64, port: u64) -> u64 {
     let Some(host) = user_path(host_ptr, host_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::tls::session::connect(pid, host, port as u16).unwrap_or(u64::MAX)
 }
 
@@ -1482,7 +1609,7 @@ fn sys_tls_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
     let Some(data) = user_bytes(buf_ptr, buf_len) else {
         return u64::MAX;
     };
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     crate::tls::session::send(handle, pid, data).map_or(u64::MAX, |n| n as u64)
 }
 
@@ -1491,7 +1618,7 @@ fn sys_tls_send(handle: u64, buf_ptr: u64, buf_len: u64) -> u64 {
 /// session unusable) — same convention as `sys_tcp_recv`: a live handle with nothing to report
 /// yet is `0`, never `u64::MAX`.
 fn sys_tls_recv(handle: u64, buf_ptr: u64, buf_cap: u64, timeout_ms: u64) -> u64 {
-    let pid = crate::sched::thread::current_user_pid();
+    let pid = crate::sched::thread::current_tgid();
     let Some(data) = crate::tls::session::recv(handle, pid, timeout_ms) else {
         return u64::MAX;
     };
@@ -1524,25 +1651,114 @@ pub(crate) fn terminate(code: u64) -> ! {
     }
     LAST_USER_EXIT.store(code, Ordering::SeqCst);
     LAST_USER_EXIT_BY_CORE[crate::apic::local::id() as usize].store(code, Ordering::SeqCst);
-    let pid = crate::sched::thread::current_user_pid();
-    if pid != 0 {
-        // Reclaim the process's kernel-side resources: its open sockets, its TLS sessions, and
-        // its exit record.
+    let tid = crate::sched::thread::current_tid();
+    let pid = crate::sched::thread::current_tgid();
+    // Whether this exiting thread is the LAST of its group — the one that runs the whole-process
+    // teardown. A single-threaded process is trivially its own last thread (count 1 → 0). Determined
+    // by the per-address-space live-thread count below; assume last until a sibling proves otherwise.
+    let mut last_thread = true;
+    if tid != 0 {
+        // --- PER-THREAD cleanup (ALWAYS runs, last thread or not) ---
+        // `clear_child_tid` (set by `set_tid_address` / `CLONE_CHILD_CLEARTID`): write 0 to the
+        // thread's tid word in user memory so a joiner sees the thread has died. This runs while the
+        // exiting thread's address space is still active (we have not switched off it yet), so the
+        // validated user-write path resolves against the right CR3.
+        if let Some(uaddr) = crate::linux::take_clear_child_tid(tid) {
+            if uaddr != 0 {
+                // The tid word is a 32-bit `int` (musl's `pthread.tid`, and what the futex/join wait
+                // on), so write exactly 4 bytes — an 8-byte write would clobber the adjacent word.
+                write_user(uaddr, &0u32.to_le_bytes());
+                // Wake any `pthread_join` (or other) waiter futex-parked on this thread's tid word:
+                // musl joins by `FUTEX_WAIT`ing on the joinee's tid until it reads 0 (just written).
+                crate::linux::futex::futex_wake(uaddr, 1, 0xFFFF_FFFF);
+            }
+        }
+        // Drop this thread from its address space's live-thread count. For a single-threaded process
+        // this goes 1 → 0 (last thread); for a thread group the space survives until the last sibling
+        // exits (count reaches 0). A non-last thread's exit must NOT tear down the shared process
+        // state below (siblings still use the fd table / env / sockets / TLS / brk).
+        let cr3 = x86_64::registers::control::Cr3::read()
+            .0
+            .start_address()
+            .as_u64();
+        last_thread = crate::process::as_thread_exiting(cr3) == 0;
+    }
+    if pid != 0 && last_thread {
+        // --- WHOLE-PROCESS teardown (ONLY the last thread of the group) ---
+        // Reclaim the process's kernel-side resources shared by every thread of the group: its open
+        // sockets, TLS sessions, fd table, env/cwd, Linux brk/mmap/LINUX_PIDS, and its exit record.
+        // Gated on `last_thread` so a sibling's exit never frees these out from under a still-running
+        // thread.
         crate::net::socket::close_owned_by(pid);
         crate::tls::session::close_owned_by(pid);
         crate::fd::exit_process(pid);
         crate::env::exit_process(pid);
         crate::linux::exit_process(pid);
+        // The shared address space itself must be freed by THIS thread — the uniquely-determined last
+        // one out (it just drove the live-thread count to 0 above) — and only from its OWN off-CPU
+        // reclaim. We are still ON the shared cr3 here (teardown ran against it, and `exit()` below
+        // switches us off only at its `yield`), so we must NOT free it now. Instead register our tid
+        // as the reaper: the scheduler queues the cr3 for [`reap_dead`] when it later reclaims this
+        // thread's finished slot — which, because our own final yield skips our slot, happens strictly
+        // after we have switched off cr3. This ties the free to the last thread being provably
+        // off-CPU, so an earlier sibling's reclaim (which under multi-core execution can observe the
+        // count reach 0 while we still run this teardown) can never queue and free the cr3 out from
+        // under us. A no-op for non-orphan groups (freed synchronously by their launcher), so a shared
+        // cr3 is freed exactly once, at last exit (no premature free, no double-free).
+        //
+        // Register the reaper BEFORE recording the exit code: a waiter that observes the exit (e.g.
+        // `reap_dead`'s bounded wait, or `wait4`) is then guaranteed the reaper is already registered,
+        // so it reclaims THIS group's address space promptly instead of racing the registration.
+        crate::sched::thread::claim_last_thread_reaper(pid, tid);
         proc_set_exit(pid, code);
     }
     crate::sched::thread::exit();
 }
 
-/// Kill the current userspace program because it faulted (a page fault taken in ring 3 — a W^X
-/// violation, a wild pointer, …). Called from the page-fault handler; the process dies with
-/// [`FAULT_EXIT_CODE`] instead of taking the kernel down with it. Never returns.
+/// Terminate the WHOLE thread group (`exit_group` / `_exit`): kill every sibling thread of the
+/// caller's `tgid`, then exit this thread as the group's last — so the whole-process teardown in
+/// [`terminate`] runs exactly once. This is musl's process exit (a program returning from `main`, or
+/// calling `exit()`, funnels here). A sibling still running on another core can't be synchronously
+/// reaped (full kill/signal delivery is a later stage); it is left to exit on its own and becomes the
+/// true last thread then. Never returns.
+pub(crate) fn terminate_group(code: u64) -> ! {
+    let tgid = crate::sched::thread::current_tgid();
+    if tgid != 0 {
+        let cr3 = x86_64::registers::control::Cr3::read()
+            .0
+            .start_address()
+            .as_u64();
+        // Tombstone the siblings, then account for each: clear its join word and drop the shared
+        // live-thread count, since a killed sibling never runs its own `terminate`.
+        for sib in crate::sched::thread::kill_group_siblings(tgid) {
+            if let Some(uaddr) = crate::linux::take_clear_child_tid(sib) {
+                if uaddr != 0 {
+                    write_user(uaddr, &0u32.to_le_bytes());
+                    // Wake a `pthread_join` parked on this (killed) sibling's tid word (see above).
+                    crate::linux::futex::futex_wake(uaddr, 1, 0xFFFF_FFFF);
+                }
+            }
+            // A sibling killed before it was ever scheduled still holds its returns-twice resume
+            // frame; take (and discard) it so the (now unreachable) entry does not linger.
+            let _ = take_fork_frame(sib);
+            crate::process::as_thread_exiting(cr3);
+        }
+    }
+    // Exit this thread; with the siblings accounted for it is (now) the last, so `terminate` runs the
+    // whole-process teardown.
+    terminate(code)
+}
+
+/// Kill the current userspace program because it faulted in ring 3 — a page fault (W^X violation,
+/// wild pointer, …) or a CPU exception (`#GP`/`#DE`/`#UD`/`#NM`/`#XM`; see [`crate::interrupts`]).
+/// Called from the exception handlers; the process dies with [`FAULT_EXIT_CODE`] instead of taking
+/// the kernel down with it. Routes through [`terminate_group`], not the per-thread [`terminate`]: an
+/// unhandled fatal fault in one thread kills the WHOLE thread group (as Linux delivers a fatal
+/// unhandled signal group-wide), so siblings never keep running on the now-inconsistent shared state
+/// of a crashed process. For a single-threaded process `terminate_group` == `terminate` (no siblings
+/// to kill), so this is a no-op change there. Never returns.
 pub fn on_user_fault() -> ! {
-    terminate(FAULT_EXIT_CODE)
+    terminate_group(FAULT_EXIT_CODE)
 }
 
 /// The syscall dispatcher, called from `syscall_entry` with the user's saved registers.
@@ -1553,7 +1769,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     // never returns, so a sandboxed program cannot proceed past a call its filter denies. The
     // `any_filter` gate keeps the unfiltered hot path to a single atomic load.
     if crate::env::any_filter() {
-        let pid = crate::sched::thread::current_user_pid();
+        let pid = crate::sched::thread::current_tgid();
         if pid != 0 && !crate::env::syscall_allowed(pid, frame.rax) {
             terminate(SECCOMP_EXIT_CODE);
         }
@@ -1561,7 +1777,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     // Linux personality: a process loaded from a Linux ELF carries Linux syscall numbers on the same
     // `syscall` instruction; route it to the Linux ABI. The `any` gate keeps native processes free.
     if crate::linux::any() {
-        let pid = crate::sched::thread::current_user_pid();
+        let pid = crate::sched::thread::current_tgid();
         if pid != 0 && crate::linux::is_linux(pid) {
             crate::linux::dispatch(frame);
             return;
@@ -1570,7 +1786,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
     let ret = match frame.rax {
         SYS_EXIT => terminate(frame.rdi),
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
-        SYS_GETPID => crate::sched::thread::current_user_pid(),
+        SYS_GETPID => crate::sched::thread::current_tgid(),
         SYS_GETTIME => crate::time::now_unix(),
         SYS_READFILE => sys_readfile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_WRITEFILE => sys_writefile(frame.rdi, frame.rsi, frame.rdx, frame.r10),
@@ -1595,7 +1811,7 @@ extern "C" fn syscall_dispatch(frame: &mut TrapFrame) {
         SYS_TLS_SEND => sys_tls_send(frame.rdi, frame.rsi, frame.rdx),
         SYS_TLS_RECV => sys_tls_recv(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_TLS_CLOSE => {
-            crate::tls::session::close(frame.rdi, crate::sched::thread::current_user_pid());
+            crate::tls::session::close(frame.rdi, crate::sched::thread::current_tgid());
             0
         }
         SYS_FORK => sys_fork(frame),
@@ -1643,6 +1859,30 @@ unsafe fn enter_ring3(entry: u64, user_stack: u64, rflags: u64) -> ! {
         "push {rflags}",   // RFLAGS
         "push {cs}",       // CS
         "push {entry}",    // RIP
+        // Zero every general-purpose register (except RSP, which now points at the iretq frame we
+        // just pushed) so a FRESH program enters ring 3 with a well-defined register state — the
+        // SysV entry contract (only RSP defined; RDX = 0 means "no atexit handler to register"),
+        // exactly as a real OS's `execve` does. The iretq frame is already on the (kernel) stack, so
+        // the operand registers below have served their purpose and are safe to clobber. Without this,
+        // a fresh thread inherited whatever leftover values happened to be in these registers, so a
+        // program that reads a register it never set (e.g. a demo relying on r10 = 0 for a syscall
+        // arg) behaved nondeterministically — a latent hazard that any unrelated codegen shift could
+        // trip. (Fork/clone resume through `resume_user`, which restores a saved frame, not here.)
+        "xor eax, eax",
+        "xor ebx, ebx",
+        "xor ecx, ecx",
+        "xor edx, edx",
+        "xor esi, esi",
+        "xor edi, edi",
+        "xor ebp, ebp",
+        "xor r8d, r8d",
+        "xor r9d, r9d",
+        "xor r10d, r10d",
+        "xor r11d, r11d",
+        "xor r12d, r12d",
+        "xor r13d, r13d",
+        "xor r14d, r14d",
+        "xor r15d, r15d",
         "iretq",
         ss = in(reg) ss,
         rsp = in(reg) user_stack,
@@ -2291,6 +2531,21 @@ pub fn demo_program(vaddr: u64, exit_code: u8, msg: &[u8]) -> Vec<u8> {
     let msg_addr = vaddr + code.len() as u64; // message sits right after the code
     code[msg_patch..msg_patch + 8].copy_from_slice(&msg_addr.to_le_bytes());
     code.extend_from_slice(msg);
+    wrap_elf(vaddr, &code, None)
+}
+
+/// A program that executes `ud2` (an always-invalid opcode) from ring 3 — a `#UD` CPU exception,
+/// pushed with no error code. With no `#UD` IDT entry a userspace `ud2` would take the whole kernel
+/// down; with the ring-3 guard in place the exception is recognized as a userspace fault and the
+/// process is killed with [`FAULT_EXIT_CODE`] while the kernel keeps running. If the (impossible)
+/// `ud2` ever fell through, the program exits 0, so a broken guard surfaces as a wrong exit code
+/// rather than a hang.
+pub fn demo_fault_ud(vaddr: u64) -> Vec<u8> {
+    let mut code = Vec::new();
+    code.extend_from_slice(&[0x0F, 0x0B]); // ud2 → #UD (invalid opcode), no error code
+    emit_movabs(&mut code, MOV_RAX, SYS_EXIT); // only reached if ud2 did NOT fault
+    emit_movabs(&mut code, MOV_RDI, 0);
+    code.extend_from_slice(&INT80);
     wrap_elf(vaddr, &code, None)
 }
 

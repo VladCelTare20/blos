@@ -127,6 +127,78 @@ unsafe fn switch(prev: *mut u64, next: u64) {
     blos_context_switch(prev, next);
 }
 
+/// A per-thread FPU/SSE save area for `FXSAVE`/`FXRSTOR`: exactly 512 bytes and **16-byte aligned**
+/// (both instructions #GP on a misaligned pointer). Each thread owns one via a `Box<FxArea>`, whose
+/// heap allocation is 16-aligned (the global allocator honours the type's alignment) and has a stable
+/// address that outlives any reallocation of the per-core `slots` Vec — so a raw pointer to it,
+/// captured under the scheduler lock, stays valid across the unlocked switch.
+#[repr(C, align(16))]
+struct FxArea([u8; 512]);
+
+/// A clean default FPU/SSE state captured ONCE at boot: `FNINIT` (x87 to its reset state) + `MXCSR =
+/// 0x1F80` (all SIMD FP exceptions masked, round-to-nearest) then `FXSAVE`. Every new thread's
+/// [`FxArea`] is initialised from this, so a fresh thread starts with a well-defined FPU control/tag
+/// word and MXCSR rather than a zeroed area (a zeroed MXCSR would unmask every FP exception and select
+/// an invalid rounding mode). Read-only after the one-time capture; the [`spin::Once`] makes it
+/// idempotent even though [`capture_fpu_template`] is reached on every core.
+static FPU_TEMPLATE: spin::Once<FxArea> = spin::Once::new();
+
+/// Capture the clean default FPU/SSE state into [`FPU_TEMPLATE`] (idempotent — only the first core to
+/// arrive does the work). Must run after [`crate::enable_sse`] (which sets `CR4.OSFXSR` and clears
+/// `CR0.EM`/`CR0.TS`, so `FXSAVE`/`FNINIT` execute rather than fault) and before any thread is
+/// created; [`init_current`] calls it as its first act, and on every core `enable_sse` precedes
+/// `init_current` (BSP via `blos::init`, APs via `smp::ap_entry`).
+pub fn capture_fpu_template() {
+    FPU_TEMPLATE.call_once(|| {
+        let mut area = FxArea([0u8; 512]);
+        let mxcsr: u32 = 0x1F80;
+        // SAFETY: SSE is enabled on this core (CR4.OSFXSR set, CR0.EM/TS clear), so FNINIT/LDMXCSR/
+        // FXSAVE run. `area` is a local `FxArea`, hence 16-aligned (FXSAVE can't #GP); `&mxcsr` is a
+        // valid, 4-aligned dword. The kernel is soft-float, so no live x87/XMM value is clobbered.
+        unsafe {
+            core::arch::asm!("fninit", options(nostack, nomem));
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &mxcsr, options(nostack, readonly));
+            core::arch::asm!("fxsave [{}]", in(reg) area.0.as_mut_ptr(), options(nostack));
+        }
+        area
+    });
+}
+
+/// `FXSAVE` the live x87/SSE state (x87 regs, MXCSR, XMM0–15 — 512 bytes) into `area`, which MUST be
+/// 16-byte aligned. The kernel is soft-float and never uses XMM, so this only ever saves a *user*
+/// thread's registers at the switch site (see [`yield_now`]).
+///
+/// # Safety
+/// `area` must point at ≥512 bytes of 16-aligned writable memory, and SSE must be enabled.
+#[inline]
+unsafe fn fxsave(area: *mut u8) {
+    core::arch::asm!("fxsave [{}]", in(reg) area, options(nostack, preserves_flags));
+}
+
+/// `FXRSTOR` the x87/SSE state from `area` (which MUST be 16-byte aligned) into the live registers.
+///
+/// # Safety
+/// `area` must point at a 512-byte 16-aligned FXSAVE image (one written by [`fxsave`] or the default
+/// template), and SSE must be enabled.
+#[inline]
+unsafe fn fxrstor(area: *const u8) {
+    core::arch::asm!("fxrstor [{}]", in(reg) area, options(nostack, readonly, preserves_flags));
+}
+
+impl FxArea {
+    /// A freshly boxed FPU save area initialised to the clean default [`FPU_TEMPLATE`] (or a zeroed
+    /// area if, impossibly, a thread is created before the boot-time capture — every core runs
+    /// `enable_sse` → `init_current`, which captures, before spawning threads). The `Box` allocation
+    /// is 16-aligned, satisfying `FXSAVE`/`FXRSTOR`.
+    fn boxed_default() -> Box<FxArea> {
+        let mut area = Box::new(FxArea([0u8; 512]));
+        if let Some(t) = FPU_TEMPLATE.get() {
+            area.0.copy_from_slice(&t.0);
+        }
+        area
+    }
+}
+
 /// Build a fresh thread stack whose first `switch` lands in the entry trampoline, which then
 /// jumps to `entry`. The real entry is planted in the `r15` save slot (the trampoline reads it
 /// from there), and RFLAGS starts with interrupts masked — the trampoline enables them after
@@ -203,14 +275,30 @@ struct Slot {
     /// For a userspace thread, its `(ring-3 entry, user stack)`; `None` for kernel threads. The
     /// generic userspace trampoline reads this to know which program to drop into ring 3.
     user: Option<(u64, u64)>,
-    /// Process id, for userspace threads (0 for kernel threads). Lets a parent `wait` on a child.
-    pid: u64,
+    /// Thread id, for userspace threads (0 for kernel threads). Unique per schedulable thread — the
+    /// scheduler keys everything per-thread (block/unblock, reclaim, `FORK_FRAMES`/`resume_fork`,
+    /// orphan reclamation) by this. For a single-threaded process it equals its [`tgid`](Self::tgid).
+    tid: u64,
+    /// Thread-group id (the process id), for userspace threads (0 for kernel threads). Every thread
+    /// created by `CLONE_THREAD` shares its creator's `tgid`; a fresh process (load / `fork` / spawn)
+    /// is its own group, so `tgid == tid`. Linux-personality per-*process* state (fd table, cwd/env,
+    /// `brk`/mmap, `LINUX_PIDS`, `wait4` bookkeeping, seccomp) keys by this, so all threads of a group
+    /// share it. `getpid` returns `tgid`; `gettid` returns `tid`.
+    tgid: u64,
     /// The `FS` segment base (thread pointer) to restore when scheduling this thread. Linux/musl
     /// stores its TLS block — including `errno` — off `%fs`, set via `arch_prctl(ARCH_SET_FS)`.
     /// Because the base is a per-CPU MSR the hardware does *not* save across a context switch, two
     /// concurrent Linux threads on one core would otherwise clobber each other's thread pointer; we
     /// restore it here on every switch. 0 for kernel threads and programs that never set it.
     fsbase: u64,
+    /// This thread's saved FPU/SSE state (x87, MXCSR, XMM0–15) for `FXSAVE`/`FXRSTOR`. The context
+    /// switch saves only GP registers + RFLAGS, and neither the soft-float kernel nor the
+    /// `x86-interrupt` trap entry touches XMM — so without this a *user* thread's live XMM/MXCSR would
+    /// be clobbered by whichever sibling ran next on its core across a preemption. Saved when this
+    /// thread is switched away and restored when it is switched back (user threads only — the kernel
+    /// uses no XMM); see [`yield_now`]. Initialised to the clean default [`FPU_TEMPLATE`] for a fresh
+    /// thread. Boxed so its 512-byte, 16-aligned image has a stable address across `slots` reallocation.
+    fpu: Box<FxArea>,
 }
 
 /// Monotonic process-id source for userspace threads (0 is reserved for kernel threads).
@@ -254,12 +342,30 @@ static SWITCHES: [core::sync::atomic::AtomicU64; MAX_APIC] =
 static PREEMPTIONS: [core::sync::atomic::AtomicU64; MAX_APIC] =
     [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
 
-/// Pids of "orphan" userspace processes — launched to run on their own (`SYS_SPAWN_ASYNC` or
-/// [`crate::user::spawn_orphan`]) with no launcher that will free their address space. When the
-/// scheduler reclaims such a process's finished thread it queues the CR3 in [`DEAD_CR3S`].
-/// Processes from `run_program`/`sys_spawn` are freed explicitly by their launcher and are
-/// deliberately absent here, so they are never queued (and never double-freed).
-static ORPHAN_PIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+/// Per-core (APIC id) `tgid` of the most recent USERSPACE thread scheduled on that core, recorded at
+/// each thread's first run in [`user_thread_entry`] (0 = none yet / kernel-only). The multi-core
+/// analogue of `SYS_GETCPU`: since userspace threads never migrate, a group whose clone-threads were
+/// placed across cores leaves its `tgid` stamped on each of those cores. [`cores_that_ran_tgid`] reads
+/// it so a test can prove real parallelism (a process's threads on DIFFERENT physical cores).
+static USER_TGID_BY_CORE: [core::sync::atomic::AtomicU64; MAX_APIC] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; MAX_APIC];
+
+/// Thread-group ids (`tgid`s) of "orphan" userspace processes — launched to run on their own
+/// (`SYS_SPAWN_ASYNC` or [`crate::user::spawn_orphan`]) with no launcher that will free their address
+/// space. Membership means "free this group's shared address space once its LAST thread has exited."
+/// The last thread out — uniquely, the one that drives the address-space live-thread count to 0 in
+/// [`crate::user::terminate`] — atomically *claims* the group here ([`claim_last_thread_reaper`]) and
+/// registers its OWN `tid` in [`REAPER_TIDS`]; the shared cr3 is then queued for reclaim only from that
+/// thread's own off-CPU finished-slot reclaim (see [`queue_if_reaper`]). Tracking orphan-ness per
+/// `tgid` (not the leader `tid`) makes the reclaim correct **regardless of exit order** — whichever
+/// thread exits LAST frees the space, exactly once, so a group whose leader exits *before* a
+/// still-running sibling is still reclaimed. Keying the actual queue to the last thread's own tid
+/// (rather than "any reclaim once the count hits 0") keeps it correct **by construction under
+/// multi-core execution**: an earlier sibling's finished-slot reclaim can never queue the shared cr3
+/// while the last thread still runs teardown on it (§Cornerstone 3). Processes from
+/// `run_program`/`sys_spawn` are freed explicitly by their launcher and are deliberately absent here,
+/// so they are never queued (and never double-freed).
+static ORPHAN_TGIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
 /// Exited orphan processes as `(cr3, pid)` awaiting reclamation. The scheduler pushes here when it
 /// reclaims a finished orphan thread (which has fully switched off the CPU); [`crate::user::reap_dead`]
@@ -267,14 +373,56 @@ static ORPHAN_PIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// process table.
 static DEAD_CR3S: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 
-/// Register `pid` as an orphan process: the reaper reclaims its address space once it exits.
-pub fn mark_orphan(pid: u64) {
-    ORPHAN_PIDS.lock().insert(pid);
+/// The `tid`s whose OWN finished-slot reclaim must queue their (orphan) shared address space for
+/// reclaim — the single-queue authority that ties the free to the LAST thread's own off-CPU reclaim.
+/// Populated by [`claim_last_thread_reaper`]: only the thread that drove its orphan group's live-thread
+/// count to 0 (the uniquely-determined LAST thread, in [`crate::user::terminate`], **before** it
+/// switches off the shared cr3) registers its tid here. The finished-slot reclaim ([`queue_if_reaper`])
+/// then queues the cr3 only when it reclaims THAT tid's slot — and because a thread's own final `yield`
+/// never reclaims its own slot, that reclaim is always run by a *later* thread on its core, i.e. after
+/// the last thread has already switched off cr3. So an earlier sibling's reclaim (which under
+/// multi-core execution may observe the live count reach 0 while the last thread still runs teardown on
+/// the shared cr3) can NEVER queue it: the sibling's tid is not a reaper. `tid`s come from the
+/// monotonic [`NEXT_PID`] and are never reused, so a stale reaper tid can never alias a live thread.
+static REAPER_TIDS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Register a process as an orphan by its thread-group id (`tgid` — for a freshly loaded/forked/spawned
+/// process this equals the leader's pid, since `tgid == tid` until it `clone`s a thread): the reaper
+/// reclaims the group's shared address space once its **last** thread exits, regardless of whether the
+/// leader or a sibling is the last one out. The last thread claims this and hands the free to its own
+/// off-CPU reclaim — see [`claim_last_thread_reaper`].
+pub fn mark_orphan(tgid: u64) {
+    ORPHAN_TGIDS.lock().insert(tgid);
+}
+
+/// Called by the LAST thread of a group as it exits (from [`crate::user::terminate`], right after it
+/// drives the address-space live-thread count to 0 and **before** it switches off the shared cr3). If
+/// the group is an orphan (no launcher will free its address space), atomically claim it and register
+/// THIS thread's `tid` as the reaper, so the shared cr3 is queued for reclaim only from this thread's
+/// own off-CPU finished-slot reclaim — never from an earlier sibling's reclaim that merely observed the
+/// count reach 0. The atomic `ORPHAN_TGIDS` remove is the single authority (the last thread is uniquely
+/// determined, so this runs at most once per group). A no-op for non-orphan groups (freed synchronously
+/// by their launcher) and for kernel threads (tid 0).
+pub fn claim_last_thread_reaper(tgid: u64, tid: u64) {
+    if tgid != 0 && tid != 0 && ORPHAN_TGIDS.lock().remove(&tgid) {
+        REAPER_TIDS.lock().insert(tid);
+    }
 }
 
 /// Take the accumulated exited orphan processes as `(cr3, pid)` pairs awaiting reclamation.
 pub fn take_dead_cr3s() -> Vec<(u64, u64)> {
     core::mem::take(&mut DEAD_CR3S.lock())
+}
+
+/// Put a `(cr3, pid)` the reaper could not free yet — a live sibling is still on the address space —
+/// back on the reclaim queue, so a later reap frees it once the last thread exits. Defensive: the
+/// scheduler enqueues a cr3 only from the LAST thread's own off-CPU reclaim ([`queue_if_reaper`]), by
+/// which point the live-thread count is already 0, so [`crate::user::reap_dead`] always frees on the
+/// first pass and this path is unreachable under the design. Re-queueing (rather than dropping) means
+/// that even a hypothetical premature enqueue self-heals into a correct last-thread free instead of
+/// leaking the whole address space.
+pub fn requeue_dead_cr3(cr3: u64, pid: u64) {
+    DEAD_CR3S.lock().push((cr3, pid));
 }
 
 /// This core's `(context_switches, preemptions)` counters — backs the `sched` shell command.
@@ -292,6 +440,10 @@ fn this_sched() -> &'static Mutex<Option<Scheduler>> {
 /// Register the calling context as this core's thread 0 (the async executor). Call once
 /// per core before spawning threads or enabling preemption.
 pub fn init_current() {
+    // Capture the clean default FPU/SSE state once, before any thread's save area is initialised.
+    // SSE is already enabled on this core (BSP via `blos::init`, APs via `smp::ap_entry`), so FXSAVE
+    // won't fault; the `Once` inside makes this idempotent across cores.
+    capture_fpu_template();
     // Interrupts off around the lock: the timer IRQ also locks this core's SCHED (via
     // `on_timer_tick` → `yield_now`), and preemption may already be enabled by another core.
     interrupts::without_interrupts(|| {
@@ -307,12 +459,97 @@ pub fn init_current() {
                 cr3: current_cr3(),
                 kstack_top: 0,
                 user: None,
-                pid: 0,
+                tid: 0,
+                tgid: 0,
                 fsbase: 0,
+                fpu: FxArea::boxed_default(),
             }],
             current: 0,
             last_tsc: rdtsc(),
         });
+    });
+}
+
+/// If a just-reclaimed finished slot belongs to the thread that registered itself the last-out reaper
+/// of its orphan address space ([`claim_last_thread_reaper`]), queue that group's shared `cr3` for
+/// reclaim ([`crate::user::reap_dead`]) — exactly once. Only the group's LAST thread registers itself
+/// (uniquely, in [`crate::user::terminate`], after driving the live-thread count to 0), and this fires
+/// from THAT thread's own finished-slot reclaim, which runs only after it has switched off cr3 (a
+/// thread's own final `yield` skips its own slot, so a *later* reclaim on its core picks it up). So the
+/// shared cr3 is queued strictly after its last user is provably off-CPU — never from an earlier
+/// sibling's reclaim that merely observed the live count reach 0 (the bug this closes once Cornerstone 3
+/// runs a group's threads on several cores at once). The atomic `remove` is the single-queue authority
+/// (a still-finished reaper slot may be visited by several reclaims before it is recycled, so only the
+/// first queues); non-reaper slots — siblings, launcher-freed processes, kernel threads (tid 0) — are
+/// skipped for the price of a set lookup.
+fn queue_if_reaper(tid: u64, cr3: u64, tgid: u64) {
+    if tid != 0 && REAPER_TIDS.lock().remove(&tid) {
+        DEAD_CR3S.lock().push((cr3, tgid));
+    }
+}
+
+/// Whether any orphan-group last-thread reaper is registered but not yet reclaimed — i.e. a last
+/// thread has claimed its group's teardown ([`claim_last_thread_reaper`]) but its finished slot has
+/// not yet been swept ([`queue_if_reaper`]). Because a reaper is registered at the very end of
+/// [`crate::user::terminate`], right before `exit()`, a pending reaper is always a thread about to go
+/// off-CPU; [`crate::user::reap_dead`] briefly waits on this so a reaper exiting on a remote core is
+/// reclaimed on the current reap rather than lagging past the next process's allocation.
+pub fn reapers_pending() -> bool {
+    !REAPER_TIDS.lock().is_empty()
+}
+
+/// Reclaim the off-CPU finished slots of scheduler `s` (whose core's mid-save marker is `releasing`):
+/// free each one's kernel stack and, if it was its orphan group's last-out reaper, queue the shared
+/// cr3 for reclaim ([`queue_if_reaper`]). Skips the current slot and any slot mid-context-save
+/// ([`RELEASING`]); a finished slot is otherwise provably off-CPU (its final switch completed) and safe
+/// to reclaim — the same invariant [`move_thread`] relies on. Idempotent (a reclaimed stack is `None`,
+/// a reaper is dequeued atomically). The caller holds `s`'s lock.
+fn reclaim_finished_in(s: &mut Scheduler, releasing: usize) {
+    let cur = s.current;
+    for i in 0..s.slots.len() {
+        if i != cur && i != releasing && s.slots[i].finished {
+            s.slots[i]._stack = None;
+            queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
+        }
+    }
+}
+
+/// Reclaim this core's finished (off-CPU) thread slots without a context switch. [`schedule`] already
+/// does this on every yield, but a core with nothing else to run never yields — so a thread that
+/// finishes there (e.g. a clone-thread placed on this core by Cornerstone 3, exiting as its group's
+/// LAST thread) would otherwise linger un-reclaimed, and its orphan cr3 unqueued, until the core is
+/// next used. The idle executor calls this before parking so cross-core reclaim keeps pace.
+pub fn reclaim_finished() {
+    interrupts::without_interrupts(|| {
+        let core = apic::local::id() as usize;
+        if let Some(s) = this_sched().lock().as_mut() {
+            // Read the mid-save marker UNDER the SCHED lock (same lock the switch publishes it under)
+            // so `(s.current, RELEASING)` is one atomic snapshot; matches `move_thread`'s idiom.
+            let releasing = RELEASING[core].load(Ordering::Acquire);
+            reclaim_finished_in(s, releasing);
+        }
+    });
+}
+
+/// Reclaim off-CPU finished slots on EVERY core, not just the caller's. [`crate::user::reap_dead`]
+/// calls this so cross-core reclaim does not depend on the core where a group's LAST thread exited
+/// being scheduled again: a clone-thread (Cornerstone 3) that exits as its group's last on a remote
+/// core which then parks is reclaimed — and its orphan cr3 queued — on the next `reap_dead`, instead
+/// of lingering until that core is next used. Each scheduler is locked one at a time (a single global
+/// order, so no ABBA); a slot that is a core's current thread or mid-context-save is skipped and
+/// reclaimed later, once provably off-CPU.
+pub fn reclaim_finished_all() {
+    interrupts::without_interrupts(|| {
+        for (core, sched_lock) in SCHED.iter().enumerate() {
+            if let Some(s) = sched_lock.lock().as_mut() {
+                // Read the mid-save marker UNDER this core's SCHED lock (the same lock the switch
+                // publishes it under) so `(s.current, RELEASING)` is one atomic snapshot — a
+                // cross-core reclaimer never sees the outgoing slot as a finished, non-current gap
+                // with a stale `NO_SLOT` marker. Same idiom as `move_thread`.
+                let releasing = RELEASING[core].load(Ordering::Acquire);
+                reclaim_finished_in(s, releasing);
+            }
+        }
     });
 }
 
@@ -323,14 +560,27 @@ pub fn init_current() {
 /// overwriting a recycled slot we salvage any un-reaped orphan address space it held (the same
 /// hand-off the yield-time reclaim does), so a slot recycled before the scheduler got to reclaim
 /// it never leaks its CR3.
-fn install_slot(s: &mut Scheduler, slot: Slot) {
+///
+/// A recyclable slot must be finished AND provably off-CPU: never the current thread, and never the
+/// slot mid-context-save on this core (`releasing`, the target core's [`RELEASING`] marker). The
+/// context switch publishes that marker *under the SCHED lock*, at the same commit point as
+/// `s.current = nxt`, then drops the lock and runs FXSAVE/CR3/`switch()`; so a finished-but-still-
+/// releasing slot's kernel stack is still executing that switch — recycling it (this is a
+/// **cross-core** call: [`spawn_user_on`]/[`spawn_on`]/[`spawn_thread_on`]) would drop that live
+/// stack `Box` out from under the running switch (use-after-free). Correctness holds because BOTH
+/// sides touch the marker under the *same per-core SCHED lock*: the switch STORES it under the lock,
+/// and every consumer (this call's `s.current`/`releasing`, and [`reclaim_finished_in`]) LOADS it
+/// under the lock, in the same critical section that reads `s.current`. So `(s.current, RELEASING)`
+/// is one atomic snapshot: a consumer that observes `s.current == nxt` necessarily also observes
+/// `RELEASING == cur` (both written under the lock it now holds) — the outgoing slot is always seen
+/// as `current` OR `releasing`, never a finished, non-current gap with a stale `NO_SLOT` marker.
+/// This is the same off-CPU invariant [`reclaim_finished_in`]/[`move_thread`] enforce; we skip
+/// identically.
+fn install_slot(s: &mut Scheduler, slot: Slot, releasing: usize) {
     let cur = s.current;
     for i in 0..s.slots.len() {
-        if i != cur && s.slots[i].finished {
-            let (pid, cr3) = (s.slots[i].pid, s.slots[i].cr3);
-            if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
-                DEAD_CR3S.lock().push((cr3, pid));
-            }
+        if i != cur && i != releasing && s.slots[i].finished {
+            queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
             s.slots[i] = slot;
             return;
         }
@@ -338,7 +588,13 @@ fn install_slot(s: &mut Scheduler, slot: Slot) {
     s.slots.push(slot);
 }
 
-fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
+fn add_thread(
+    s: &mut Scheduler,
+    entry: extern "C" fn() -> !,
+    weight: u32,
+    class: SchedClass,
+    releasing: usize,
+) {
     let (rsp, stack) = new_stack(entry);
     let vruntime = s.min_vruntime();
     install_slot(
@@ -355,9 +611,12 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
             cr3: current_cr3(),
             kstack_top: 0,
             user: None,
-            pid: 0,
+            tid: 0,
+            tgid: 0,
             fsbase: 0,
+            fpu: FxArea::boxed_default(),
         },
+        releasing,
     );
 }
 
@@ -366,9 +625,14 @@ fn add_thread(s: &mut Scheduler, entry: extern "C" fn() -> !, weight: u32, class
 /// so all that's left is to read the program's entry/stack from our slot and drop into ring 3
 /// **preemptibly**. From then on the timer can switch us out and back; `SYS_EXIT` ends the thread.
 extern "C" fn user_thread_entry() -> ! {
+    // Record that this physical core is running a userspace thread of this thread group — the
+    // multi-core analogue of `SYS_GETCPU`. A user thread never migrates (its RSP0 lives in this
+    // core's TSS), so the core it first runs on is the core it runs on for life; a test reads
+    // [`cores_that_ran_tgid`] to prove a process's clone-threads landed on DIFFERENT cores.
+    USER_TGID_BY_CORE[apic::local::id() as usize].store(current_tgid(), Ordering::SeqCst);
     // A `fork`ed child resumes at its parent's saved trap frame (rax = 0), not a fresh program
     // entry. The scheduler has already installed its (copy-on-write) CR3 and RSP0.
-    if let Some(frame) = crate::user::take_fork_frame(current_user_pid()) {
+    if let Some(frame) = crate::user::take_fork_frame(current_tid()) {
         crate::user::resume_fork(frame);
     }
     let info = interrupts::without_interrupts(|| {
@@ -389,12 +653,22 @@ extern "C" fn user_thread_entry() -> ! {
 
 /// Append a userspace thread: a kernel thread whose entry drops into ring 3 running the program
 /// at `entry`/`user_stack` under the address space rooted at `cr3`. Its own kernel stack is its
-/// privilege (RSP0) stack for syscalls and preemption. Returns the new thread's process id.
-fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> u64 {
+/// privilege (RSP0) stack for syscalls and preemption. Returns the new thread's id (`tid`).
+///
+/// This spawns the **group-leading** thread of a *new* process: it gets a fresh `tid` and, since a
+/// new process is its own thread group, `tgid == tid`. (A `CLONE_THREAD` child that joins an
+/// existing group — Cornerstone 2 — will spawn with a distinct `tgid`; that path is added there.)
+fn add_user_thread(
+    s: &mut Scheduler,
+    cr3: u64,
+    entry: u64,
+    user_stack: u64,
+    releasing: usize,
+) -> u64 {
     let (rsp, stack) = new_stack(user_thread_entry);
     let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
     let vruntime = s.min_vruntime();
-    let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
     install_slot(
         s,
         Slot {
@@ -408,22 +682,175 @@ fn add_user_thread(s: &mut Scheduler, cr3: u64, entry: u64, user_stack: u64) -> 
             cr3,
             kstack_top,
             user: Some((entry, user_stack)),
-            pid,
+            tid,
+            tgid: tid,
             fsbase: 0,
+            fpu: FxArea::boxed_default(),
         },
+        releasing,
     );
-    pid
+    tid
 }
 
-/// The process id of the userspace thread currently running on this core (0 if the current
-/// thread is a kernel thread). Read by `SYS_EXIT` to record a process's result.
-pub fn current_user_pid() -> u64 {
+/// Build (but do NOT install) a clone-thread [`Slot`] for the *existing* address space `cr3`, joining
+/// thread-group `tgid`: a fresh `tid` (distinct from `tgid`), its own kernel stack/RSP0, the given
+/// `fsbase` (the `CLONE_SETTLS` thread pointer), and `vruntime` (the target core's fair baseline).
+/// It **shares** `cr3` (the address space is NOT cloned) and its `user` is `None`: a clone thread
+/// always resumes through a `FORK_FRAMES` entry (returns-twice, like `fork`). The caller must stash
+/// that frame keyed by the returned `tid` **before** installing the slot into any scheduler, so the
+/// target core can never schedule it with no frame to resume — then install it exactly once. This is
+/// the `CLONE_VM|CLONE_THREAD` counterpart to [`add_user_thread`] (which spawns a new group's leader
+/// with its own address space); it must NOT COW-clone anything.
+fn make_thread_slot(cr3: u64, tgid: u64, fsbase: u64, vruntime: u64) -> (Slot, u64) {
+    let (rsp, stack) = new_stack(user_thread_entry);
+    let kstack_top = (stack.as_ptr() as u64 + THREAD_STACK_SIZE as u64) & !0xF;
+    let tid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
+    (
+        Slot {
+            rsp,
+            _stack: Some(stack),
+            finished: false,
+            blocked: false,
+            vruntime,
+            weight: DEFAULT_WEIGHT,
+            class: SchedClass::Fair,
+            cr3, // SHARED with the group — never cloned
+            kstack_top,
+            user: None, // resumes via its FORK_FRAMES entry, not a fresh program entry
+            tid,
+            tgid, // joins the creator's thread group
+            fsbase,
+            fpu: FxArea::boxed_default(),
+        },
+        tid,
+    )
+}
+
+/// Spawn a preemptible **clone-thread** on the core with APIC id `apic_id` — chosen by
+/// [`crate::sched::runtime::pick_clone_core`] to be a DIFFERENT physical core than the leader's, so a
+/// process's threads run in genuine parallel (Node's requirement) — into the existing address space
+/// `cr3`, joining thread-group `tgid` with a fresh `tid` and the `CLONE_SETTLS` `fsbase`.
+///
+/// `stash(tid)` is invoked with the new `tid` **after the slot is built but BEFORE it is installed
+/// into the target scheduler** — the caller uses it to insert the child's returns-twice resume frame
+/// into `FORK_FRAMES`. This ordering is load-bearing under multi-core: once the slot is installed the
+/// target core may schedule it on its very next timer tick (no IPI required), so the frame must
+/// already be present or [`user_thread_entry`] would find none and exit the thread prematurely. The
+/// single-core predecessor got this for free by masking the *local* timer across spawn+stash; a
+/// remote core's timer is not masked by our local `without_interrupts`, so we order the stash first.
+///
+/// Userspace threads never migrate (their RSP0 lives in one core's TSS), so placement is fixed here
+/// at spawn, exactly like [`spawn_user_on`]; do NOT add migration. Falls back to the calling core if
+/// `apic_id`'s scheduler is not ready (e.g. a single-core boot — the caller's own core always is).
+/// Returns the new `tid`.
+pub fn spawn_thread_on(
+    apic_id: u8,
+    cr3: u64,
+    tgid: u64,
+    fsbase: u64,
+    stash: impl FnOnce(u64),
+) -> u64 {
+    // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`), and — critically —
+    // keeps the local core from switching away between building, stashing, and installing the slot.
+    let (target, tid) = interrupts::without_interrupts(|| {
+        // Build the slot against the chosen core's fair baseline WITHOUT installing it. A core with
+        // no scheduler yet falls back to the calling core (always ready — it is running this code).
+        let mut target = apic_id;
+        let built = SCHED[target as usize]
+            .lock()
+            .as_mut()
+            .map(|s| make_thread_slot(cr3, tgid, fsbase, s.min_vruntime()));
+        let (slot, tid) = match built {
+            Some(v) => v,
+            None => {
+                target = apic::local::id() as u8;
+                let vr = this_sched().lock().as_ref().map_or(0, |s| s.min_vruntime());
+                make_thread_slot(cr3, tgid, fsbase, vr)
+            }
+        };
+        // Stash the returns-twice resume frame BEFORE the slot becomes runnable (see the doc above).
+        // Runs outside the SCHED lock (FORK_FRAMES is a distinct lock), still interrupts-off.
+        stash(tid);
+        if let Some(s) = SCHED[target as usize].lock().as_mut() {
+            // Read the target core's mid-context-save marker UNDER its SCHED lock — the same lock the
+            // switch publishes it under, at the same commit point as `s.current` — so `(s.current,
+            // RELEASING)` is one atomic snapshot and we never recycle a slot whose kernel stack is
+            // still executing `switch()` (the cross-core UAF this exclusion closes); same idiom as
+            // `move_thread`/`reclaim_finished_in`.
+            let releasing = RELEASING[target as usize].load(Ordering::Acquire);
+            install_slot(s, slot, releasing);
+        }
+        (target, tid)
+    });
+    // Wake the target so it runs the new thread promptly (it may be parked / tickless) and re-arms
+    // its own timer; also nudge an idle peer for load-balancing (mirrors `spawn_user_on`).
+    if target as u32 != apic::local::id() {
+        apic::local::send_fixed_ipi(target, crate::interrupts::WAKE_VECTOR);
+    }
+    crate::sched::runtime::wake_one_idle();
+    crate::apic::timer_rearm();
+    tid
+}
+
+/// Mark every **sibling** thread of group `tgid` (every userspace Slot with a matching `tgid`,
+/// except the caller) as finished, across all cores, returning their `tid`s. Used by `exit_group`
+/// to bring the whole thread group down: the caller then drops each returned thread's address-space
+/// refcount and clears its `clear_child_tid`, then exits itself as the last thread. A sibling
+/// currently *running* on another core is skipped (it can't be synchronously reaped without a
+/// cross-core kill — full signal/kill delivery is a later stage); it will exit on its own and, being
+/// the true last thread then, run the group teardown. A blocked or not-yet-started sibling is
+/// tombstoned here and its kernel stack reclaimed by its core's scheduler.
+pub fn kill_group_siblings(tgid: u64) -> alloc::vec::Vec<u64> {
+    let mut killed = alloc::vec::Vec::new();
+    interrupts::without_interrupts(|| {
+        let me = current_tid();
+        for sched_lock in SCHED.iter() {
+            if let Some(s) = sched_lock.lock().as_mut() {
+                let cur = s.current;
+                for i in 0..s.slots.len() {
+                    let sl = &s.slots[i];
+                    if i != cur && !sl.finished && sl.tid != 0 && sl.tid != me && sl.tgid == tgid {
+                        killed.push(sl.tid);
+                        s.slots[i].finished = true;
+                    }
+                }
+            }
+        }
+    });
+    killed
+}
+
+/// The **thread id** (`tid`) of the userspace thread currently running on this core (0 if the
+/// current thread is a kernel thread). This is the scheduler's own per-thread id — everything
+/// thread-scoped (block/reclaim, `FORK_FRAMES`/`resume_fork` keying, `gettid`) uses it. For a
+/// single-threaded process it equals [`current_tgid`].
+pub fn current_tid() -> u64 {
     interrupts::without_interrupts(|| {
         this_sched()
             .lock()
             .as_ref()
-            .map_or(0, |s| s.slots[s.current].pid)
+            .map_or(0, |s| s.slots[s.current].tid)
     })
+}
+
+/// The **thread-group id** (`tgid`, i.e. the process id) of the userspace thread currently running
+/// on this core (0 if it is a kernel thread). Everything process-scoped — the fd table, cwd/env,
+/// `brk`/mmap, `LINUX_PIDS`, `wait4` bookkeeping, seccomp, socket/TLS ownership, `getpid` — keys by
+/// this, so every thread of a group shares one process identity. For a single-threaded process it
+/// equals [`current_tid`].
+pub fn current_tgid() -> u64 {
+    interrupts::without_interrupts(|| {
+        this_sched()
+            .lock()
+            .as_ref()
+            .map_or(0, |s| s.slots[s.current].tgid)
+    })
+}
+
+/// Legacy alias for [`current_tid`], kept for out-of-tree callers during the tid/tgid transition
+/// (in-tree code uses `current_tid`/`current_tgid` explicitly per its process-vs-thread scope).
+pub fn current_user_pid() -> u64 {
+    current_tid()
 }
 
 /// Record the current thread's `%fs` thread-pointer base (from `arch_prctl(ARCH_SET_FS)`) so the
@@ -453,7 +880,7 @@ pub fn current_fsbase() -> u64 {
 pub fn set_pid_fsbase(pid: u64, base: u64) {
     interrupts::without_interrupts(|| {
         if let Some(s) = this_sched().lock().as_mut() {
-            if let Some(sl) = s.slots.iter_mut().find(|sl| sl.pid == pid && !sl.finished) {
+            if let Some(sl) = s.slots.iter_mut().find(|sl| sl.tid == pid && !sl.finished) {
                 sl.fsbase = base;
             }
         }
@@ -486,6 +913,19 @@ pub fn block_current() -> (u8, usize) {
     })
 }
 
+/// The scheduling handle `(core, slot)` of the calling thread **without** blocking it — for a waiter
+/// that must stay runnable yet still be wakeable by [`unblock`]. Unlike [`block_current`] it does not
+/// set the blocked flag, so the scheduler keeps picking the thread (it can poll its own condition,
+/// e.g. a *timed* futex wait re-checking its deadline). A userspace thread never migrates, so the
+/// handle stays valid for as long as the thread runs.
+pub fn current_handle() -> (u8, usize) {
+    interrupts::without_interrupts(|| {
+        let apic = apic::local::id() as u8;
+        let slot = this_sched().lock().as_ref().map_or(0, |s| s.current);
+        (apic, slot)
+    })
+}
+
 /// Wake a thread blocked via [`block_current`], by the handle it returned: clear its blocked flag
 /// and poke its core so the now-runnable thread is scheduled. Safe to call even if the thread has
 /// already woken — a spurious wake just makes it re-check its condition. (A blocked thread never
@@ -513,10 +953,13 @@ pub fn unblock((apic_id, slot): (u8, usize)) {
 pub fn spawn_user(cr3: u64, entry: u64, user_stack: u64) -> u64 {
     // Interrupts off: the timer IRQ locks this same SCHED (see `spawn_classed`).
     let pid = interrupts::without_interrupts(|| {
-        this_sched()
-            .lock()
-            .as_mut()
-            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack))
+        let core = apic::local::id() as usize;
+        this_sched().lock().as_mut().map_or(0, |s| {
+            // Read the mid-save marker UNDER the SCHED lock so `(s.current, RELEASING)` is one
+            // atomic snapshot; matches `move_thread`'s idiom.
+            let releasing = RELEASING[core].load(Ordering::Acquire);
+            add_user_thread(s, cr3, entry, user_stack, releasing)
+        })
     });
     crate::apic::timer_rearm();
     pid
@@ -556,9 +999,13 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
     // Interrupts off: the timer IRQ locks this same SCHED, so a tick landing mid-critical-
     // section would re-enter `yield_now` and self-deadlock the non-reentrant mutex.
     interrupts::without_interrupts(|| {
+        let core = apic::local::id() as usize;
         let mut guard = this_sched().lock();
         if let Some(s) = guard.as_mut() {
-            add_thread(s, entry, weight, class);
+            // Read the mid-save marker UNDER the SCHED lock so `(s.current, RELEASING)` is one
+            // atomic snapshot; matches `move_thread`'s idiom.
+            let releasing = RELEASING[core].load(Ordering::Acquire);
+            add_thread(s, entry, weight, class, releasing);
         }
     });
     // This core may have gone tickless while idle; re-arm so the new thread is preempted.
@@ -571,10 +1018,13 @@ fn spawn_classed(entry: extern "C" fn() -> !, weight: u32, class: SchedClass) {
 /// next tick / idle check.
 pub fn spawn_user_on(apic_id: u8, cr3: u64, entry: u64, user_stack: u64) -> u64 {
     let pid = interrupts::without_interrupts(|| {
-        SCHED[apic_id as usize]
-            .lock()
-            .as_mut()
-            .map_or(0, |s| add_user_thread(s, cr3, entry, user_stack))
+        SCHED[apic_id as usize].lock().as_mut().map_or(0, |s| {
+            // Read the target core's mid-save marker UNDER its SCHED lock — the same lock the switch
+            // publishes it under — so `(s.current, RELEASING)` is one atomic snapshot and this
+            // cross-core spawn never recycles a slot still executing `switch()`; matches `move_thread`.
+            let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
+            add_user_thread(s, cr3, entry, user_stack, releasing)
+        })
     });
     // Wake the target so it runs the new thread and re-arms its own (possibly tickless) timer.
     if apic_id as u32 != apic::local::id() {
@@ -592,7 +1042,11 @@ pub fn spawn_on(apic_id: u8, entry: extern "C" fn() -> !) {
     interrupts::without_interrupts(|| {
         let mut guard = SCHED[apic_id as usize].lock();
         if let Some(s) = guard.as_mut() {
-            add_thread(s, entry, DEFAULT_WEIGHT, SchedClass::Fair);
+            // Read the target core's mid-save marker UNDER its SCHED lock — the same lock the switch
+            // publishes it under — so `(s.current, RELEASING)` is one atomic snapshot and this
+            // cross-core spawn never recycles a slot still executing `switch()`; matches `move_thread`.
+            let releasing = RELEASING[apic_id as usize].load(Ordering::Acquire);
+            add_thread(s, entry, DEFAULT_WEIGHT, SchedClass::Fair, releasing);
         }
     });
     // The target may be parked with its timer disarmed (tickless). Poke it so it wakes, runs
@@ -663,8 +1117,12 @@ fn move_thread(from: usize, to: usize) -> bool {
             cr3,
             kstack_top: 0,
             user: None,
-            pid: 0,
+            tid: 0,
+            tgid: 0,
             fsbase: 0,
+            // A migrated thread is a *kernel* thread (only `kstack_top == 0` threads migrate), which
+            // uses no XMM — a fresh default area is correct (its FPU state is never saved/restored).
+            fpu: FxArea::boxed_default(),
         });
         true
     })
@@ -690,6 +1148,19 @@ pub fn migrate_all_to(online_peers: &[u8]) {
         apic::local::send_fixed_ipi(peer, crate::interrupts::WAKE_VECTOR);
         i += 1;
     }
+}
+
+/// The APIC ids of every core that has run a userspace thread of thread-group `tgid` (see
+/// [`USER_TGID_BY_CORE`]). Two or more distinct cores prove the group's threads run in genuine
+/// parallel across physical cores (real SMP, what Node needs). Returns a bitmask of APIC ids.
+pub fn cores_that_ran_tgid(tgid: u64) -> u64 {
+    let mut mask = 0u64;
+    for (core, slot) in USER_TGID_BY_CORE.iter().enumerate() {
+        if core < 64 && slot.load(Ordering::SeqCst) == tgid {
+            mask |= 1 << core;
+        }
+    }
+    mask
 }
 
 /// Number of runnable (non-finished) threads on the core with APIC id `apic_id`, or
@@ -787,29 +1258,50 @@ pub fn yield_now() {
                 }
                 // Reclaim finished threads' stacks — never the current thread (it is running this
                 // code) nor the one we are about to switch to. A finished thread has already
-                // switched off the CPU, so a userspace thread's address space is now inactive; if
-                // it was an orphan (no launcher waiting to free it), hand its CR3 to the reaper.
-                // Runs on every yield, switch or not, so a finished orphan is reclaimed promptly
-                // even when the caller remains the only runnable thread.
+                // switched off the CPU, so a userspace thread's address space is now inactive. If
+                // the finished thread was the LAST out of an orphan group (it registered itself the
+                // reaper in `terminate`, after switching off its cr3), hand that shared CR3 to the
+                // reaper — this is the point at which the free is provably tied to the last thread
+                // being off-CPU. Runs on every yield, switch or not, so a finished reaper is picked
+                // up promptly even when the caller remains the only runnable thread.
                 for i in 0..n {
                     if i != cur && Some(i) != nxt && s.slots[i].finished {
                         s.slots[i]._stack = None;
-                        let pid = s.slots[i].pid;
-                        if pid != 0 && ORPHAN_PIDS.lock().remove(&pid) {
-                            DEAD_CR3S.lock().push((s.slots[i].cr3, pid));
-                        }
+                        queue_if_reaper(s.slots[i].tid, s.slots[i].cr3, s.slots[i].tgid);
                     }
                 }
                 match nxt {
                     Some(nxt) if nxt != cur => {
                         s.current = nxt;
+                        // Publish the OUTGOING slot's mid-save marker HERE — under the SCHED lock, at
+                        // the same commit point as `s.current = nxt` — so a migrator on another core
+                        // won't touch it, and (critically) no cross-core reclaimer (`install_slot` /
+                        // `reclaim_finished_in`, e.g. `reap_dead`'s bounded-wait loop) can ever observe
+                        // this slot as `finished && i != current && RELEASING == NO_SLOT` during the
+                        // unlocked FXSAVE/CR3/FXRSTOR/`switch()` window below and recycle it out from
+                        // under the running switch (freeing its live kernel-stack/FPU `Box`, or the
+                        // last-thread reaper's still-active page tables). Interrupts are disabled here,
+                        // so this core id is stable across the whole switch; the thread we switch *to*
+                        // clears the marker (`blos_thread_bootstrap` for a fresh thread, or the resume
+                        // point just past `switch()` below).
+                        RELEASING[apic::local::id() as usize].store(cur, Ordering::Release);
+                        // Stable heap pointers to each thread's FPU save area (the `Box` outlives any
+                        // `slots` realloc, so these stay valid across the unlocked switch below), plus
+                        // whether the OUTGOING thread is a user thread — kernel threads are soft-float,
+                        // so their (absent) XMM/MXCSR is neither saved nor restored. Consumed by the
+                        // FXSAVE/FXRSTOR at the switch site.
+                        let cur_fpu = s.slots[cur].fpu.0.as_mut_ptr();
+                        let next_fpu = s.slots[nxt].fpu.0.as_ptr();
+                        let cur_is_user = s.slots[cur].kstack_top != 0;
                         Some((
                             &mut s.slots[cur].rsp as *mut u64,
                             s.slots[nxt].rsp,
-                            cur,
                             s.slots[nxt].cr3,
                             s.slots[nxt].kstack_top,
                             s.slots[nxt].fsbase,
+                            cur_fpu,
+                            next_fpu,
+                            cur_is_user,
                         ))
                     }
                     // `cur` is still the lowest-vruntime runnable thread — keep running it.
@@ -820,9 +1312,22 @@ pub fn yield_now() {
         }
     };
 
-    if let Some((prev, next, cur, next_cr3, next_kstack, next_fsbase)) = choice {
+    if let Some((prev, next, next_cr3, next_kstack, next_fsbase, cur_fpu, next_fpu, cur_is_user)) =
+        choice
+    {
         let core = apic::local::id() as usize;
         SWITCHES[core].fetch_add(1, Ordering::Relaxed);
+        // Save the OUTGOING user thread's live FPU/SSE state (x87, MXCSR, XMM0–15) into its own slot
+        // before touching anything else, so a sibling scheduled next on this core can't clobber the
+        // registers it still holds across this preemption. The soft-float kernel uses no XMM, so a
+        // kernel outgoing thread (`cur_is_user == false`) has nothing to save. `cur_fpu` is 16-aligned
+        // kernel heap, reachable under the current (outgoing) CR3; FXSAVE reads the *live* registers,
+        // so it must run before any FP could execute (nothing in the switch does — belt and braces).
+        if cur_is_user {
+            // SAFETY: `cur_fpu` is this thread's 512-byte, 16-aligned FxArea; SSE is enabled on this
+            // core, so FXSAVE executes rather than faulting.
+            unsafe { fxsave(cur_fpu) };
+        }
         // Install the incoming thread's privilege stack (RSP0) and address space (CR3) before
         // switching. Both the outgoing and incoming *kernel* stacks are heap allocations mapped
         // by every address space (shared kernel entries), so the CR3 load is safe to do here,
@@ -843,11 +1348,22 @@ pub fn yield_now() {
         if next_kstack != 0 {
             x86_64::registers::model_specific::FsBase::write(VirtAddr::new(next_fsbase));
         }
-        // Mark the outgoing slot as mid-save so a migrator on another core won't touch it
-        // until its context is fully saved. The thread we switch *to* clears the marker.
-        RELEASING[core].store(cur, Ordering::Release);
+        // Restore the INCOMING user thread's FPU/SSE state — its own saved XMM/MXCSR, or the clean
+        // default template for a thread that has never run. Gated to user threads (`next_kstack != 0`,
+        // the same indicator RSP0/FS_BASE use): the soft-float kernel needs no XMM. Safe after the CR3
+        // switch — FXRSTOR touches only FPU registers, and `next_fpu` is kernel heap mapped in every
+        // address space (shared high-half), so it is reachable under the incoming CR3. Kernel code
+        // between here and the ring-3 return is soft-float and won't disturb the restored registers.
+        if next_kstack != 0 {
+            // SAFETY: `next_fpu` is the incoming thread's 512-byte, 16-aligned FxArea holding a valid
+            // FXSAVE image (its own or the default template); SSE is enabled on this core.
+            unsafe { fxrstor(next_fpu) };
+        }
+        // The outgoing slot's mid-save marker was already published under the SCHED lock at the
+        // commit point (`s.current = nxt`), so this entire FXSAVE/CR3/FXRSTOR/`switch()` window ran
+        // with the slot fenced against cross-core reclaim. The thread we switch *to* clears it.
         // SAFETY: `prev` is written before we run `next` (so before any realloc from a
-        // spawn on the resumed thread); slots are push-only so `cur`/`next` stay valid.
+        // spawn on the resumed thread); slots are push-only so the saved indices stay valid.
         unsafe { switch(prev, next) };
         // Resumed as some other thread; the predecessor we were switched away from has now
         // been fully saved, so release its slot for migration (mirrors the fresh-thread

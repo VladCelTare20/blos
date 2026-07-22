@@ -40,6 +40,7 @@ const SYS_EXIT: u64 = 60;
 const SYS_GETTID: u64 = 186;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_SET_TID_ADDRESS: u64 = 218;
+const SYS_FUTEX: u64 = 202;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_CLOCK_GETTIME: u64 = 228;
 const SYS_SIGALTSTACK: u64 = 131;
@@ -116,14 +117,17 @@ const ARCH_SET_GS: u64 = 0x1001;
 
 pub(crate) const EPERM: i64 = 1;
 pub(crate) const ENOENT: i64 = 2;
-pub(crate) const ENOEXEC: i64 = 8;
 pub(crate) const ECHILD: i64 = 10;
+pub(crate) const EAGAIN: i64 = 11;
+pub(crate) const ENOEXEC: i64 = 8;
 pub(crate) const EFAULT: i64 = 14;
 pub(crate) const ENOMEM: i64 = 12;
 pub(crate) const ENOSYS: i64 = 38;
 pub(crate) const EINVAL: i64 = 22;
 pub(crate) const ENOTTY: i64 = 25;
+pub(crate) const ETIMEDOUT: i64 = 110;
 
+pub(crate) mod futex;
 mod vfs;
 
 /// Per-pid "this process runs the Linux ABI" flag, gated by a global atomic so the native syscall
@@ -208,18 +212,41 @@ fn set_brk_base(pid: u64, brk: u64) {
     });
 }
 
+/// Per-thread `clear_child_tid` addresses (set by `set_tid_address`, and by `CLONE_CHILD_CLEARTID`
+/// at clone time — Cornerstone 2), keyed by **`tid`** (this is per-thread, not per-process). On the
+/// thread's exit the kernel writes `0` to `*clear_child_tid` in user memory and (Cornerstone 4)
+/// issues a `FUTEX_WAKE` there — this is exactly how musl's `pthread_join` observes a thread's death
+/// (it futex-waits on the joinee's tid word).
+static CLEAR_CHILD_TID: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
+
+/// Record `uaddr` as thread `tid`'s `clear_child_tid` (`set_tid_address` on the running thread).
+pub fn set_thread_clear_child_tid(tid: u64, uaddr: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        CLEAR_CHILD_TID.lock().insert(tid, uaddr);
+    });
+}
+
+/// Take (and remove) thread `tid`'s `clear_child_tid`, if one was set — consulted once, at the
+/// thread's exit, by [`crate::user::terminate`].
+pub fn take_clear_child_tid(tid: u64) -> Option<u64> {
+    x86_64::instructions::interrupts::without_interrupts(|| CLEAR_CHILD_TID.lock().remove(&tid))
+}
+
 /// Dispatch one Linux syscall for the current process, reading its arguments from — and writing its
 /// result (`rax`) into — the caller's saved register frame. Most syscalls only touch `rax`; the
 /// process/exec/signal calls (`fork`/`clone`/`execve`/`rt_sigreturn`) need the whole frame, so they
 /// take it directly and set the frame themselves. `a0..a5` are the argument registers
 /// (`rdi, rsi, rdx, r10, r8, r9`).
 pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
-    let pid = crate::sched::thread::current_user_pid();
+    // Process-scoped identity (`pid` == `tgid`): the fd table, cwd/env, `brk`/mmap, `LINUX_PIDS`,
+    // `wait4` bookkeeping, sockets and TTY state all key by the thread *group*, so sibling threads
+    // of one process share them. `gettid`/`set_tid_address` additionally use the per-thread `tid`.
+    // For a single-threaded process `tgid == tid`, so this is behaviour-preserving.
+    let pid = crate::sched::thread::current_tgid();
     let nr = frame.rax;
     let (a0, a1, a2, a3, a4, a5) = (
         frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
     );
-    let _ = a5;
     let ret = match nr {
         // --- process / thread / exec / wait: need the full frame ---
         SYS_FORK | SYS_VFORK => crate::user::linux_fork(frame),
@@ -280,13 +307,25 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_TGKILL => user::terminate(128 + (a2 & 0x7f)),
         // --- memory ---
         SYS_MMAP => sys_mmap(pid, a0, a1, a3),
-        SYS_MUNMAP => 0, // leak for now — the address space is reclaimed at process exit
-        SYS_MPROTECT => 0, // segments already carry W^X; JIT toggling comes later (P7)
+        // munmap/mprotect are no-ops that touch NO page tables yet (the address space is reclaimed at
+        // process exit; segments already carry W^X), so they need no mm lock. When they gain real
+        // behaviour (Node Stage 3) they must run under `process::with_active_mm_lock`, like mmap/brk.
+        SYS_MUNMAP => 0,
+        SYS_MPROTECT => 0,
         SYS_BRK => sys_brk(pid, a0),
         // --- process / thread / signals ---
         SYS_ARCH_PRCTL => sys_arch_prctl(a0, a1),
-        SYS_SET_TID_ADDRESS => pid,
+        // Record `tidptr` as this thread's `clear_child_tid` (musl passes it so `pthread_join` can
+        // futex-wait on the joinee's tid word), and return the caller's own tid — per the ABI.
+        SYS_SET_TID_ADDRESS => {
+            let tid = crate::sched::thread::current_tid();
+            set_thread_clear_child_tid(tid, a0);
+            tid
+        }
         SYS_SET_ROBUST_LIST => 0,
+        // `futex` — the kernel wait-queue that backs musl's mutex/condvar/`pthread_join`. `a0`=uaddr,
+        // `a1`=op(+flags), `a2`=val/count, `a3`=`timespec*` (WAIT forms), `a5`=bitset (BITSET forms).
+        SYS_FUTEX => futex::futex_op(a0, a1, a2, a3, a5),
         SYS_RSEQ => (-ENOSYS) as u64,
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0, // no signals yet (P3)
         SYS_IOCTL => sys_ioctl(pid, a0, a1, a2),
@@ -296,7 +335,8 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
             0
         }
         SYS_NANOSLEEP => 0,
-        SYS_GETPID | SYS_GETTID => pid,
+        SYS_GETPID => pid, // the process id == this thread group's `tgid`
+        SYS_GETTID => crate::sched::thread::current_tid(), // this thread's own id
         SYS_GETPPID => 1,
         SYS_GETUID | SYS_GETEUID => crate::env::get_uid(pid) as u64,
         SYS_GETGID | SYS_GETEGID => 0,
@@ -305,7 +345,10 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
         SYS_CLOCK_GETTIME => sys_clock_gettime(pid, a0, a1),
         SYS_GETRANDOM => sys_getrandom(pid, a0, a1),
         SYS_PRLIMIT64 => 0,
-        SYS_EXIT | SYS_EXIT_GROUP => user::terminate(a0 & 0xFF),
+        // `exit` ends only THIS thread (teardown-if-last); `exit_group` ends the whole thread group
+        // (kill siblings, last one out does the process teardown) — musl's process exit.
+        SYS_EXIT => user::terminate(a0 & 0xFF),
+        SYS_EXIT_GROUP => user::terminate_group(a0 & 0xFF),
         other => {
             crate::serial_println!("linux: unimplemented syscall {other} (pid {pid})");
             (-ENOSYS) as u64
@@ -367,17 +410,16 @@ pub fn tap() -> alloc::vec::Vec<u8> {
 
 /// `mmap(addr, len, prot, flags, ...)` — anonymous private memory only (what a static binary's
 /// allocator + thread stacks need). Bump-allocates from a per-process region.
+///
+/// The whole reserve → map → flush sequence runs under the address space's `mm` lock (Cornerstone 3),
+/// so a sibling thread's concurrent `mmap`/`brk`/fault on another core serializes instead of racing
+/// the shared `MMAP_NEXT` bookkeeping + page tables. The lock is ABOVE the MEMORY lock taken by
+/// `with_active_mapper` inside it (mm > MEMORY ordering; never the reverse).
 fn sys_mmap(pid: u64, _addr: u64, len: u64, prot: u64) -> u64 {
     let len = (len + 0xFFF) & !0xFFF;
     if len == 0 || len > (1 << 32) {
         return (-EINVAL) as u64;
     }
-    let start = x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut m = MMAP_NEXT.lock();
-        let cur = *m.entry(pid).or_insert(MMAP_BASE);
-        m.insert(pid, cur + len);
-        cur
-    });
     let mut flags = PageTableFlags::PRESENT | PageTableFlags::USER_ACCESSIBLE;
     if prot & 0x2 != 0 {
         flags |= PageTableFlags::WRITABLE; // PROT_WRITE
@@ -385,47 +427,62 @@ fn sys_mmap(pid: u64, _addr: u64, len: u64, prot: u64) -> u64 {
     if prot & 0x4 == 0 {
         flags |= PageTableFlags::NO_EXECUTE; // not PROT_EXEC
     }
-    // Map into the *running process's* (active CR3) address space.
-    let ok = crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
-        user::map_user_range(mapper, fa, phys_offset, start, len / 0x1000, flags);
-        true
+    crate::process::with_active_mm_lock(|| {
+        // Reserve this thread's region (tgid-keyed `MMAP_NEXT`) and map it, atomically w.r.t. siblings.
+        let start = {
+            let mut m = MMAP_NEXT.lock();
+            let cur = *m.entry(pid).or_insert(MMAP_BASE);
+            m.insert(pid, cur + len);
+            cur
+        };
+        // Map into the *running process's* (active CR3) address space.
+        let ok = crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
+            user::map_user_range(mapper, fa, phys_offset, start, len / 0x1000, flags);
+            true
+        })
+        .unwrap_or(false);
+        x86_64::instructions::tlb::flush_all();
+        if ok {
+            start
+        } else {
+            (-EINVAL) as u64
+        }
     })
-    .unwrap_or(false);
-    x86_64::instructions::tlb::flush_all();
-    if ok {
-        start
-    } else {
-        (-EINVAL) as u64
-    }
 }
 
 /// `brk(addr)` — grow/query the program break; maps new pages on growth.
+///
+/// The whole read-`cur` → map → write-`cur` sequence runs under the address space's `mm` lock
+/// (Cornerstone 3): without it two sibling threads growing the shared break on different cores can
+/// read the same `cur`, each map from it, and lost-update the stored break. Holding the lock across
+/// the trio makes each `brk` atomic w.r.t. siblings. The lock is ABOVE the MEMORY lock taken by
+/// `with_active_mapper` inside it (mm > MEMORY ordering; never the reverse).
 fn sys_brk(pid: u64, addr: u64) -> u64 {
-    let cur = x86_64::instructions::interrupts::without_interrupts(|| {
-        *BRK.lock().get(&pid).unwrap_or(&0)
-    });
-    // A query (addr == 0), a shrink/no-op (addr <= cur), or an out-of-range target all report the
-    // current break unchanged — Linux `brk` returns the old break on failure. Bounding `addr` below
-    // `USER_ADDR_END` keeps `map_user_range`/`VirtAddr::new` from ever seeing a non-canonical page
-    // (a crafted non-canonical `addr` would otherwise panic the kernel — DoS).
-    if addr == 0 || addr <= cur || addr >= user::USER_ADDR_END {
-        return cur;
-    }
-    let old_page = (cur + 0xFFF) & !0xFFF;
-    let new_page = (addr + 0xFFF) & !0xFFF;
-    if new_page > old_page {
-        let pages = (new_page - old_page) / 0x1000;
-        let flags = PageTableFlags::PRESENT
-            | PageTableFlags::WRITABLE
-            | PageTableFlags::USER_ACCESSIBLE
-            | PageTableFlags::NO_EXECUTE;
-        crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
-            user::map_user_range(mapper, fa, phys_offset, old_page, pages, flags);
-        });
-        x86_64::instructions::tlb::flush_all();
-    }
-    x86_64::instructions::interrupts::without_interrupts(|| BRK.lock().insert(pid, addr));
-    addr
+    crate::process::with_active_mm_lock(|| {
+        let cur = *BRK.lock().get(&pid).unwrap_or(&0);
+        // A query (addr == 0), a shrink/no-op (addr <= cur), or an out-of-range target all report the
+        // current break unchanged — Linux `brk` returns the old break on failure. Bounding `addr` below
+        // `USER_ADDR_END` keeps `map_user_range`/`VirtAddr::new` from ever seeing a non-canonical page
+        // (a crafted non-canonical `addr` would otherwise panic the kernel — DoS).
+        if addr == 0 || addr <= cur || addr >= user::USER_ADDR_END {
+            return cur;
+        }
+        let old_page = (cur + 0xFFF) & !0xFFF;
+        let new_page = (addr + 0xFFF) & !0xFFF;
+        if new_page > old_page {
+            let pages = (new_page - old_page) / 0x1000;
+            let flags = PageTableFlags::PRESENT
+                | PageTableFlags::WRITABLE
+                | PageTableFlags::USER_ACCESSIBLE
+                | PageTableFlags::NO_EXECUTE;
+            crate::memory::with_active_mapper(|mapper, fa, phys_offset| {
+                user::map_user_range(mapper, fa, phys_offset, old_page, pages, flags);
+            });
+            x86_64::instructions::tlb::flush_all();
+        }
+        BRK.lock().insert(pid, addr);
+        addr
+    })
 }
 
 /// `arch_prctl(code, addr)` — set the FS/GS base (musl uses FS for its thread pointer / TLS).

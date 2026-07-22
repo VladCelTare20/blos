@@ -174,10 +174,83 @@ unsafe fn mark_parent_cow(frame: PhysFrame, level: u8, phys_offset: u64) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Per-address-space `mm` lock (Node Stage 1, Cornerstone 3) — thread-safe page tables.
+//
+// Once two threads of one process run concurrently under one `cr3` on DIFFERENT physical cores,
+// BlOS's single-threaded memory assumptions become races: the lock-free page-table walks
+// (`user_range_mapped`, `cow_fault`) and the multi-section mm bookkeeping (`brk`'s read → map →
+// write; `mmap`'s reserve → map) can interleave across cores. This lock mirrors Linux's per-`mm`
+// `mmap_lock`: it serializes every page-table READ or MUTATE of one address space so concurrent
+// sibling threads take turns instead of corrupting each other.
+//
+// KEYED BY `cr3` — the L4 physical address. Every thread of a group shares one `cr3`, so they all
+// share ONE lock (the whole point). The active `cr3` (`Cr3::read()`) is the calling/faulting
+// thread's own, readable with no other lock — so the key needs neither `SCHED` nor the tgid map.
+// A fixed pool of shards (hashed by `cr3 >> 12`) realizes "one lock per address space" without a
+// per-fault heap allocation; two distinct live address spaces that collide on a shard merely take
+// turns (always correct, never a deadlock — see the ordering rules below).
+//
+// LOCK ORDERING (top → bottom; acquiring downward only, NEVER upward):
+//     mm-lock  >  MEMORY (global mapper + frame allocator)  >  FRAME_REFS
+// Every mm-lock holder (`cow_fault`, `user_range_mapped`, `sys_mmap`, `sys_brk`) takes the mm-lock
+// FIRST, then calls `memory::with_global`/`with_active_mapper` (the MEMORY lock) INSIDE it — so an
+// `allocate_frame` under the lock is fine. The inverse (MEMORY held, then acquiring the mm-lock) is
+// FORBIDDEN and audited absent: no `with_global`/`with_active_mapper` closure, and no code they call
+// (`map_user_range`, `copy_to_user`, `frame_unref`, …), ever acquires an mm-lock. That single rule
+// makes the shard pool AB-BA-free even across colliding address spaces.
+//
+// DISCIPLINE (violating any of these wedges the kernel):
+//   * Taken with interrupts OFF (`without_interrupts`), following the SCHED/PROC_TABLE rule. Both
+//     entry paths are already IF=0 — syscalls (int 0x80 / SFMASK clear IF, never re-enabled) and the
+//     page-fault handler (interrupt gate) — so this is belt-and-suspenders that also keeps the hold
+//     from being preempted (bounded critical section).
+//   * NEVER held across a block/yield/schedule. The wrapped operations never block: `allocate_frame`
+//     panics on OOM (it does not wait), and nothing here yields. The lock covers only the table
+//     read/mutate + its bookkeeping.
+//   * Not re-entrant on one thread. No mm-lock holder faults on its own user pages (all writes here
+//     go through the physical-memory map, never a user vaddr) or calls another mm-lock taker, so
+//     `cow_fault` can never re-enter a lock the same thread already holds. A syscall that validates a
+//     user buffer (`user_range_mapped`) RELEASES the lock before the later user access that might COW-
+//     fault, so that fault's `cow_fault` acquires a free lock — no self-deadlock.
+const MM_LOCK_SHARDS: usize = 64;
+static MM_LOCKS: [Mutex<()>; MM_LOCK_SHARDS] = [const { Mutex::new(()) }; MM_LOCK_SHARDS];
+
+/// Shard index for address space `cr3` (page-aligned physical address → frame number → shard).
+fn mm_shard(cr3: u64) -> usize {
+    ((cr3 >> 12) as usize) & (MM_LOCK_SHARDS - 1)
+}
+
+/// Run `f` while holding the per-address-space `mm` lock for `cr3`, interrupts masked. `f` MUST NOT
+/// block, yield, or acquire the mm-lock again; it MAY take the MEMORY lock (mm > MEMORY ordering).
+pub fn with_mm_lock<R>(cr3: u64, f: impl FnOnce() -> R) -> R {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let _guard = MM_LOCKS[mm_shard(cr3)].lock();
+        f()
+    })
+}
+
+/// Run `f` while holding the mm lock for the **currently active** address space (`Cr3::read()`) — the
+/// calling process's own during a syscall, the faulting thread's own in the page-fault handler.
+pub fn with_active_mm_lock<R>(f: impl FnOnce() -> R) -> R {
+    let cr3 = Cr3::read().0.start_address().as_u64();
+    with_mm_lock(cr3, f)
+}
+
 /// Handle a copy-on-write page fault: if `cr2` lies on a present, read-only page marked `COW` in
 /// the active address space, give the faulting process a private, writable copy of it and report
 /// `true` (the faulting instruction should be retried). Any other fault returns `false` (not COW).
+///
+/// Runs under the faulting thread's [`mm` lock](with_active_mm_lock) (IF=0 in the page-fault handler):
+/// a concurrent sibling fault or `mmap`/`brk` on another core SERIALIZES here rather than racing the
+/// shared page tables. The lock is taken ABOVE the MEMORY lock (`with_global` inside) — never the
+/// reverse — and the copy/alloc under it touch only the physical map, so they cannot re-fault.
 pub fn cow_fault(cr2: VirtAddr) -> bool {
+    with_active_mm_lock(|| cow_fault_locked(cr2))
+}
+
+/// The body of [`cow_fault`], run with the address space's `mm` lock already held.
+fn cow_fault_locked(cr2: VirtAddr) -> bool {
     let (l4_frame, _) = Cr3::read();
     let idx = [
         usize::from(cr2.p4_index()),
@@ -253,6 +326,12 @@ pub fn cow_fault(cr2: VirtAddr) -> bool {
 /// write to it faults with `PROTECTION_VIOLATION | CAUSED_BY_WRITE`, which [`cow_fault`] resolves
 /// transparently. The caller (`user_bytes`) has already confined `[start, start+len)` to the user
 /// address window and bounded `len`, so no overflow occurs here.
+///
+/// The walk runs under the address space's [`mm` lock](with_active_mm_lock) (Cornerstone 3): a sibling
+/// thread `mmap`/`brk`-ing the SAME tables on another core serializes here instead of the walk reading
+/// half-linked intermediate tables. The lock scope is ONLY the walk — it is released before the caller
+/// dereferences the (now-validated) pointer, so a later COW write-fault's `cow_fault` re-takes a free
+/// lock rather than self-deadlocking.
 pub fn user_range_mapped(start: u64, len: u64, write: bool) -> bool {
     if len == 0 {
         return true; // an empty slice dereferences nothing
@@ -261,48 +340,51 @@ pub fn user_range_mapped(start: u64, len: u64, write: bool) -> bool {
     if phys_offset == 0 {
         return false; // paging not initialized — cannot vouch for any pointer
     }
-    // The current address space's L4 table — the process making this syscall. Reading CR3 (not the
-    // global mapper) means the walk works from any context and needs no lock: a process is single
-    // threaded, so nothing else mutates its own page tables while it is in this syscall.
-    let (l4_frame, _) = Cr3::read();
-    let first_page = start / 4096;
-    let last_page = (start + len - 1) / 4096;
-    for page in first_page..=last_page {
-        let va = VirtAddr::new(page * 4096);
-        let idx = [
-            usize::from(va.p4_index()),
-            usize::from(va.p3_index()),
-            usize::from(va.p2_index()),
-            usize::from(va.p1_index()),
-        ];
-        let mut frame = l4_frame;
-        let mut mapped = false;
-        for (level, &i) in idx.iter().enumerate() {
-            // SAFETY: `frame` is a live table in the active address space, via the phys map.
-            let table =
-                unsafe { &*((phys_offset + frame.start_address().as_u64()) as *const PageTable) };
-            let e = &table[i];
-            let f = e.flags();
-            if !f.contains(PageTableFlags::PRESENT) {
-                break; // a gap anywhere on the walk ⇒ this page is unmapped
+    with_active_mm_lock(|| {
+        // The current address space's L4 table — the process making this syscall. Reading CR3 (not the
+        // global mapper) keeps the walk usable from any context; the mm lock (above) serializes it
+        // against a concurrent sibling mutating these same tables from another core.
+        let (l4_frame, _) = Cr3::read();
+        let first_page = start / 4096;
+        let last_page = (start + len - 1) / 4096;
+        for page in first_page..=last_page {
+            let va = VirtAddr::new(page * 4096);
+            let idx = [
+                usize::from(va.p4_index()),
+                usize::from(va.p3_index()),
+                usize::from(va.p2_index()),
+                usize::from(va.p1_index()),
+            ];
+            let mut frame = l4_frame;
+            let mut mapped = false;
+            for (level, &i) in idx.iter().enumerate() {
+                // SAFETY: `frame` is a live table in the active address space, via the phys map.
+                let table = unsafe {
+                    &*((phys_offset + frame.start_address().as_u64()) as *const PageTable)
+                };
+                let e = &table[i];
+                let f = e.flags();
+                if !f.contains(PageTableFlags::PRESENT) {
+                    break; // a gap anywhere on the walk ⇒ this page is unmapped
+                }
+                let is_leaf = level == 3 || f.contains(PageTableFlags::HUGE_PAGE);
+                if is_leaf {
+                    // The leaf must be user-accessible (never let a syscall touch kernel memory on
+                    // userspace's behalf) and, for a write, writable — or COW, which resolves on the
+                    // write fault.
+                    mapped = f.contains(PageTableFlags::USER_ACCESSIBLE)
+                        && (!write || f.contains(PageTableFlags::WRITABLE) || f.contains(COW));
+                    break;
+                }
+                let Ok(next) = e.frame() else { break };
+                frame = next;
             }
-            let is_leaf = level == 3 || f.contains(PageTableFlags::HUGE_PAGE);
-            if is_leaf {
-                // The leaf must be user-accessible (never let a syscall touch kernel memory on
-                // userspace's behalf) and, for a write, writable — or COW, which resolves on the
-                // write fault.
-                mapped = f.contains(PageTableFlags::USER_ACCESSIBLE)
-                    && (!write || f.contains(PageTableFlags::WRITABLE) || f.contains(COW));
-                break;
+            if !mapped {
+                return false;
             }
-            let Ok(next) = e.frame() else { break };
-            frame = next;
         }
-        if !mapped {
-            return false;
-        }
-    }
-    true
+        true
+    })
 }
 
 static NEXT_PID: AtomicU64 = AtomicU64::new(1);
@@ -311,6 +393,67 @@ static NEXT_PID: AtomicU64 = AtomicU64::new(1);
 pub struct AddressSpace {
     l4_frame: PhysFrame,
     phys_offset: u64,
+}
+
+/// Per-address-space **live-thread refcount**, keyed by CR3 (the L4 frame's physical address).
+///
+/// A single-threaded process owns its address space alone: it is registered with count 1 when its
+/// address space is created ([`AddressSpace::new`]) and reclaimed when that reaches 0 — exactly the
+/// pre-thread "one process, one CR3" lifetime. Shared-address-space threads
+/// (`CLONE_VM|CLONE_THREAD`, Cornerstone 2) bump the count on creation ([`as_add_thread`]) and drop
+/// it on exit ([`as_thread_exiting`]), so a sibling's exit never frees the address space out from
+/// under a still-running thread: the page tables are freed only by the *last* thread out (the reap
+/// path gates on [`as_live_threads`] == 0). Entries are removed when the space is freed
+/// ([`AddressSpace::free`]) so a recycled CR3 frame never inherits a stale count.
+static AS_LIVE_THREADS: Mutex<BTreeMap<u64, usize>> = Mutex::new(BTreeMap::new());
+
+/// Register a freshly created address space (`cr3`) with a live-thread count of 1 — its initial
+/// (and, until a `CLONE_THREAD`, only) thread.
+fn as_register(cr3: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        AS_LIVE_THREADS.lock().insert(cr3, 1);
+    });
+}
+
+/// Drop `cr3`'s refcount entry entirely (the address space is being freed). Idempotent.
+fn as_unregister(cr3: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        AS_LIVE_THREADS.lock().remove(&cr3);
+    });
+}
+
+/// A new thread joined the group sharing `cr3` (a `CLONE_THREAD` child — Cornerstone 2). Bumps the
+/// live-thread count so the address space outlives every sibling's exit. (Registers at 1 first if
+/// the space somehow wasn't registered, then increments — defensive; `new` always registers.)
+pub fn as_add_thread(cr3: u64) {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        *AS_LIVE_THREADS.lock().entry(cr3).or_insert(1) += 1;
+    });
+}
+
+/// A thread of the group sharing `cr3` is exiting: decrement the live-thread count. Returns the
+/// number of threads still alive afterward (0 = the last one just left, so the address space may be
+/// reclaimed). A no-op returning 0 for an unregistered `cr3`, preserving the pre-refcount
+/// free-on-exit behavior.
+pub fn as_thread_exiting(cr3: u64) -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        let mut m = AS_LIVE_THREADS.lock();
+        match m.get_mut(&cr3) {
+            Some(c) => {
+                *c = c.saturating_sub(1);
+                *c
+            }
+            None => 0,
+        }
+    })
+}
+
+/// The number of live threads still sharing the address space `cr3` (0 if unregistered — matches the
+/// historical single-owner behavior). The reap path frees a queued CR3 only when this is 0.
+pub fn as_live_threads(cr3: u64) -> usize {
+    x86_64::instructions::interrupts::without_interrupts(|| {
+        AS_LIVE_THREADS.lock().get(&cr3).copied().unwrap_or(0)
+    })
 }
 
 impl AddressSpace {
@@ -355,10 +498,14 @@ impl AddressSpace {
                 new_l4[i].set_addr(entry.addr(), entry.flags());
             }
         }
-        Some(AddressSpace {
+        let space = AddressSpace {
             l4_frame: frame,
             phys_offset,
-        })
+        };
+        // A new address space starts life with a single live thread (its creator). Shared-address-
+        // space clones (Cornerstone 2) bump this; the reap path frees the space only at 0.
+        as_register(space.cr3());
+        Some(space)
     }
 
     /// This address space's CR3 value (its L4 frame's physical address).
@@ -447,6 +594,9 @@ impl AddressSpace {
     /// The address space must no longer be active (its CR3 loaded on no core) and no thread may
     /// still use it.
     pub unsafe fn free(self, fa: &mut impl FrameDeallocator<Size4KiB>) {
+        // Drop this space's live-thread refcount entry: the frame is going back to the allocator and
+        // must not carry a stale count into a future address space that recycles it.
+        as_unregister(self.cr3());
         let l4 =
             &*((self.phys_offset + self.l4_frame.start_address().as_u64()) as *const PageTable);
         for i in 0..KERNEL_L4_START {
@@ -478,6 +628,13 @@ pub struct Process {
     pub entry: u64,
     address_space: AddressSpace,
     stack_top: u64,
+    /// `Some(brk)` for a **Linux**-personality process: its Linux bookkeeping (`LINUX_PIDS`, `brk`,
+    /// mmap high-water, vfs) is registered at [`spawn`](Self::spawn) time under the *actual*
+    /// scheduler tid the leader runs as — NOT the `pid` field, which comes from a separate counter
+    /// and equals the scheduler tid only by single-threaded lockstep (a `CLONE_THREAD` child breaks
+    /// that lockstep). Keying by the real tid is what lets threads share one process identity. `None`
+    /// for a native process (no Linux bookkeeping).
+    linux_brk: Option<u64>,
 }
 
 impl Process {
@@ -506,13 +663,29 @@ impl Process {
     /// explicit [`AddressSpace::free`] once the process has exited — e.g. by
     /// [`crate::user::run_program`]).
     pub fn spawn(self) -> u64 {
-        crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top)
+        // Interrupts off across spawn + Linux marking so the leader (queued on this core) cannot be
+        // scheduled — and issue a syscall that finds itself unmarked (routed as native, not Linux) —
+        // before its Linux identity is registered under its real scheduler tid.
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            let tid = crate::sched::thread::spawn_user(self.cr3(), self.entry, self.stack_top);
+            if let Some(brk) = self.linux_brk {
+                crate::linux::mark(tid, brk);
+            }
+            tid
+        })
     }
 
     /// Like [`Process::spawn`], but place the userspace thread on the core with APIC id
     /// `apic_id`, so processes run in parallel across cores. Returns its process id.
     pub fn spawn_on(self, apic_id: u8) -> u64 {
-        crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top)
+        let tid =
+            crate::sched::thread::spawn_user_on(apic_id, self.cr3(), self.entry, self.stack_top);
+        // A Linux process placed on another core registers its Linux identity under its real tid.
+        // (Native processes — the only current `spawn_on` users — have `linux_brk == None`.)
+        if let Some(brk) = self.linux_brk {
+            crate::linux::mark(tid, brk);
+        }
+        tid
     }
 
     /// Load an ELF into a fresh, isolated address space, with no command-line arguments (`argc`
@@ -541,6 +714,7 @@ impl Process {
             address_space,
             entry,
             stack_top,
+            linux_brk: None,
         })
     }
 
@@ -559,13 +733,17 @@ impl Process {
         let (UserImage { entry, stack_top }, brk) = address_space.with_mapper(|mapper| {
             crate::linux::load(elf, mapper, fa, phys_offset, argv, envp, path)
         })?;
+        // NB: the Linux bookkeeping (`LINUX_PIDS`/`brk`/mmap/vfs) is registered at `spawn` time,
+        // under the *actual* scheduler tid the leader runs as — see `linux_brk` on `Process` and
+        // `spawn`. Marking here (under this separately-minted `pid`) would only match the runtime
+        // tid by single-threaded lockstep, which a `CLONE_THREAD` child breaks.
         let pid = NEXT_PID.fetch_add(1, Ordering::Relaxed);
-        crate::linux::mark(pid, brk);
         Some(Process {
             pid,
             address_space,
             entry,
             stack_top,
+            linux_brk: Some(brk),
         })
     }
 

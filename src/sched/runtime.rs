@@ -192,6 +192,29 @@ pub fn spawn_thread_balanced(entry: extern "C" fn() -> !) {
     super::thread::spawn_on(target, entry);
 }
 
+/// Pick an ONLINE, scheduler-ready core to place a new userspace **clone-thread** on, preferring one
+/// **other than** `exclude_apic` (the leader's core) so a process's threads land on DIFFERENT physical
+/// cores and run in genuine parallel (what Node's libuv/V8 threadpool needs). Among eligible peers it
+/// chooses the least-loaded (fewest runnable threads). Falls back to `exclude_apic` itself when it is
+/// the only online, scheduler-ready core — e.g. a single-core boot — or before the topology is known.
+/// Placement is fixed at spawn (userspace threads never migrate: RSP0 lives in one core's TSS).
+pub fn pick_clone_core(exclude_apic: u8) -> u8 {
+    let Ok(apic_ids) = APIC_IDS.try_get() else {
+        return exclude_apic;
+    };
+    apic_ids
+        .iter()
+        .copied()
+        .enumerate()
+        .filter(|&(i, a)| a != exclude_apic && is_online(i))
+        // Skip cores whose scheduler has not started (runnable_count == usize::MAX).
+        .map(|(_, a)| (super::thread::runnable_count(a), a))
+        .filter(|&(load, _)| load != usize::MAX)
+        .min_by_key(|&(load, _)| load)
+        .map(|(_, a)| a)
+        .unwrap_or(exclude_apic)
+}
+
 /// Spawn a future as a new task on the runtime.
 pub fn spawn(future: impl Future<Output = ()> + Send + 'static) {
     schedule(Task::new(future));
@@ -474,10 +497,18 @@ pub fn run(cpu_index: usize) -> ! {
                 apic::timer_rearm();
                 super::thread::yield_now();
             }
-            // Idle: try to pull a compute thread from an overloaded peer (active balancing)
-            // before parking; if one migrates, loop back and run it.
-            None if try_migrate_thread() => {}
-            None => park(cpu_index),
+            // Idle: reclaim any thread that finished on this core (freeing its stack and, if it was
+            // its orphan group's last thread out, queuing the shared cr3 for reclaim) — a core with
+            // nothing else to run never yields into `schedule`, so without this a clone-thread placed
+            // here (Cornerstone 3) that exits as its group's last would linger un-reclaimed until the
+            // core is next used. Then try to pull a compute thread from an overloaded peer (active
+            // balancing) before parking; if one migrates, loop back and run it.
+            None => {
+                super::thread::reclaim_finished();
+                if !try_migrate_thread() {
+                    park(cpu_index);
+                }
+            }
         }
     }
 }

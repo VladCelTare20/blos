@@ -210,6 +210,10 @@ name = "wx"
 harness = false
 
 [[test]]
+name = "user_fault_kill"
+harness = false
+
+[[test]]
 name = "reclaim"
 harness = false
 
@@ -370,6 +374,38 @@ harness = false
 
 [[test]]
 name = "linux_net"
+harness = false
+
+[[test]]
+name = "tgid"
+harness = false
+
+[[test]]
+name = "thread_clone"
+harness = false
+
+[[test]]
+name = "thread_reclaim_order"
+harness = false
+
+[[test]]
+name = "thread_reap_race"
+harness = false
+
+[[test]]
+name = "thread_mm"
+harness = false
+
+[[test]]
+name = "futex"
+harness = false
+
+[[test]]
+name = "pthreads"
+harness = false
+
+[[test]]
+name = "fpu_threads"
 harness = false
 
 [[test]]

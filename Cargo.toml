@@ -393,6 +393,10 @@ name = "futex"
 harness = false
 
 [[test]]
+name = "pthreads"
+harness = false
+
+[[test]]
 name = "tls"
 harness = false
 

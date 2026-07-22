@@ -12,9 +12,9 @@ out="$here/../tests/fixtures"
 target="x86_64-unknown-linux-musl"
 flags=(--edition 2021 --target "$target" -C target-feature=+crt-static -C opt-level=z -C panic=abort)
 
-build() {  # build <source.rs> <fixture-name>
+build() {  # build <source.rs> <fixture-name> [extra rustc flags...]
   echo "  rustc $1 -> tests/fixtures/$2"
-  rustc "${flags[@]}" "$here/$1" -o "$out/$2"
+  rustc "${flags[@]}" "${@:3}" "$here/$1" -o "$out/$2"
   strip "$out/$2"
 }
 
@@ -24,5 +24,11 @@ build bsh.rs         linux_bsh         # interactive shell (REPL, PATH, redirect
 build linux_sh.rs    linux_sh          # P4 fixture: minimal isatty/fork/exec shell
 build linux_proc.rs  linux_proc        # P3 fixture: fork + execve + wait4
 build linux_net.rs   linux_net         # P7 fixture: TCP client (socket/connect/read/write)
+# Node-Stage-1 capstone: a REAL multi-threaded std program (musl pthreads/futex: mutex+condvar+join+
+# TLS). Built panic=unwind (std's native config for this target) so it faithfully models a real
+# pthreads program: a panicking worker unwinds to its thread boundary and is reported via join,
+# rather than aborting the whole process as the file-wide panic=abort would. (Both link; unwind is
+# the faithful choice and also yields a ~10× smaller binary.)
+build pthreads.rs    pthreads          -C panic=unwind   # capstone: mutex/condvar/join/TLS across cores
 echo "Done. Sizes:"
-ls -la "$out"/linux_{coreutils,bsh,sh,proc,net}
+ls -la "$out"/linux_{coreutils,bsh,sh,proc,net} "$out"/pthreads

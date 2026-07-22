@@ -118,6 +118,10 @@ extern "C" fn ap_entry(cpu_index: u64) -> ! {
     // The bootloader set CR0.WP on the BSP only; this AP must set it itself so supervisor writes to
     // read-only (copy-on-write) pages trap instead of silently corrupting a shared frame.
     crate::enable_write_protect();
+    // The trampoline only turned on CR4.PAE. Firmware enabled SSE on the BSP, but not here — so a
+    // userspace thread placed on this AP (Cornerstone 3 spreads clone-threads across cores) would
+    // #UD/#NM on its first XMM instruction and double-fault. Enable SSE so ring-3 SSE runs.
+    crate::enable_sse();
     crate::gdt::init_ap();
     crate::interrupts::init_idt();
     crate::user::syscall_init(); // enable the syscall/sysret fast path on this AP too

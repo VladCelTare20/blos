@@ -102,6 +102,7 @@ pub fn exit_qemu(exit_code: QemuExitCode) -> ! {
 pub fn init() {
     enable_no_execute();
     enable_write_protect();
+    enable_sse();
     gdt::init();
     interrupts::init_idt();
     user::syscall_init();
@@ -129,6 +130,30 @@ pub fn enable_write_protect() {
     // SAFETY: sets WP; read-only pages become read-only for ring 0 as well, never the reverse.
     unsafe {
         Cr0::update(|f| f.insert(Cr0Flags::WRITE_PROTECT));
+    }
+}
+
+/// Enable SSE on this core (`CR0.MP=1`, `CR0.EM=0`, `CR0.TS=0`, `CR4.OSFXSR=1`, `CR4.OSXMMEXCPT=1`)
+/// so **userspace** SSE instructions execute instead of faulting. The kernel itself is built
+/// `+soft-float` (no XMM — see `x86_64-blos.json`), but the Linux-personality binaries we run are
+/// ordinary SSE-using code (any x86_64 libc/`std` uses `movaps`/`pxor`/… pervasively). Firmware left
+/// SSE enabled on the BSP, which is why single-threaded Linux programs ran there; but the AP
+/// trampoline ([`crate::smp`]) only turns on CR4.PAE, so a userspace thread scheduled onto an AP
+/// (Cornerstone 3 places clone-threads cross-core) hit its first XMM instruction with SSE disabled
+/// and #UD/#NM'd into a double fault. Enabling it uniformly on every core — BSP and AP — fixes that
+/// and makes the invariant explicit rather than firmware-dependent. Idempotent.
+pub fn enable_sse() {
+    use x86_64::registers::control::{Cr0, Cr0Flags, Cr4, Cr4Flags};
+    // SAFETY: clears CR0.EM (SSE would otherwise #UD) and CR0.TS (would #NM), sets CR0.MP, and sets
+    // CR4.OSFXSR (OS uses FXSAVE/FXRSTOR) + CR4.OSXMMEXCPT (unmasked SIMD FP exceptions). The kernel
+    // uses no XMM state itself, so this only affects whether ring-3 SSE runs; it never weakens any
+    // protection. Idempotent — firmware already set this on the BSP.
+    unsafe {
+        Cr0::update(|f| {
+            f.remove(Cr0Flags::EMULATE_COPROCESSOR | Cr0Flags::TASK_SWITCHED);
+            f.insert(Cr0Flags::MONITOR_COPROCESSOR);
+        });
+        Cr4::update(|f| f.insert(Cr4Flags::OSFXSR | Cr4Flags::OSXMMEXCPT_ENABLE));
     }
 }
 

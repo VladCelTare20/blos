@@ -171,6 +171,26 @@ Support `FUTEX_WAIT`(0)/`FUTEX_WAKE`(1) + `FUTEX_PRIVATE_FLAG`(128) (same phys k
 
 ---
 
+### Task 6: Per-thread FPU (SSE/XMM/MXCSR) state save/restore across context switches
+
+**Why (surfaced by the capstone):** T5 enabled userspace SSE on all cores, but the context switch saves only GP registers + RFLAGS — **not XMM/MXCSR**. With SSE now live and threads time-slicing cores, a thread holding a live XMM value across a preemption gets it clobbered by a sibling. The capstone is green only because its hot path is integer-only; V8/Node use SSE/doubles pervasively, so this WILL corrupt fatally on the Node path. This completes threads correctly. Touches the crown-jewel context-switch path — review carefully.
+
+**Files:** `src/sched/thread.rs` (per-`Slot` FPU area + FXSAVE/FXRSTOR at the switch site + new-thread FPU init), maybe `src/lib.rs` (a default-FPU template). Test: `tests/fpu_threads.rs` + a fixture `tests/fixtures/fpu_threads`.
+
+**Interfaces:** Consumes T1–T5. Produces: each thread's XMM/MXCSR survives preemption/switch.
+
+- [ ] **Step 1: Failing test.** `tests/fixtures/fpu_threads` = a static-musl std program: K≥4 threads, each seeds a distinct set of `f64`/SIMD values into locals, then loops doing floating-point work (that keeps values live in XMM across many iterations, forcing preemption windows — e.g. a long `fold`/accumulate) and finally checks its result equals the known-correct value for its seed; any mismatch = FPU state was clobbered across a switch. Print `FPU_OK`/`FPU_FAIL n`. `tests/fpu_threads.rs` runs it (preemption on, threads on multiple cores), taps `FPU_OK`. WITHOUT the save/restore this should intermittently corrupt (FPU_FAIL) — demonstrate it; then the fix makes it reliably `FPU_OK`.
+
+- [ ] **Step 2: Per-thread FPU save area + init.** Add a 16-byte-aligned 512-byte FXSAVE area per `Slot` (a `#[repr(align(16))]` struct, or a `Box<[u8;512]>`). Initialize a new thread's area to a clean default FPU state (capture a template once at boot: `FNINIT` + set `MXCSR=0x1F80` + `FXSAVE` into a static template; copy it into each new Slot's area — so a fresh thread starts with a well-defined FPU/MXCSR).
+
+- [ ] **Step 3: Save/restore at the switch site.** At the context-switch point (`yield_now`'s switch site, where CR3/RSP0/FS_BASE are already handled, thread.rs ~1176), **FXSAVE the outgoing thread's FPU into its Slot area and FXRSTOR the incoming thread's** — gated to user threads (the kernel is soft-float and emits no XMM, so a kernel↔kernel switch needs no FPU work; a user thread's XMM must be saved when switching AWAY so a sibling can't clobber it, and restored when switching back). Use the `x86_64` crate's fxsave/fxrstor or inline asm (`fxsave`/`fxrstor` on a 16-aligned pointer). Ensure the area pointer is 16-aligned and valid; runs with the switch's existing discipline.
+
+- [ ] **Step 4: Green (corruption gone) + heavy verify.** `cargo test --test fpu_threads` reliably `FPU_OK` across several runs. Confirm the T5 `pthreads` capstone still green. No-regression: `for t in smp scheduler preempt user_smp thread_clone thread_mm futex pthreads fork reclaim; do …; done` green. Full `just check` green.
+
+- [ ] **Step 5: Commit.** `feat(sched): per-thread FPU (SSE/XMM/MXCSR) state save/restore across context switches`.
+
+---
+
 ## Self-Review
 - **Spec coverage:** §3.1/3.2/3.5→T1; §3.3→T2; §3.6→T3; §3.4→T4; §4-capstone→T5. All map.
 - **Type/interface consistency:** `tid`/`tgid` + `current_tid()`/`current_tgid()` (T1) used by T2/T4; the AS refcount (T1) used by T2's clone + `terminate`; `spawn_thread_in` (T2) built on T1's Slot; `futex_wake` (T4) called by T1/T2's clear_child_tid path (stubbed in T1, filled in T4); the mm lock (T3) wraps the mm ops threads (T2) exercise.

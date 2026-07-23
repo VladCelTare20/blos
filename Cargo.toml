@@ -381,6 +381,10 @@ name = "linux_timer"
 harness = false
 
 [[test]]
+name = "linux_pipe_wake"
+harness = false
+
+[[test]]
 name = "tgid"
 harness = false
 

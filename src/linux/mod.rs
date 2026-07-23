@@ -410,6 +410,14 @@ pub fn tap() -> alloc::vec::Vec<u8> {
     x86_64::instructions::interrupts::without_interrupts(|| STDOUT_TAP.lock().clone())
 }
 
+/// Total wait-loop turns taken by blocking pipe reads/writes across all pipes (observability /
+/// regression guard). A busy-yield implementation spins this millions of times while a reader waits
+/// on an empty pipe; the `wait_on`-based park takes only a couple of turns per blocking op. Used by
+/// `tests/linux_pipe_wake.rs` to prove the reader PARKS rather than busy-spinning.
+pub fn pipe_wait_turns() -> u64 {
+    vfs::pipe_wait_turns()
+}
+
 /// `mmap(addr, len, prot, flags, ...)` — anonymous private memory only (what a static binary's
 /// allocator + thread stacks need). Bump-allocates from a per-process region.
 ///

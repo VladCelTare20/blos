@@ -8,12 +8,13 @@
 //! write, list, and stat files on BlOS. (Pipes and a real TTY line discipline arrive in P3/P4.)
 
 use crate::fs::{self, FileKind};
+use crate::linux::ready::{wait_on, Readiness};
 use crate::user;
 use alloc::collections::{BTreeMap, VecDeque};
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use spin::Mutex;
 
 // errno values (returned as -errno).
@@ -90,15 +91,36 @@ enum SockState {
     Connected(usize),
 }
 
-/// The shared state of an anonymous pipe: a byte queue plus a count of how many fds hold each end.
+/// The shared state of an anonymous pipe: a byte queue plus a count of how many fds hold each end,
+/// and a [`Readiness`] registry per direction so blocked readers/writers PARK and are woken by the
+/// other side (rather than busy-yield polling — Node Stage 2, Task 4).
 struct Pipe {
     buf: Mutex<VecDeque<u8>>,
     readers: AtomicUsize,
     writers: AtomicUsize,
+    /// Readers parked in [`pipe_read`] on an empty pipe. Woken when a writer appends bytes
+    /// ([`pipe_write`] → `rd.wake()`) or when the LAST writer closes ([`WriteEnd::drop`] → EOF).
+    rd: Readiness,
+    /// Writers parked in [`pipe_write`] on a full buffer. Woken when a reader drains bytes
+    /// ([`pipe_read`] → `wr.wake()`) or when the LAST reader closes ([`ReadEnd::drop`] → EPIPE).
+    wr: Readiness,
 }
 
 /// Largest amount a pipe buffers before a writer blocks (Linux's default is 64 KiB).
 const PIPE_CAPACITY: usize = 64 * 1024;
+
+/// Total wait-loop turns taken by blocking pipe reads/writes (a reader waiting for data/EOF, or a
+/// writer waiting for space). Bumped once per turn a blocking op has to wait. A busy-yield loop spins
+/// this millions of times while a reader waits on an empty pipe; the `wait_on`-based park takes only a
+/// couple of turns per op. Read via [`pipe_wait_turns`] — `tests/linux_pipe_wake.rs` asserts it stays
+/// tiny, proving the reader PARKS rather than busy-spinning, and it guards against a regression back to
+/// busy-yield.
+static PIPE_WAIT_TURNS: AtomicU64 = AtomicU64::new(0);
+
+/// A snapshot of [`PIPE_WAIT_TURNS`].
+pub(super) fn pipe_wait_turns() -> u64 {
+    PIPE_WAIT_TURNS.load(Ordering::Relaxed)
+}
 
 /// A held **read** end of a pipe. `Clone`/`Drop` keep `Pipe::readers` exactly equal to the number
 /// of live read fds — across `dup`, `fork` (the fd table is cloned) and `close` (the entry is
@@ -112,7 +134,12 @@ impl Clone for ReadEnd {
 }
 impl Drop for ReadEnd {
     fn drop(&mut self) {
-        self.0.readers.fetch_sub(1, Ordering::SeqCst);
+        // Publish the reader-gone state (decrement) BEFORE waking — the producer contract. When the
+        // LAST reader closes, a writer parked on a full buffer must wake to observe `readers == 0`
+        // and return `-EPIPE` (its `wait_on` predicate re-reads this same atomic).
+        if self.0.readers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.wr.wake();
+        }
     }
 }
 
@@ -126,7 +153,12 @@ impl Clone for WriteEnd {
 }
 impl Drop for WriteEnd {
     fn drop(&mut self) {
-        self.0.writers.fetch_sub(1, Ordering::SeqCst);
+        // Publish the writer-gone state (decrement) BEFORE waking — the producer contract. When the
+        // LAST writer closes, a reader parked on an empty pipe must wake to observe EOF
+        // (`writers == 0`) and return `0` (its `wait_on` predicate re-reads this same atomic).
+        if self.0.writers.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.rd.wake();
+        }
     }
 }
 
@@ -836,6 +868,8 @@ pub fn pipe2(pid: u64, fds: u64, flags: u32) -> u64 {
         buf: Mutex::new(VecDeque::new()),
         readers: AtomicUsize::new(1),
         writers: AtomicUsize::new(1),
+        rd: Readiness::new(),
+        wr: Readiness::new(),
     });
     let (rfd, wfd) = with_table(pid, |t| {
         let r = t.alloc(Obj::PipeRead(ReadEnd(pipe.clone())), cloexec);
@@ -852,45 +886,61 @@ pub fn pipe2(pid: u64, fds: u64, flags: u32) -> u64 {
     }
 }
 
-/// Read from a pipe's read end. Blocks (cooperatively) while the buffer is empty and at least one
-/// writer remains; returns 0 (EOF) once the last writer has closed.
+/// Read from a pipe's read end. PARKS (via [`wait_on`]) while the buffer is empty and at least one
+/// writer remains, woken by a writer's [`Readiness::wake`] (`pipe.rd`); returns 0 (EOF) once the last
+/// writer has closed. After draining bytes it wakes any writer parked on freed space (`pipe.wr`).
 fn pipe_read(pipe: &Arc<Pipe>, buf: u64, count: u64) -> u64 {
     if count == 0 {
         return 0;
     }
-    loop {
-        let (avail, writers) = x86_64::instructions::interrupts::without_interrupts(|| {
-            (pipe.buf.lock().len(), pipe.writers.load(Ordering::SeqCst))
-        });
-        if avail > 0 {
-            break;
-        }
-        if writers == 0 {
-            return 0; // EOF: every writer has closed
-        }
-        crate::sched::thread::yield_now();
+    // Readable ⇔ data is available OR every writer has closed (EOF). The predicate takes only the
+    // `buf` leaf lock + the `writers` atomic (NEVER a `Readiness` lock, and it is not held across the
+    // park) — the `wait_on` contract. `wait_on` with `deadline: None` returns only once this is true.
+    let mut readable = || {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            !pipe.buf.lock().is_empty() || pipe.writers.load(Ordering::SeqCst) == 0
+        })
+    };
+    if !readable() {
+        PIPE_WAIT_TURNS.fetch_add(1, Ordering::Relaxed);
+        wait_on(&[&pipe.rd], &mut readable, None);
     }
     let Some(dst) = user::user_bytes_mut(buf, count) else {
         return (-EFAULT) as u64;
     };
-    x86_64::instructions::interrupts::without_interrupts(|| {
+    let n = x86_64::instructions::interrupts::without_interrupts(|| {
         let mut b = pipe.buf.lock();
         let n = dst.len().min(b.len());
         for (slot, byte) in dst.iter_mut().zip(b.drain(..n)) {
             *slot = byte;
         }
-        n as u64
-    })
+        n
+    });
+    // Drained bytes freed buffer space (published above under the `buf` lock): wake blocked writers.
+    // (Empty ⇒ EOF ⇒ n == 0 ⇒ nothing freed, no writer to wake.)
+    if n > 0 {
+        pipe.wr.wake();
+    }
+    n as u64
 }
 
-/// Write to a pipe's write end. Blocks while the buffer is full; returns `-EPIPE` if every reader
-/// has closed (with no bytes yet written) — the standard broken-pipe error.
+/// Write to a pipe's write end. PARKS (via [`wait_on`]) while the buffer is full and a reader remains,
+/// woken by a reader's [`Readiness::wake`] (`pipe.wr`); returns `-EPIPE` if every reader has closed
+/// (with no bytes yet written) — the standard broken-pipe error. After appending bytes it wakes any
+/// reader parked on an empty pipe (`pipe.rd`).
 fn pipe_write(pipe: &Arc<Pipe>, buf: u64, count: u64) -> u64 {
     if count == 0 {
         return 0;
     }
     let Some(src) = user::user_bytes(buf, count) else {
         return (-EFAULT) as u64;
+    };
+    // Writable ⇔ the buffer has space OR every reader has closed (then the write breaks with EPIPE).
+    // Same contract as `pipe_read`'s predicate: `buf` leaf lock + `readers` atomic only.
+    let mut writable = || {
+        x86_64::instructions::interrupts::without_interrupts(|| {
+            pipe.buf.lock().len() < PIPE_CAPACITY || pipe.readers.load(Ordering::SeqCst) == 0
+        })
     };
     let mut written = 0usize;
     while written < src.len() {
@@ -909,10 +959,16 @@ fn pipe_write(pipe: &Arc<Pipe>, buf: u64, count: u64) -> u64 {
             n
         });
         if n == 0 {
-            crate::sched::thread::yield_now(); // buffer full — let a reader drain it
+            // Buffer full and a reader remains: park until a reader frees space or the last reader
+            // closes. The re-check inside `wait_on` closes the race with a reader that drains/closes
+            // between the full write above and the park.
+            PIPE_WAIT_TURNS.fetch_add(1, Ordering::Relaxed);
+            wait_on(&[&pipe.wr], &mut writable, None);
             continue;
         }
         written += n;
+        // Appended bytes (published above under the `buf` lock): wake any reader parked on empty.
+        pipe.rd.wake();
     }
     written as u64
 }

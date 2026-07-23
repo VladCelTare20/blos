@@ -67,7 +67,6 @@ use crate::linux::timer::{self, TimerAction};
 /// A per-object readiness registry: the scheduling handles of the threads parked waiting for this
 /// object to become ready. Embed one in each waitable object (pipe/eventfd/timerfd/socket/epoll) and
 /// call [`wake`](Readiness::wake) after publishing new data.
-#[allow(dead_code)] // consumed by Task 4 (pipe retrofit) and Cornerstones 5–6 (eventfd/timerfd/socket/epoll)
 pub(crate) struct Readiness {
     /// `(apic_id, slot)` handles from [`current_handle`](crate::sched::thread::current_handle). A
     /// thread waits on a given object at most once at a time, so a handle appears at most once. The
@@ -75,7 +74,6 @@ pub(crate) struct Readiness {
     waiters: Mutex<Vec<(u8, usize)>>,
 }
 
-#[allow(dead_code)] // consumed by Task 4 (pipe retrofit) and later cornerstones
 impl Readiness {
     /// A fresh, waiter-less registry. `const` so it can back a `static` or be built inside
     /// `Arc::new` at runtime.
@@ -122,12 +120,18 @@ impl Readiness {
 ///
 /// See the module note for the lost-wakeup argument. The `ready` closure typically reads a data leaf
 /// lock (e.g. a pipe buffer length); it must not take a `Readiness` waiter-list lock.
-#[allow(dead_code)] // consumed by Task 4 (blocking pipe read/write) and Cornerstones 5–6
+///
+/// The caller must NOT be the sole runnable context on its core: descheduling relies on
+/// [`yield_now`](crate::sched::thread::yield_now) finding another thread to run (the per-core executor
+/// always is one), so that when a wake makes this thread runnable again it can be switched back to.
 pub(crate) fn wait_on(
     objs: &[&Readiness],
     ready: &mut dyn FnMut() -> bool,
     deadline: Option<u64>,
 ) -> bool {
+    // An empty `objs` with no deadline could never be woken — a caller footgun. (A pure timed sleep
+    // passes an empty `objs` WITH a deadline; that is fine.)
+    debug_assert!(!objs.is_empty() || deadline.is_some());
     // Fast path: already satisfied, or the deadline has already passed — no scheduler interaction.
     if ready() {
         return true;
@@ -196,7 +200,6 @@ pub(crate) fn wait_on(
 /// Remove our handle from every object's waiter list (each under its own `READY` lock) and cancel a
 /// pending timer. Idempotent: a list [`wake`](Readiness::wake) already drained retains nothing, and
 /// [`timer::cancel`] is a no-op once the wheel has fired.
-#[allow(dead_code)] // used only by `wait_on` (dead until Task 4 wires up a consumer)
 fn cleanup(objs: &[&Readiness], handle: (u8, usize), timer_id: Option<u64>) {
     for obj in objs {
         obj.dequeue(handle);

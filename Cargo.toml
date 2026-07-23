@@ -377,6 +377,10 @@ name = "linux_net"
 harness = false
 
 [[test]]
+name = "linux_timer"
+harness = false
+
+[[test]]
 name = "tgid"
 harness = false
 

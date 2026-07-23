@@ -1204,6 +1204,9 @@ pub fn has_other_ready() -> bool {
 /// * Only the executor is runnable: don't re-arm. The timer stops and the core goes tickless
 ///   until a spawn (which re-arms, see [`spawn_prio`]/[`spawn_on`]) or a wake gives it work.
 pub fn on_timer_tick() {
+    // Service the timer wheel FIRST, before any decision to go tickless — so a due deadline
+    // (nanosleep / futex-timeout / timerfd) is delivered on this very tick. Empty-wheel fast path.
+    crate::linux::timer::service_expired();
     if !PREEMPT_ENABLED.load(Ordering::Relaxed) {
         crate::apic::timer_rearm();
         return;
@@ -1218,6 +1221,11 @@ pub fn on_timer_tick() {
         crate::apic::timer_rearm();
         PREEMPTIONS[apic::local::id() as usize].fetch_add(1, Ordering::Relaxed);
         yield_now();
+    } else if crate::linux::timer::has_pending() {
+        // Nothing to preempt, but a timer is still outstanding: keep this core ticking at 1 kHz so
+        // the wheel is serviced within a quantum. A fully idle core with NO pending timer takes the
+        // else-less fall-through here and does not re-arm — staying tickless.
+        crate::apic::timer_rearm();
     }
 }
 

@@ -128,6 +128,7 @@ pub(crate) const ENOTTY: i64 = 25;
 pub(crate) const ETIMEDOUT: i64 = 110;
 
 pub(crate) mod futex;
+pub(crate) mod timer;
 mod vfs;
 
 /// Per-pid "this process runs the Linux ABI" flag, gated by a global atomic so the native syscall
@@ -334,7 +335,7 @@ pub(crate) fn dispatch(frame: &mut crate::user::TrapFrame) {
             crate::sched::thread::yield_now();
             0
         }
-        SYS_NANOSLEEP => 0,
+        SYS_NANOSLEEP => sys_nanosleep(a0, a1),
         SYS_GETPID => pid, // the process id == this thread group's `tgid`
         SYS_GETTID => crate::sched::thread::current_tid(), // this thread's own id
         SYS_GETPPID => 1,
@@ -560,6 +561,30 @@ fn sys_ioctl(pid: u64, fd: u64, request: u64, arg: u64) -> u64 {
         TIOCSPGRP | TIOCSWINSZ => 0,
         _ => (-ENOSYS) as u64,
     }
+}
+
+/// `nanosleep(const timespec* req, timespec* rem)` — park the caller for the requested duration via
+/// the timer wheel. `req` is a relative `struct timespec { u64 tv_sec; u64 tv_nsec; }` (16 bytes),
+/// read through the bounds-checked user path (a wild pointer can never fault the kernel). A NULL
+/// `req` is `-EINVAL`, an unmapped/kernel `req` is `-EFAULT`. On full completion the remaining time
+/// is zero, so — if `rem` is non-NULL — a zeroed timespec is written back (best-effort). We never
+/// return early (no signals yet), so the return is always `0` after the sleep.
+fn sys_nanosleep(req: u64, rem: u64) -> u64 {
+    if req == 0 {
+        return (-EINVAL) as u64;
+    }
+    let Some(bytes) = user::user_bytes(req, 16) else {
+        return (-EFAULT) as u64;
+    };
+    let sec = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let nsec = u64::from_le_bytes(bytes[8..16].try_into().unwrap());
+    let ns = sec.saturating_mul(1_000_000_000).saturating_add(nsec);
+    timer::sleep_ns(ns);
+    if rem != 0 {
+        // Slept the whole interval → zero remaining. Best-effort; a bad `rem` is not fatal.
+        let _ = user::write_user(rem, &[0u8; 16]);
+    }
+    0
 }
 
 /// `clock_gettime(clkid, timespec*)` — fill seconds/nanoseconds from the kernel clock.

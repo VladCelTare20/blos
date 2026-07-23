@@ -128,6 +128,7 @@ pub(crate) const ENOTTY: i64 = 25;
 pub(crate) const ETIMEDOUT: i64 = 110;
 
 pub(crate) mod futex;
+pub(crate) mod ready;
 pub(crate) mod timer;
 mod vfs;
 

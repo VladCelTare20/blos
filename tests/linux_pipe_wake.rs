@@ -13,12 +13,14 @@
 //!
 //! `PIPE_WAKE_OK` proves the wakeup-driven blocking read delivered the writer's bytes across a ~40 ms
 //! wait. The harness then adds the properties measured from the kernel:
-//!   * **The reader PARKED, it did not busy-spin** — the kernel's `pipe_wait_turns()` counter (bumped
-//!     once per wait-loop turn a blocking pipe op takes) barely moved. The OLD busy-yield `pipe_read`
-//!     spun this loop hundreds of thousands of times over the 40 ms wait; the `wait_on` retrofit parks,
-//!     taking only a couple of turns. This is the RED→GREEN discriminator: with busy-yield the
-//!     `turns` assertion FAILS; with the park it passes. It is placement-independent (unlike a
-//!     co-scheduled-counter starvation test on a work-stealing scheduler).
+//!   * **The reader PARKED, it did not busy-spin (coarse signal)** — the kernel's `pipe_wait_turns()`
+//!     counter, bumped once each time a blocking pipe op PARKS, stayed tiny. This is a *coarse*
+//!     parked-vs-spinning signal, not a hard busy-yield guard: it counts parks (one per `wait_on`), so
+//!     a reversion that busy-yields on a free core would still register only a turn or two and read low
+//!     here. The durable evidence that the read genuinely PARKED rather than pegged its core is the
+//!     trio below — the real elapsed wait, the no-wedge concurrent-counter progress, and byte-exact
+//!     delivery. (Those are placement-independent, unlike a co-scheduled-counter starvation test on a
+//!     work-stealing scheduler.)
 //!   * **Real wait elapsed** — the read genuinely blocked for the delayed writer (`>= ~25 ms`), not an
 //!     instant EOF / early return, and did not hang (`<= ~1500 ms`).
 //!   * **Not wedged / no lost wakeup** — a co-scheduled kernel counter on an application processor kept
@@ -137,12 +139,14 @@ fn main(boot_info: &'static mut BootInfo) -> ! {
                  pipe wait-loop turns +{turns}   concurrent counter +{counter_progress}"
             );
 
-            // THE reader PARKED: a busy-yield read would spin the wait loop hundreds of thousands of
-            // times over the ~40 ms wait; the `wait_on` park takes only a couple of turns. (One writer
-            // write with a free buffer adds ~1 more turn at most.)
+            // THE reader PARKED (coarse signal): `pipe_wait_turns()` counts PARKS, not spins, so the
+            // park path stays tiny — a couple of turns per op (one writer write with a free buffer adds
+            // ~1 more at most). This is a coarse parked-vs-spinning check, NOT a hard busy-yield guard
+            // (a busy-yield-on-a-free-core reversion would also read low); the durable proof the read
+            // genuinely PARKED is the elapsed-wait, no-wedge, and byte-exact assertions around it.
             assert!(
                 turns < 1_000,
-                "the blocking pipe read busy-spun (+{turns} wait-loop turns) — it did not PARK"
+                "the blocking pipe read logged too many park-turns (+{turns}) — unexpected re-parking"
             );
             // The read genuinely waited for the delayed writer — not an instant EOF / early return.
             assert!(

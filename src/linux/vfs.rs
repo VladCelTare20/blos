@@ -109,12 +109,14 @@ struct Pipe {
 /// Largest amount a pipe buffers before a writer blocks (Linux's default is 64 KiB).
 const PIPE_CAPACITY: usize = 64 * 1024;
 
-/// Total wait-loop turns taken by blocking pipe reads/writes (a reader waiting for data/EOF, or a
-/// writer waiting for space). Bumped once per turn a blocking op has to wait. A busy-yield loop spins
-/// this millions of times while a reader waits on an empty pipe; the `wait_on`-based park takes only a
-/// couple of turns per op. Read via [`pipe_wait_turns`] — `tests/linux_pipe_wake.rs` asserts it stays
-/// tiny, proving the reader PARKS rather than busy-spinning, and it guards against a regression back to
-/// busy-yield.
+/// Park-turns taken by blocking pipe reads/writes: bumped once each time a blocking op has to PARK (a
+/// reader waiting for data/EOF, or a writer waiting for space). It counts parks, NOT spins — the
+/// increment precedes each `wait_on`, so a well-behaved op logs only a turn or two per call. Read via
+/// [`pipe_wait_turns`]; `tests/linux_pipe_wake.rs` asserts it stays tiny as a *coarse* parked-vs-
+/// spinning signal. It is NOT a hard busy-yield guard: a reversion that busy-yields on a free core
+/// would still increment once and read low here. The durable evidence that the read genuinely PARKED
+/// rather than pegged its core is the companion assertions there — the real elapsed wait, the no-wedge
+/// concurrent-counter progress, and byte-exact payload delivery.
 static PIPE_WAIT_TURNS: AtomicU64 = AtomicU64::new(0);
 
 /// A snapshot of [`PIPE_WAIT_TURNS`].
@@ -901,27 +903,41 @@ fn pipe_read(pipe: &Arc<Pipe>, buf: u64, count: u64) -> u64 {
             !pipe.buf.lock().is_empty() || pipe.writers.load(Ordering::SeqCst) == 0
         })
     };
-    if !readable() {
-        PIPE_WAIT_TURNS.fetch_add(1, Ordering::Relaxed);
-        wait_on(&[&pipe.rd], &mut readable, None);
-    }
-    let Some(dst) = user::user_bytes_mut(buf, count) else {
-        return (-EFAULT) as u64;
-    };
-    let n = x86_64::instructions::interrupts::without_interrupts(|| {
-        let mut b = pipe.buf.lock();
-        let n = dst.len().min(b.len());
-        for (slot, byte) in dst.iter_mut().zip(b.drain(..n)) {
-            *slot = byte;
+    // Re-drain loop. `wait_on` only guarantees the pipe was readable (data OR EOF) at the instant it
+    // returned, and it releases the `buf` lock before we re-take it to drain. So a SECOND reader on
+    // another core can win the drain and leave the buffer EMPTY under us — draining 0 bytes while
+    // writers still remain. Returning that 0 would be a spurious EOF (cf. `pipe_write`, whose `while`
+    // loop already re-checks). Instead we re-park via the loop; the peek-then-block structure is kept
+    // (the dispatch already dropped the TABLES lock) and the `buf` lock is never held across a park.
+    loop {
+        if !readable() {
+            PIPE_WAIT_TURNS.fetch_add(1, Ordering::Relaxed);
+            wait_on(&[&pipe.rd], &mut readable, None);
         }
-        n
-    });
-    // Drained bytes freed buffer space (published above under the `buf` lock): wake blocked writers.
-    // (Empty ⇒ EOF ⇒ n == 0 ⇒ nothing freed, no writer to wake.)
-    if n > 0 {
-        pipe.wr.wake();
+        let Some(dst) = user::user_bytes_mut(buf, count) else {
+            return (-EFAULT) as u64;
+        };
+        let n = x86_64::instructions::interrupts::without_interrupts(|| {
+            let mut b = pipe.buf.lock();
+            let n = dst.len().min(b.len());
+            for (slot, byte) in dst.iter_mut().zip(b.drain(..n)) {
+                *slot = byte;
+            }
+            n
+        });
+        if n > 0 {
+            // Drained bytes freed buffer space (published above under the `buf` lock): wake writers.
+            pipe.wr.wake();
+            return n as u64;
+        }
+        // `n == 0`: the buffer was empty. Genuine EOF once the last writer has closed — return 0.
+        // Otherwise we LOST the drain race to another reader while writers remain: loop back, where
+        // `readable()` now observes the empty buffer + live writers and re-parks (no spurious EOF,
+        // and no busy-spin — the only `continue` re-enters `wait_on`).
+        if pipe.writers.load(Ordering::SeqCst) == 0 {
+            return 0;
+        }
     }
-    n as u64
 }
 
 /// Write to a pipe's write end. PARKS (via [`wait_on`]) while the buffer is full and a reader remains,

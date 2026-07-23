@@ -26,12 +26,12 @@
 //! ## Lock ordering (acquire downward only; a cycle wedges the kernel)
 //! ```text
 //!   QUEUES  >  mm-lock (translate + compare-read)  >  MEMORY
-//!   QUEUES  >  SCHED   (block_current / current_handle / unblock)
+//!   QUEUES  >  SCHED   (block_current / unblock)
 //! ```
 //! - `QUEUES` is taken at syscall top level. Inside it we (a) take the per-address-space `mm` lock
 //!   for the single page-table walk that yields the key **and** reads `*uaddr` for the compare
 //!   (`with_active_mm_lock`, released before we touch `SCHED`), and (b) take `SCHED` via
-//!   `block_current`/`current_handle`/`unblock`. So `QUEUES > mm` and `QUEUES > SCHED`.
+//!   `block_current`/`unblock`. So `QUEUES > mm` and `QUEUES > SCHED`.
 //! - **No cycle.** Nothing that holds `mm` ever takes `QUEUES` (`cow_fault`, `user_range_mapped`,
 //!   `sys_mmap`, `sys_brk` never touch the futex queue), and nothing that holds `SCHED` ever takes
 //!   `QUEUES` (the scheduler has no knowledge of futexes). `mm` and `SCHED` are never held at the
@@ -39,17 +39,23 @@
 //! - All of it runs with interrupts masked (`without_interrupts`), like `SCHED`/`PROC_TABLE`/`mm`,
 //!   and the `QUEUES` lock is **never** held across [`yield_now`](crate::sched::thread::yield_now).
 //!
-//! ## Timeouts (Stage-1 limitation, documented)
-//! BlOS has no timer wheel (`nanosleep` is a no-op today). An **untimed** wait — the path musl's
-//! mutex/condvar/join actually take — truly blocks (`block_current`) and is woken only by a
-//! `FUTEX_WAKE`. A **timed** wait instead stays runnable and polls its TSC deadline across
-//! `yield_now`, so it can time out with no timer interrupt; it is still lost-wakeup-safe because its
-//! queue membership (not a blocked flag) is the wait state, and that is read and mutated only under
-//! `QUEUES`. This busy-yields for the (typically short) timeout duration; acceptable for the stage
-//! and for the test's relative-timeout case. Absolute-vs-relative timeout semantics
-//! (`FUTEX_WAIT_BITSET`/`FUTEX_CLOCK_REALTIME`) are treated as **relative** — a deliberate
-//! simplification, sufficient because the only timed waits in scope pass a relative `timespec`, and
-//! musl's real waits pass `NULL` (infinite).
+//! ## Timeouts — parked on the timer wheel (Node Stage 2, Task 2)
+//! Both timed and untimed waits truly block (`block_current`). An **untimed** wait — the path musl's
+//! mutex/condvar/join actually take — is woken only by a `FUTEX_WAKE`. A **timed** wait ALSO registers
+//! a [`Wake`](crate::linux::timer::TimerAction::Wake) entry on the kernel [timer wheel](crate::linux::timer)
+//! at its absolute-TSC deadline, so it is woken by EITHER a `FUTEX_WAKE` (which dequeues it from
+//! `QUEUES` and unblocks it → returns `0`) OR the wheel (which unblocks it at the deadline → the loop
+//! finds it still queued past its deadline, dequeues itself, and returns `-ETIMEDOUT`). Queue
+//! membership (read and mutated only under `QUEUES`) stays the wake condition, so the lost-wakeup fence
+//! is unchanged; the wheel registration follows `arm` **outside** `QUEUES` because it only ever
+//! `unblock`s — a benign extra wake the loop re-checks. On BOTH exits the still-pending timer is
+//! cancelled (idempotently, a no-op if the wheel already fired) so a later reuse of this thread's
+//! `(core, slot)` handle cannot be woken by a stale entry. The waiter's core is kept ticking while a
+//! timer is pending (`on_timer_tick` re-arms on [`has_pending`](crate::linux::timer::has_pending)), so a
+//! deadline fires within one quantum even when the parked waiter is alone on its core. Absolute-vs-
+//! relative timeout semantics (`FUTEX_WAIT_BITSET`/`FUTEX_CLOCK_REALTIME`) are treated as **relative** —
+//! a deliberate simplification, sufficient because the only timed waits in scope pass a relative
+//! `timespec`, and musl's real waits pass `NULL` (infinite).
 
 use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
@@ -73,12 +79,11 @@ const FUTEX_CLOCK_REALTIME: u64 = 256;
 /// The plain (non-bitset) WAIT/WAKE match every waiter — a bitset of all ones.
 const FUTEX_BITSET_ANY: u32 = 0xFFFF_FFFF;
 
-/// A parked (or timed-polling) futex waiter: the scheduling handle to wake, plus its wake bitset.
+/// A parked futex waiter: the scheduling handle to wake, plus its wake bitset.
 struct Waiter {
-    /// `(core, slot)` from [`block_current`](crate::sched::thread::block_current) (untimed) or
-    /// [`current_handle`](crate::sched::thread::current_handle) (timed). Uniquely identifies the
-    /// waiting thread while it is enqueued — a thread is in at most one `futex_wait` at a time, and a
-    /// userspace thread never migrates, so no two live queue entries share a handle.
+    /// `(core, slot)` from [`block_current`](crate::sched::thread::block_current). Uniquely identifies
+    /// the waiting thread while it is enqueued — a thread is in at most one `futex_wait` at a time, and
+    /// a userspace thread never migrates, so no two live queue entries share a handle.
     handle: (u8, usize),
     /// Only a `FUTEX_WAKE` whose arg intersects this is allowed to wake the waiter.
     bitset: u32,
@@ -127,17 +132,30 @@ pub fn futex_wait(uaddr: u64, val: u32, timeout: Option<u64>, bitset: u32) -> i6
         return -EINVAL; // the futex word is a 4-byte int and must be 4-byte aligned
     }
     let deadline = timeout.map(deadline_tsc);
-    let timed = deadline.is_some();
 
-    // Compare-and-enqueue, atomic under QUEUES (the whole lost-wakeup defense — see the module note).
-    let (key, handle) = match arm(uaddr, val, bitset, timed) {
+    // Compare-and-enqueue + PARK, atomic under QUEUES (the whole lost-wakeup defense — see the module
+    // note). Both timed and untimed waiters block here.
+    let (key, handle) = match arm(uaddr, val, bitset) {
         Arm::Armed { key, handle } => (key, handle),
         Arm::Eagain => return -EAGAIN,
         Arm::Efault => return -EFAULT,
     };
 
-    // We are enqueued (and, for an untimed wait, parked). Deschedule and re-check on every wake. The
-    // QUEUES lock is NEVER held across this yield.
+    // We are parked, so nothing in this loop re-runs a timed waiter — the timer wheel must. Register
+    // the deadline AFTER `arm` (QUEUES already dropped): the wheel only ever `unblock`s us, a benign
+    // extra wake the loop re-checks, so registering outside QUEUES cannot lose a wakeup. Never hold
+    // QUEUES across register/cancel/rearm/yield.
+    let timer_id = deadline.map(|d| {
+        crate::linux::timer::register(d, crate::linux::timer::TimerAction::Wake { handle })
+    });
+    // Guarantee this core ticks at least once so the wheel is serviced; `on_timer_tick` then keeps it
+    // ticking while the timer is pending (`has_pending`), even if the parked waiter is alone on its core.
+    if timer_id.is_some() {
+        crate::apic::timer_rearm();
+    }
+
+    // Deschedule and re-check on every wake — a FUTEX_WAKE (dequeues us from QUEUES) or the wheel
+    // (unblocks us at the deadline). The QUEUES lock is NEVER held across this yield.
     loop {
         crate::sched::thread::yield_now();
         let step = without_interrupts(|| {
@@ -147,29 +165,45 @@ pub fn futex_wait(uaddr: u64, val: u32, timeout: Option<u64>, bitset: u32) -> i6
                 return Step::Woken;
             }
             match deadline {
-                // Timed: still queued. Time out (removing ourselves) or keep polling — we were never
-                // parked, so the scheduler keeps running us to re-check.
-                Some(d) => {
-                    if now_tsc() >= d {
-                        dequeue(&mut q, key, handle);
-                        Step::TimedOut
-                    } else {
-                        Step::Poll
-                    }
+                // Timed and past the deadline: time out, removing ourselves from the queue.
+                Some(d) if now_tsc() >= d => {
+                    dequeue(&mut q, key, handle);
+                    Step::TimedOut
                 }
-                // Untimed: a spurious wake (we are still queued). Re-park and wait again. If a
-                // FUTEX_WAKE slips in after we release QUEUES but before we re-yield, it clears our
-                // blocked flag, so the yield keeps us runnable and the next re-check sees us dequeued.
-                None => {
+                // Still waiting: a spurious wake — a stray unblock, or (for a timed wait) an early
+                // wheel fire before the deadline. Re-park under QUEUES and wait again. If a FUTEX_WAKE
+                // slips in after we release QUEUES but before we re-yield, it clears our blocked flag,
+                // so the yield keeps us runnable and the next re-check sees us dequeued.
+                _ => {
                     crate::sched::thread::block_current();
                     Step::Poll
                 }
             }
         });
         match step {
-            Step::Woken => return 0,
-            Step::TimedOut => return -ETIMEDOUT,
-            Step::Poll => {}
+            // Cancel the (still-pending) timer on BOTH exits: after we return, our (core, slot) handle
+            // can be reused by another thread, and a lingering Wake entry would then unblock the wrong
+            // slot. `cancel` is idempotent (no-op if the wheel already fired), so it is safe on the
+            // timed-out path too. An untimed wait has no timer (`timer_id == None`) — cancel is skipped.
+            Step::Woken => {
+                if let Some(id) = timer_id {
+                    crate::linux::timer::cancel(id);
+                }
+                return 0;
+            }
+            Step::TimedOut => {
+                if let Some(id) = timer_id {
+                    crate::linux::timer::cancel(id);
+                }
+                return -ETIMEDOUT;
+            }
+            // Spurious wake, re-parked above. For a timed wait keep this core ticking so the wheel
+            // services our deadline within a quantum (mirrors `timer::sleep_ns`'s loop).
+            Step::Poll => {
+                if timer_id.is_some() {
+                    crate::apic::timer_rearm();
+                }
+            }
         }
     }
 }
@@ -223,10 +257,11 @@ enum Arm {
     Efault,
 }
 
-/// Compare `*uaddr` against `val` and, if equal, enqueue the caller — **atomically under [`QUEUES`]**.
-/// `timed` waiters stay runnable (they poll their deadline); untimed waiters are parked via
-/// `block_current`. See the module-level lost-wakeup argument.
-fn arm(uaddr: u64, val: u32, bitset: u32, timed: bool) -> Arm {
+/// Compare `*uaddr` against `val` and, if equal, enqueue + PARK the caller — **atomically under
+/// [`QUEUES`]**. Both timed and untimed waiters park via `block_current`; a timed waiter is then also
+/// registered on the timer wheel by the caller (outside `QUEUES`) so the wheel can wake it at its
+/// deadline. See the module-level lost-wakeup argument.
+fn arm(uaddr: u64, val: u32, bitset: u32) -> Arm {
     without_interrupts(|| {
         let mut q = QUEUES.lock();
         // Translate + read the compare value in one page-table walk, under the mm lock nested inside
@@ -238,12 +273,8 @@ fn arm(uaddr: u64, val: u32, bitset: u32, timed: bool) -> Arm {
         if cur != val {
             return Arm::Eagain;
         }
-        // Enqueue while still holding QUEUES, so a concurrent FUTEX_WAKE cannot miss us.
-        let handle = if timed {
-            crate::sched::thread::current_handle()
-        } else {
-            crate::sched::thread::block_current()
-        };
+        // Park while still holding QUEUES, so a concurrent FUTEX_WAKE cannot miss us.
+        let handle = crate::sched::thread::block_current();
         q.entry(key).or_default().push(Waiter { handle, bitset });
         Arm::Armed { key, handle }
     })

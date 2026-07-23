@@ -405,6 +405,10 @@ name = "futex"
 harness = false
 
 [[test]]
+name = "futex_timed"
+harness = false
+
+[[test]]
 name = "pthreads"
 harness = false
 
